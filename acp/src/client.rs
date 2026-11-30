@@ -13,6 +13,7 @@
 //! channel. A failing turn ends only that session, not the connection.
 
 use std::path::PathBuf;
+use std::pin::pin;
 use std::str::FromStr;
 
 use agent_client_protocol::schema::ProtocolVersion;
@@ -378,7 +379,7 @@ async fn serve_session(
                     None;
                 let mut current = Some((text, reply));
                 while let Some((text, reply)) = current.take() {
-                    let mut turn = std::pin::pin!(prompt_turn(&mut session, &events, &id, text));
+                    let mut turn = pin!(prompt_turn(&mut session, &events, &id, text));
                     let result = loop {
                         tokio::select! {
                             result = turn.as_mut() => break result,

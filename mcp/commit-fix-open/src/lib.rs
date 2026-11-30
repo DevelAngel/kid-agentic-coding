@@ -25,7 +25,7 @@ mod http;
 
 pub use http::RunningServer;
 
-use std::future::Future;
+use std::future::{self, Future};
 
 use rmcp::handler::server::tool::{ToolCallContext, ToolRouter};
 use rmcp::handler::server::wrapper::Parameters;
@@ -246,7 +246,7 @@ impl GitCommitFixOpenServer {
         &self,
         Parameters(params): Parameters<GitCommitWithFixParams>,
     ) -> Result<CallToolResult, McpError> {
-        Self::await_verdict(&self.events, params, std::future::pending())
+        Self::await_verdict(&self.events, params, future::pending())
             .await
             .map_err(|exit| match exit {
                 TaskExit::Error(error) => error,
@@ -328,7 +328,7 @@ impl ServerHandler for GitCommitFixOpenServer {
         request: GetTaskParams,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<GetTaskResult, McpError>> + MaybeSendFuture + '_ {
-        std::future::ready(
+        future::ready(
             self.tasks
                 .get_task(&request.task_id)
                 .map(GetTaskResult::new),
@@ -340,7 +340,7 @@ impl ServerHandler for GitCommitFixOpenServer {
         request: UpdateTaskParams,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<(), McpError>> + MaybeSendFuture + '_ {
-        std::future::ready(
+        future::ready(
             self.tasks
                 .update_task(&request.task_id, request.input_responses),
         )
@@ -351,7 +351,7 @@ impl ServerHandler for GitCommitFixOpenServer {
         request: CancelTaskParams,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<(), McpError>> + MaybeSendFuture + '_ {
-        std::future::ready(self.tasks.cancel_task(&request.task_id))
+        future::ready(self.tasks.cancel_task(&request.task_id))
     }
 }
 
