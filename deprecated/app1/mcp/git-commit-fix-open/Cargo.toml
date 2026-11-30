@@ -1,6 +1,7 @@
 [package]
 name = "kid-agentic-coding-git-commit-fix-open"
 version.workspace = true
+license = "AGPL-3.0-or-later"
 edition.workspace = true
 
 [dependencies]
