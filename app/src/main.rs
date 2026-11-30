@@ -256,9 +256,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // either way.
     let supports_system_prompt = client.supports_system_prompt();
     let programming = Workflow::<Programming, Defined>::initial();
+    // The contract is born validated in the workflow crate; the
+    // boundary to the agent protocol re-checks it, and a failure is a
+    // startup error, not a panic.
     let system_prompt =
         kid_agentic_coding_acp::SystemPrompt::new(programming.system_prompt().as_str())
-            .expect("the programming workflow's system prompt is non-empty");
+            .map_err(|_| "the programming workflow's system prompt is empty")?;
     let session = Arc::new(
         client
             .new_session(

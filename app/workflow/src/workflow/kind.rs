@@ -77,6 +77,14 @@ non_empty_parameter!(
     RepoLocation
 );
 non_empty_parameter!(
+    /// The session contract a workflow's system prompt carries: the
+    /// rules that hold for every prompt of a session, independent of
+    /// the task a prompt carries. A trimmed, non-empty string,
+    /// validated once where the workflow defines it — its consumers
+    /// never re-check.
+    SessionContract
+);
+non_empty_parameter!(
     /// One-line summary of the change, for a human skimming the fix
     /// session's queue.
     Tldr
@@ -219,8 +227,11 @@ impl Workflow<Programming, Defined> {
     /// prompt of the session, independent of the task a prompt carries.
     /// It travels as the session's `systemPrompt` (append mode), so the
     /// per-request prompt stays data only.
-    pub fn system_prompt(&self) -> WorkflowPrompt {
-        WorkflowPrompt::new(format!(
+    ///
+    /// The contract is born as a [`SessionContract`]: validated once,
+    /// here, and never re-checked by its consumers.
+    pub fn system_prompt(&self) -> SessionContract {
+        SessionContract::new(&format!(
             "Handle tasks within the Programming workflow: the per-request \
              prompt carries the task.\n\n\
              Do not use the shell tool. The MCP servers' tools have \
@@ -232,6 +243,7 @@ impl Workflow<Programming, Defined> {
              workflow, which commits in its own session; several \
              commit-fix workflows can be in flight at once."
         ))
+        .expect("the workflow's contract is static and non-empty")
     }
 }
 
@@ -274,8 +286,11 @@ impl Workflow<CommitFix, Started> {
     /// serves, which tool ends it, and which aborts it. It travels as
     /// the session's `systemPrompt` (append mode), so the per-request
     /// prompt stays data only.
-    pub fn system_prompt(&self) -> WorkflowPrompt {
-        WorkflowPrompt::new(format!(
+    ///
+    /// The contract is born as a [`SessionContract`]: validated once,
+    /// here, and never re-checked by its consumers.
+    pub fn system_prompt(&self) -> SessionContract {
+        SessionContract::new(&format!(
             "Handle tasks within the CommitFix workflow: commit the changes the \
              request names in the session's Git repository.\n\n\
              Do not run shell commands, in particular not `git` commands. \
@@ -288,6 +303,7 @@ impl Workflow<CommitFix, Started> {
              tool of the same server with the reason: its call aborts this \
              workflow, and the caller receives the reason as the error."
         ))
+        .expect("the workflow's contract is static and non-empty")
     }
 
     /// The fix session's first prompt: the entry request's data.
