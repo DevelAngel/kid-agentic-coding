@@ -144,9 +144,11 @@ impl Runner {
         // one channel. A sender stays with the loop, so the channel
         // closes only when the run ends.
         let (turns_tx, mut turns) = mpsc::channel(32);
-        // A prompt that arrived while a turn or a fix was in flight;
-        // it goes out as soon as both are idle.
-        let mut pending_prompt: Option<(Option<SessionId>, String)> = None;
+        // The slot a prompt waits in while a turn or a fix is in
+        // flight: the channel's capacity of one makes "at most one
+        // buffered prompt" structural, and `try_send` refuses a second
+        // prompt with a typed `Full` error instead of a convention.
+        let (pending_tx, mut pending_rx) = mpsc::channel(1);
         'run: loop {
             let control = tokio::select! {
                 // Entry and git events are delivered before the turns'
@@ -256,7 +258,7 @@ impl Runner {
                         }
                         // A prompt that arrived while the turn ran goes
                         // out now, unless fixes are still active.
-                        if let Some((target, prompt)) = pending_prompt.take() {
+                        if let Ok((target, prompt)) = pending_rx.try_recv() {
                             if state.fixes_settled() {
                                 if let Some(text) =
                                     start_main_turn(&mut state, &session, prompt, &turns_tx)
@@ -265,7 +267,9 @@ impl Runner {
                                     break 'run;
                                 }
                             } else {
-                                pending_prompt = Some((target, prompt));
+                                // The slot was just drained, so the
+                                // prompt fits back in.
+                                let _ = pending_tx.try_send((target, prompt));
                             }
                         }
                     } else if let Some(repo) = state.fix_sessions.get(&id).cloned() {
@@ -314,7 +318,7 @@ impl Runner {
                             // A prompt that arrived while a fix ran goes
                             // out now; the fix session is closed, unless
                             // the workflow has completed.
-                            if let Some((_, prompt)) = pending_prompt.take()
+                            if let Ok((_, prompt)) = pending_rx.try_recv()
                                 && let Some(text) =
                                     start_main_turn(&mut state, &session, prompt, &turns_tx)
                             {
@@ -357,14 +361,17 @@ impl Runner {
                     }
                     if state.main_turn.is_some() || !state.fixes_settled() {
                         // The prompt waits for the in-flight turn or fix
-                        // to end. A second one is dropped: the
-                        // presentation only buffers one.
-                        if pending_prompt.is_some() {
-                            tracing::warn!(
-                                "dropped a prompt that arrived while another was pending"
-                            );
-                        } else {
-                            pending_prompt = Some((target, prompt));
+                        // to end. A second one is refused by the slot's
+                        // capacity: the presentation only buffers one.
+                        if let Err(error) = pending_tx.try_send((target, prompt)) {
+                            match error {
+                                mpsc::error::TrySendError::Full(_) => {
+                                    tracing::warn!(
+                                        "dropped a prompt that arrived while another was pending"
+                                    );
+                                }
+                                mpsc::error::TrySendError::Closed(_) => break 'run,
+                            }
                         }
                     } else if let Some(text) =
                         start_main_turn(&mut state, &session, prompt, &turns_tx)
