@@ -1,0 +1,23 @@
+[package]
+name = "kid-agentic-coding-review-tools-mcp"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[lib]
+name = "review_tools"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+paths.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

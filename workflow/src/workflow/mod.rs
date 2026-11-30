@@ -13,11 +13,11 @@ mod state;
 pub use definition::{WorkflowCompletionReason, WorkflowDefinition, WorkflowName, WorkflowPrompt};
 pub use kind::{
     CommitFix, CommitFixRequest, EntryError, Explore, ExploreRequest, Implement, ImplementRequest,
-    InitialWorkflow, ParameterError, Planning, Programming, Question, RepoLocation,
-    SessionContract, Task, Tldr, Verify, VerifyRequest, What, Why, WorkflowPromptProvider,
+    InitialWorkflow, ParameterError, Planning, Programming, Question, RepoLocation, Review,
+    ReviewRequest, SessionContract, Spec, Task, Tldr, Verify, VerifyRequest, What, Why,
+    WorkflowPromptProvider,
 };
 pub use state::{Completed, Defined, Running, Started};
-
 #[cfg_attr(test, derive(Debug))]
 pub struct Workflow<K, S> {
     definition: WorkflowDefinition,

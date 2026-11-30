@@ -42,6 +42,17 @@
 //! even for the same directory; the runner keys them by an id it
 //! assigns, not by the directory.
 //!
+//! A `review_spec` entry request checks a change against the spec,
+//! read-only: the runner opens a delegated review session bound to the
+//! requested directory, the session's `review_summary` is its
+//! completion fact — the change fulfills the requirements the request
+//! carries, and its report travels back to the caller — and its
+//! `review_abort` the abort fact, carrying the deviations the review
+//! found; the caller receives them as the entry tool's error. Like
+//! the other keyed workflows, several reviews can be in flight at
+//! once, even for the same directory; the runner keys them by an id
+//! it assigns, not by the directory.
+//!
 //! The agent chooses the Git repository the fix runs in via the entry
 //! request's directory. The fix session's MCP servers start only when
 //! the workflow begins, bound to that repository, and are dropped when
@@ -67,14 +78,15 @@ use explore_open::{ExploreRequest as OpenExploreRequest, ExploreVerdict};
 use git_tools::ToolFinished;
 use implement_open::{ImplementRequest as OpenImplementRequest, ImplementVerdict};
 use paths::Directory;
+use review_open::{ReviewRequest as OpenReviewRequest, ReviewVerdict};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{self, JoinError, JoinHandle};
 use tui::{RepoPath, TurnReport};
 use verify_open::{VerifyRequest as OpenVerifyRequest, VerifyVerdict};
 use workflow::{
-    CommitFix, Completed, Defined, Explore, Implement, Programming, Running, SessionContract,
-    Started, Tool, ToolEvent, ToolResult, Verify, Workflow, WorkflowCompletionReason, WorkflowName,
-    WorkflowPromptProvider,
+    CommitFix, Completed, Defined, Explore, Implement, Programming, Review, Running,
+    SessionContract, Started, Tool, ToolEvent, ToolResult, Verify, Workflow,
+    WorkflowCompletionReason, WorkflowName, WorkflowPromptProvider,
 };
 
 use crate::AgentOptions;
@@ -102,6 +114,8 @@ pub struct Runner {
     implement_events: mpsc::Sender<implement_tools::ToolFinished>,
     /// The channel the lazily started verify-session tools report to.
     verify_events: mpsc::Sender<verify_tools::ToolFinished>,
+    /// The channel the lazily started review-session tools report to.
+    review_events: mpsc::Sender<review_tools::ToolFinished>,
     /// The agent the commit-fix sessions run on: its own command and
     /// model, distinct from the main session's.
     commit_fix: AgentOptions,
@@ -114,6 +128,9 @@ pub struct Runner {
     /// The agent the verify sessions run on: its own command and
     /// model, distinct from the main session's.
     verify: AgentOptions,
+    /// The agent the review sessions run on: its own command and
+    /// model, distinct from the main session's.
+    review: AgentOptions,
 }
 
 impl Runner {
@@ -135,10 +152,12 @@ impl Runner {
         explore_events: mpsc::Sender<explore_tools::ToolFinished>,
         implement_events: mpsc::Sender<implement_tools::ToolFinished>,
         verify_events: mpsc::Sender<verify_tools::ToolFinished>,
+        review_events: mpsc::Sender<review_tools::ToolFinished>,
         commit_fix: AgentOptions,
         explore: AgentOptions,
         implement: AgentOptions,
         verify: AgentOptions,
+        review: AgentOptions,
     ) -> Self {
         Self {
             workflow,
@@ -148,10 +167,12 @@ impl Runner {
             explore_events,
             implement_events,
             verify_events,
+            review_events,
             commit_fix,
             explore,
             implement,
             verify,
+            review,
         }
     }
 
@@ -184,6 +205,8 @@ impl Runner {
             mut implement_tools,
             mut verify_entry,
             mut verify_tools,
+            mut review_entry,
+            mut review_tools,
             mut interrupts,
             reports,
             view,
@@ -197,10 +220,12 @@ impl Runner {
             explore_events,
             implement_events,
             verify_events,
+            review_events,
             commit_fix,
             explore,
             implement,
             verify,
+            review,
         } = self;
         // The main session's system prompt, prepended to the first
         // prompt when the agent lacks the `systemPrompt` capability:
@@ -224,9 +249,13 @@ impl Runner {
             running_verifies: HashMap::new(),
             finished_verifies: HashMap::new(),
             verify_sessions: HashMap::new(),
+            running_reviews: HashMap::new(),
+            finished_reviews: HashMap::new(),
+            review_sessions: HashMap::new(),
             next_exploration_id: 0,
             next_implementation_id: 0,
             next_verification_id: 0,
+            next_review_id: 0,
         };
         // The drive lives outside the state, as a loop-local binding:
         // its type state transitions consume it, and rebinding keeps it
@@ -256,6 +285,8 @@ impl Runner {
                 finished = implement_tools.recv() => Control::ImplementTool(finished),
                 request = verify_entry.recv() => Control::VerifyEntry(request),
                 finished = verify_tools.recv() => Control::VerifyTool(finished),
+                request = review_entry.recv() => Control::ReviewEntry(request),
+                finished = review_tools.recv() => Control::ReviewTool(finished),
                 event = tools.recv() => Control::Tool(event),
                 interrupt = interrupts.recv() => Control::Interrupt(interrupt),
                 settled = turns.recv() => Control::Turn(settled),
@@ -276,6 +307,8 @@ impl Runner {
                         let _ = implement_session.cancel().await;
                     } else if let Some(verify_session) = verify_session(&state, &id) {
                         let _ = verify_session.cancel().await;
+                    } else if let Some(review_session) = review_session(&state, &id) {
+                        let _ = review_session.cancel().await;
                     }
                 }
                 Control::Interrupt(None) => {
@@ -369,6 +402,27 @@ impl Runner {
                         state.hold_verify_running(verification);
                     }
                 }
+                Control::ReviewEntry(Some(request)) => {
+                    let presentation = Presentation {
+                        reports: &reports,
+                        view: &view,
+                        tool_facts: &tool_facts,
+                        turns: &turns_tx,
+                    };
+                    if let Some(review) = open_review(
+                        &cwd,
+                        &review,
+                        &drive,
+                        &mut state.next_review_id,
+                        &review_events,
+                        &presentation,
+                        request,
+                    )
+                    .await
+                    {
+                        state.hold_review_running(review);
+                    }
+                }
                 Control::Entry(None)
                 | Control::Git(None)
                 | Control::ExploreEntry(None)
@@ -377,6 +431,8 @@ impl Runner {
                 | Control::ImplementTool(None)
                 | Control::VerifyEntry(None)
                 | Control::VerifyTool(None)
+                | Control::ReviewEntry(None)
+                | Control::ReviewTool(None)
                 | Control::Tool(None)
                 | Control::Prompt(None)
                 | Control::Turn(None) => {
@@ -392,6 +448,9 @@ impl Runner {
                 }
                 Control::VerifyTool(Some(finished)) => {
                     apply_verify_fact(&mut state, &finished);
+                }
+                Control::ReviewTool(Some(finished)) => {
+                    apply_review_fact(&mut state, &finished);
                 }
                 Control::Git(Some(finished)) => {
                     apply_git_fact(&mut state, &finished);
@@ -412,6 +471,7 @@ impl Runner {
                             && state.explores_settled()
                             && state.implements_settled()
                             && state.verifies_settled()
+                            && state.reviews_settled()
                         {
                             let text = completion_text.expect("the workflow just completed");
                             if reports.send(TurnReport::Ended(text)).await.is_err() {
@@ -749,6 +809,74 @@ impl Runner {
                             );
                             verification.turn = None;
                         }
+                    } else if let Some(review_id) = state.review_sessions.get(&id).copied() {
+                        // The review's last tool results may still be in
+                        // flight; drain them before settling, so a final
+                        // successful report completes the workflow. The
+                        // other reviews' facts are observed as they
+                        // arrive.
+                        while let Ok(finished) = review_tools.try_recv() {
+                            apply_review_fact(&mut state, &finished);
+                        }
+                        let outcome = settle(joined);
+                        // Report the turn's end before any teardown: the
+                        // viewer releases the review tab right away,
+                        // whatever happens next.
+                        if reports
+                            .send(TurnReport::Finished {
+                                session: id.clone(),
+                                result: outcome,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break 'run;
+                        }
+                        // The review is either terminal — its workflow
+                        // reached a finite state, in the finished map —
+                        // or still running, awaiting intervention.
+                        if let Some(mut review) = state.take_review_finished(&review_id) {
+                            // The workflow reached its finite state. The
+                            // turn has ended, so the runner's handle is
+                            // now the last one: close the session, then
+                            // delete it best-effort.
+                            shutdown_review(&review).await;
+                            review.answer();
+                            // The session is closed; the viewer strikes
+                            // the tab through and stops prompting it.
+                            if reports
+                                .send(TurnReport::Closed {
+                                    session: id.clone(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break 'run;
+                            }
+                            // A prompt that arrived while a review ran
+                            // goes out now; the review session is
+                            // closed, unless the workflow has completed.
+                            if let Ok((_, prompt)) = pending_rx.try_recv() {
+                                let (updated, notice) =
+                                    start_main_turn(&mut state, drive, &session, prompt, &turns_tx);
+                                drive = updated;
+                                if let Some(text) = notice {
+                                    let _ = reports.send(TurnReport::Ended(text)).await;
+                                    break 'run;
+                                }
+                            }
+                        } else if let Some(review) = state.running_reviews.get_mut(&review_id) {
+                            // The turn ended without the completion tool:
+                            // cancelled, refused, or out of limits. That
+                            // is an intervention point, not the workflow's
+                            // end: the review session stays alive, and
+                            // the next prompt typed into its tab
+                            // continues it.
+                            tracing::info!(
+                                "review turn ended without completion; awaiting intervention"
+                            );
+                            review.turn = None;
+                        }
                     }
                 }
                 Control::Prompt(Some((target, prompt))) => {
@@ -775,6 +903,11 @@ impl Runner {
                     }
                     if let Some(id) = &target
                         && park_verify_turn(&mut state, id, &prompt, &turns_tx)
+                    {
+                        continue 'run;
+                    }
+                    if let Some(id) = &target
+                        && park_review_turn(&mut state, id, &prompt, &turns_tx)
                     {
                         continue 'run;
                     }
@@ -1808,6 +1941,222 @@ async fn open_verify(
     })
 }
 
+/// Opens a review session for `request`, returning it on success.
+///
+/// The agent's directory decides where the review runs: a relative
+/// path resolves against `cwd`. The directory need not be a Git
+/// repository, and several reviews can run at once, even for the same
+/// directory — each carries the unique `id` the runner assigned, by
+/// which its tools' facts are routed. On failure the verdict is
+/// `Ignored` (the drive is not running) or `Rejected` (the request is
+/// invalid, the directory is not usable, or the session failed), and
+/// `None` is returned so the main conversation can continue.
+///
+/// The presentation ends a review session reports to and streams
+/// through: the review's turn reports, and the fanout targets its
+/// events reuse.
+async fn open_review(
+    cwd: &Directory,
+    review: &AgentOptions,
+    drive: &Drive<Programming>,
+    next_review_id: &mut u64,
+    review_events: &mpsc::Sender<review_tools::ToolFinished>,
+    presentation: &Presentation<'_>,
+    request: OpenReviewRequest,
+) -> Option<SpecReview<Reviewing>> {
+    let running = match drive {
+        Drive::Running(running) => running,
+        _ => {
+            let _ = request.verdict.send(ReviewVerdict::Ignored {
+                reason: "the programming workflow is not running".to_owned(),
+            });
+            return None;
+        }
+    };
+    let entry = match workflow::ReviewRequest::new(&request.directory, &request.spec, &request.what)
+    {
+        Ok(entry) => entry,
+        Err(error) => {
+            let _ = request.verdict.send(ReviewVerdict::Rejected {
+                reason: format!("the review request was invalid: {error}"),
+            });
+            return None;
+        }
+    };
+    let directory = match Directory::new(cwd.as_path().join(&request.directory)) {
+        Ok(directory) => directory,
+        Err(error) => {
+            let _ = request.verdict.send(ReviewVerdict::Rejected {
+                reason: format!(
+                    "the review directory `{}` is not a usable directory: {error}",
+                    request.directory
+                ),
+            });
+            return None;
+        }
+    };
+    // The review's unique id: two reviews in the same directory can be
+    // in flight, so the directory alone cannot route their tools'
+    // facts.
+    let review_id = *next_review_id;
+    // The id space is the session's lifetime: the ids wrap long after
+    // any session has ended.
+    *next_review_id = next_review_id.wrapping_add(1);
+    let call = Review::entry_call(&entry);
+    let started = match running.enter_review(&call) {
+        Ok(started) => started,
+        Err(error) => {
+            let _ = request.verdict.send(ReviewVerdict::Rejected {
+                reason: format!("the review request was rejected: {error:?}"),
+            });
+            return None;
+        }
+    };
+    // The review session's tools server starts now, bound to the
+    // chosen directory, and is dropped when the review ends.
+    let review_server =
+        match review_tools::serve(review_events.clone(), review_id, directory.clone()).await {
+            Ok(server) => server,
+            Err(error) => {
+                let _ = request.verdict.send(ReviewVerdict::Rejected {
+                    reason: format!("the review session's tools could not be started: {error}"),
+                });
+                return None;
+            }
+        };
+    // The spec abgleich reads and judges; it builds and runs nothing,
+    // so no rust tools attach here — the review stays purely read-only.
+    // The review runs in its own agent process: OpenCode registers
+    // the MCP servers of a session for the whole instance, so a session
+    // on the main process would also see the entry tools — and the
+    // review agent might call one instead of reviewing. The process
+    // comes from the review workflow's own agent options, so the
+    // review can run on a different binary than the main conversation.
+    let (review_event_tx, review_event_rx) = mpsc::channel(32);
+    spawn_event_fanout(
+        review_event_rx,
+        presentation.view.clone(),
+        presentation.tool_facts.clone(),
+    );
+    let review_client = Arc::new(
+        match Client::new(review.command.as_str())
+            .connect(review_event_tx)
+            .await
+        {
+            Ok(client) => client,
+            Err(error) => {
+                let _ = request.verdict.send(ReviewVerdict::Rejected {
+                    reason: format!("the review session's agent could not be started: {error}"),
+                });
+                return None;
+            }
+        },
+    );
+    // The review session opens with the workflow's contract as its
+    // system prompt: the read-only rules, what a spec abgleich judges,
+    // which tool ends the session, and which aborts it. The entry
+    // request's data stays in the first prompt. An agent without the
+    // `systemPrompt` capability gets the contract prepended to its
+    // first prompt instead; the TUI shows it as the system prompt
+    // either way. The contract was validated in the workflow crate;
+    // the boundary to the agent protocol re-checks it, and a failure
+    // rejects the entry request instead of panicking.
+    let supports_system_prompt = review_client.supports_system_prompt();
+    let system_prompt = match acp::SystemPrompt::new(started.system_prompt().as_str()) {
+        Ok(system_prompt) => system_prompt,
+        Err(_) => {
+            let _ = request.verdict.send(ReviewVerdict::Rejected {
+                reason: "the review workflow's contract is empty".to_owned(),
+            });
+            return None;
+        }
+    };
+    let session = match review_client
+        .new_session(
+            directory.as_path().to_owned(),
+            McpServers {
+                confetti: false,
+                http: vec![HttpServer {
+                    name: review_tools::SERVER_NAME.to_owned(),
+                    url: ServerUrl::new(review_server.url.clone())
+                        .expect("the bound review tools server advertises a loopback http URL"),
+                }],
+            },
+            supports_system_prompt.then(|| system_prompt.clone()),
+        )
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            if let Ok(client) = Arc::try_unwrap(review_client) {
+                let _ = client.disconnect().await;
+            }
+            let _ = request.verdict.send(ReviewVerdict::Rejected {
+                reason: format!("the review session could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    // The review's model was validated at startup; a failure here is
+    // the agent drifting from its menu, so the review runs on the
+    // agent's default instead of failing the entry request.
+    if let Some(model) = &review.model
+        && let Err(error) = session.set_model(model).await
+    {
+        tracing::warn!(%model, %error, "could not select the review model; running on the agent's default");
+    }
+    for (key, value) in &review.options {
+        if let Err(error) = session.set_config_option(key, value).await {
+            tracing::warn!(key = %key, value = %value, %error, "could not select the review option; running on the agent's default");
+        }
+    }
+    let text = started.initial_prompt().into_inner();
+    let session = Arc::new(session);
+    // The tab exists before the first event of the new session: the
+    // viewer switches to it and sees the turn from the start. The
+    // system prompt is reported with the start, so the tab shows it
+    // above the initial prompt — also when the agent lacked the
+    // `systemPrompt` capability and the contract traveled inside the
+    // prompt instead.
+    let _ = presentation
+        .reports
+        .send(TurnReport::Started {
+            session: session.id().clone(),
+            workflow: started.definition().name().to_string(),
+            repo: Some(RepoPath::relative_to(directory.as_path(), cwd.as_path())),
+            model: session.model(),
+            prompt: text.clone(),
+            system_prompt: Some(started.system_prompt().as_str().to_owned()),
+        })
+        .await;
+    // Without the capability the contract travels with the data: the
+    // system prompt opens the first prompt.
+    let text = if supports_system_prompt {
+        text
+    } else {
+        format!("{}\n\n{text}", system_prompt.as_str())
+    };
+    let turn = spawn_turn(
+        &session,
+        Prompt(text.clone()),
+        session.id().clone(),
+        presentation.turns,
+    );
+    // The entry tool stays pending until the workflow's finite state:
+    // the verdict is answered when the review completes, in the
+    // review-turn handler.
+    Some(SpecReview {
+        client: review_client,
+        session,
+        id: review_id,
+        directory,
+        verdict: Some(request.verdict),
+        turn: Some(turn),
+        review_server,
+        phase: Reviewing(started.run()),
+    })
+}
+
 /// The presentation ends a fix session reports to and streams through.
 struct Presentation<'a> {
     /// The turn reports for the presentation.
@@ -1984,12 +2333,25 @@ struct State {
     /// the runner routes by session id with, kept in step with the
     /// two maps of verifications.
     verify_sessions: HashMap<SessionId, u64>,
+    /// The reviews whose workflow is still running, keyed by the
+    /// unique id the runner assigned to each: several can be in
+    /// flight at once, even for the same directory.
+    running_reviews: HashMap<u64, SpecReview<Reviewing>>,
+    /// The reviews whose workflow reached its finite state, waiting
+    /// for their turn to end.
+    finished_reviews: HashMap<u64, SpecReview<ReviewedTerminal>>,
+    /// The review sessions' ids and their review ids: the index the
+    /// runner routes by session id with, kept in step with the two
+    /// maps of reviews.
+    review_sessions: HashMap<SessionId, u64>,
     /// The id the next exploration receives.
     next_exploration_id: u64,
     /// The id the next implementation receives.
     next_implementation_id: u64,
     /// The id the next verification receives.
     next_verification_id: u64,
+    /// The id the next review receives.
+    next_review_id: u64,
 }
 
 impl State {
@@ -2105,6 +2467,33 @@ impl State {
         self.verify_sessions.remove(verification.session.id());
         Some(verification)
     }
+
+    /// Whether no review session is in flight.
+    fn reviews_settled(&self) -> bool {
+        self.running_reviews.is_empty() && self.finished_reviews.is_empty()
+    }
+
+    /// Holds the review in the running map, indexing its session.
+    fn hold_review_running(&mut self, review: SpecReview<Reviewing>) {
+        self.review_sessions
+            .insert(review.session.id().clone(), review.id);
+        self.running_reviews.insert(review.id, review);
+    }
+
+    /// Holds the review in the finished map, indexing its session.
+    fn hold_review_finished(&mut self, review: SpecReview<ReviewedTerminal>) {
+        self.review_sessions
+            .insert(review.session.id().clone(), review.id);
+        self.finished_reviews.insert(review.id, review);
+    }
+
+    /// Takes the finished review for `id`, dropping its session's
+    /// index.
+    fn take_review_finished(&mut self, id: &u64) -> Option<SpecReview<ReviewedTerminal>> {
+        let review = self.finished_reviews.remove(id)?;
+        self.review_sessions.remove(review.session.id());
+        Some(review)
+    }
 }
 
 /// Applies a finished git tool to the running fix it belongs to,
@@ -2197,6 +2586,27 @@ fn apply_verify_fact(state: &mut State, finished: &verify_tools::ToolFinished) {
     }
 }
 
+/// Applies a finished review tool to the running review it belongs to,
+/// parking the review in the finished map when its workflow reaches a
+/// finite state. A fact whose review is not running — an unknown id,
+/// or a review that already finished — is stale and dropped.
+fn apply_review_fact(state: &mut State, finished: &review_tools::ToolFinished) {
+    let Some(review) = state.running_reviews.remove(&finished.id) else {
+        return;
+    };
+    match review.observe(finished) {
+        // The workflow reached its finite state: the review waits in
+        // the finished map for its turn to end.
+        ReviewObserved::Terminal(review) => {
+            state.hold_review_finished(review);
+        }
+        // The fact did not end the workflow: the review keeps running.
+        ReviewObserved::Ongoing(review) => {
+            state.hold_review_running(review);
+        }
+    }
+}
+
 /// The session of the fix whose session is `id`, in either phase.
 fn fix_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
     let repo = state.fix_sessions.get(id)?;
@@ -2246,6 +2656,18 @@ fn verify_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>>
         .finished_verifies
         .get(verification_id)
         .map(|verification| verification.session.clone())
+}
+
+/// The session of the review whose session is `id`, in either phase.
+fn review_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
+    let review_id = state.review_sessions.get(id)?;
+    if let Some(review) = state.running_reviews.get(review_id) {
+        return Some(review.session.clone());
+    }
+    state
+        .finished_reviews
+        .get(review_id)
+        .map(|review| review.session.clone())
 }
 
 /// Parks a follow-up turn on the fix whose session is `id`, whether
@@ -2363,6 +2785,35 @@ fn park_verify_turn(
         true
     } else if let Some(verification) = state.finished_verifies.get_mut(&verification_id) {
         verification.turn = Some(turn);
+        true
+    } else {
+        false
+    }
+}
+
+/// Parks a follow-up turn on the review whose session is `id`, whether
+/// the review is still running or already finished: the session lives
+/// across turns in both phases. Returns whether the review was found.
+fn park_review_turn(
+    state: &mut State,
+    id: &SessionId,
+    text: &str,
+    turns: &mpsc::Sender<(SessionId, TurnJoin)>,
+) -> bool {
+    let Some(review_id) = state.review_sessions.get(id).copied() else {
+        return false;
+    };
+    let Some(session) = review_session(state, id) else {
+        return false;
+    };
+    let turn = spawn_turn(&session, Prompt(text.to_owned()), id.clone(), turns);
+    // The session's index and the maps are kept in step, so the
+    // review sits in exactly one of them.
+    if let Some(review) = state.running_reviews.get_mut(&review_id) {
+        review.turn = Some(turn);
+        true
+    } else if let Some(review) = state.finished_reviews.get_mut(&review_id) {
+        review.turn = Some(turn);
         true
     } else {
         false
@@ -3286,6 +3737,230 @@ async fn shutdown_verification<Phase>(verification: &Verification<Phase>) {
     }
 }
 
+/// A review session in flight, in one of two phases.
+///
+/// The phases are type states: a [`Reviewing`] review observes the
+/// review tools' facts and transitions to a [`ReviewedTerminal`] review
+/// when its workflow reaches its finite state — a successful
+/// `review_summary` completes it with the report, the review agent's
+/// `review_abort` abandons it with the deviations it found. A terminal
+/// review has no transitions left, so a fact arriving after the end is
+/// unrepresentable and dropped by the routing in
+/// [`apply_review_fact`].
+struct SpecReview<Phase> {
+    /// The review's own agent process; shut down when the review ends.
+    client: Arc<Client<Connected>>,
+    session: Arc<Session<Active>>,
+    /// The id the runner assigned to the review: its identity among
+    /// the reviews in flight, and the routing key of its tools'
+    /// facts.
+    id: u64,
+    /// The directory the review runs in, for logs and presentation.
+    directory: Directory,
+    /// The entry request's verdict channel, answered once the workflow
+    /// reaches its finite state. `None` once answered.
+    verdict: Option<oneshot::Sender<ReviewVerdict>>,
+    /// The review session's turn, while one is in flight. The session
+    /// lives across turns until the completion tool ends it, so the
+    /// slot parks between turns.
+    turn: Option<Turn>,
+    /// Keeps the review session's MCP tools server alive; dropped
+    /// with the review.
+    #[allow(
+        dead_code,
+        reason = "the running server must outlive the turn to keep serving the review session"
+    )]
+    review_server: review_tools::RunningServer,
+    /// The review's phase; carries the workflow while it runs.
+    phase: Phase,
+}
+
+/// Phase of a review whose workflow is still running.
+struct Reviewing(Workflow<Review, Running>);
+
+/// Phase of a review whose workflow reached a finite state. Terminal:
+/// no transition leaves this phase.
+enum ReviewedTerminal {
+    /// The completion tool succeeded; the change fulfills the
+    /// requirements, and the report is the verdict.
+    Reviewed {
+        completed: Workflow<Review, Completed>,
+        report: String,
+    },
+    /// The review agent gave up on the review: the deviations it
+    /// found, or why the change could not be reviewed at all.
+    Abandoned { reason: String },
+}
+
+impl<From> SpecReview<From> {
+    /// Moves the review into the next phase, keeping the session and
+    /// everything the review carries across its phases.
+    fn into_phase<To>(self, phase: To) -> SpecReview<To> {
+        SpecReview {
+            client: self.client,
+            session: self.session,
+            id: self.id,
+            directory: self.directory,
+            verdict: self.verdict,
+            turn: self.turn,
+            review_server: self.review_server,
+            phase,
+        }
+    }
+}
+
+impl SpecReview<Reviewing> {
+    /// Observes a finished review tool, transitioning the review when
+    /// its workflow reaches its finite state.
+    fn observe(self, finished: &review_tools::ToolFinished) -> ReviewObserved {
+        if finished.tool == review_tools::ABORT_TOOL {
+            return self.observe_abort(finished);
+        }
+        self.observe_completion(finished)
+    }
+
+    /// Observes the abort tool: the review agent's `review_abort` is
+    /// the abort fact, and the workflow abandons the review. An abort
+    /// tool call without a reason is not the fact; the review keeps
+    /// running.
+    fn observe_abort(self, finished: &review_tools::ToolFinished) -> ReviewObserved {
+        let Some(reason) = &finished.abort_reason else {
+            return ReviewObserved::Ongoing(self);
+        };
+        tracing::info!(reason, "the review agent aborted the review workflow");
+        ReviewObserved::Terminal(self.into_phase(ReviewedTerminal::Abandoned {
+            reason: reason.clone(),
+        }))
+    }
+
+    /// Observes a review tool other than the abort tool: a successful
+    /// call to the completion tool ends the workflow with the report
+    /// it carried, every other result leaves it running.
+    fn observe_completion(self, finished: &review_tools::ToolFinished) -> ReviewObserved {
+        tracing::debug!(
+            tool = %finished.tool,
+            success = finished.success,
+            "review tool finished"
+        );
+        if !(finished.success && finished.tool == review_tools::SUMMARY_TOOL) {
+            return ReviewObserved::Ongoing(self);
+        }
+        let Some(report) = finished.summary.clone() else {
+            // A report success without report text is not the fact;
+            // the review keeps running.
+            return ReviewObserved::Ongoing(self);
+        };
+        let SpecReview {
+            client,
+            session,
+            id,
+            directory,
+            verdict,
+            turn,
+            review_server,
+            phase: Reviewing(running),
+        } = self;
+        let result = ToolResult::success(Tool::new(finished.tool.as_str()));
+        match running.try_complete(&result) {
+            Ok(completed) => {
+                tracing::info!("review workflow completed");
+                ReviewObserved::Terminal(SpecReview {
+                    client,
+                    session,
+                    id,
+                    directory,
+                    verdict,
+                    turn,
+                    review_server,
+                    phase: ReviewedTerminal::Reviewed { completed, report },
+                })
+            }
+            Err(running) => ReviewObserved::Ongoing(SpecReview {
+                client,
+                session,
+                id,
+                directory,
+                verdict,
+                turn,
+                review_server,
+                phase: Reviewing(running),
+            }),
+        }
+    }
+}
+
+/// The outcome of observing a review fact: the review either keeps
+/// running or has reached its finite state.
+enum ReviewObserved {
+    /// The fact did not end the workflow.
+    Ongoing(SpecReview<Reviewing>),
+    /// The workflow reached its finite state.
+    Terminal(SpecReview<ReviewedTerminal>),
+}
+
+impl SpecReview<ReviewedTerminal> {
+    /// Answers the entry request's verdict with the review's outcome:
+    /// the report on completion, the review agent's reason — the
+    /// deviations it found, or why the review was impossible — on
+    /// abandonment. The verdict has been pending since the entry
+    /// request.
+    fn answer(&mut self) {
+        let Some(verdict) = self.verdict.take() else {
+            return;
+        };
+        let response = match &self.phase {
+            ReviewedTerminal::Reviewed { completed, report } => {
+                let reason = completed.completion_reason();
+                tracing::info!(reason = ?reason, "review workflow completed");
+                ReviewVerdict::Reviewed {
+                    report: report.clone(),
+                }
+            }
+            ReviewedTerminal::Abandoned { reason } => {
+                tracing::info!(%reason, "review workflow aborted");
+                ReviewVerdict::Aborted {
+                    reason: reason.clone(),
+                }
+            }
+        };
+        let _ = verdict.send(response);
+    }
+}
+
+/// Closes a finished review's session and shuts its agent process
+/// down.
+///
+/// The turn has ended, so the runner's handles are the last ones. The
+/// session closes and is deleted best-effort; the process disconnects
+/// in the background, so a slow shutdown never holds up the resumed
+/// main conversation.
+async fn shutdown_review<Phase>(review: &SpecReview<Phase>) {
+    match Arc::try_unwrap(Arc::clone(&review.session)) {
+        Ok(session) => match session.close().await {
+            Ok(closed) => {
+                if let Err(error) = closed.delete().await {
+                    tracing::warn!(%error, "could not delete the review session");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not close the review session");
+            }
+        },
+        Err(_session) => {
+            tracing::warn!("could not take the last handle to the review session");
+        }
+    }
+    if let Ok(client) = Arc::try_unwrap(Arc::clone(&review.client)) {
+        task::spawn(async move {
+            if let Err(error) = client.disconnect().await {
+                tracing::warn!(%error, "could not disconnect the review client");
+            }
+        });
+    } else {
+        tracing::warn!("could not take the last handle to the review client");
+    }
+}
+
 /// A select arm of the run loop: the channel it read and its value.
 enum Control {
     /// A commit-fix entry request, or the entry channel closed.
@@ -3305,6 +3980,10 @@ enum Control {
     VerifyEntry(Option<OpenVerifyRequest>),
     /// A finished verify tool, or the verify tools channel closed.
     VerifyTool(Option<verify_tools::ToolFinished>),
+    /// A review entry request, or the entry channel closed.
+    ReviewEntry(Option<OpenReviewRequest>),
+    /// A finished review tool, or the review tools channel closed.
+    ReviewTool(Option<review_tools::ToolFinished>),
     /// A tool event from the adapter, or the tool channel closed.
     Tool(Option<ToolEvent>),
     /// A session id whose running turn the user wants stopped, or the
@@ -3425,6 +4104,10 @@ pub struct RunChannels {
     pub verify_entry: mpsc::Receiver<OpenVerifyRequest>,
     /// The finished tools of the verify sessions.
     pub verify_tools: mpsc::Receiver<verify_tools::ToolFinished>,
+    /// The review entry requests.
+    pub review_entry: mpsc::Receiver<OpenReviewRequest>,
+    /// The finished tools of the review sessions.
+    pub review_tools: mpsc::Receiver<review_tools::ToolFinished>,
     /// The session ids whose running turns the user wants stopped.
     pub interrupts: mpsc::Receiver<SessionId>,
     /// The turn reports for the presentation.
