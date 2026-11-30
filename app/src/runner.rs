@@ -14,6 +14,14 @@
 //! the fix workflow reaches its finite state, so the entry tool stays
 //! pending for the whole fix session.
 //!
+//! An `explore_repo` entry request works the same way, read-only: the
+//! runner opens a delegated explore session bound to the requested
+//! directory, the session's `explore_summary` is its completion fact
+//! — its summary text travels back to the caller — and its
+//! `explore_abort` the abort fact. Unlike fixes, several explorations
+//! can be in flight at once, even for the same directory; the runner
+//! keys them by an id it assigns, not by the directory.
+//!
 //! The agent chooses the Git repository the fix runs in via the entry
 //! request's directory. The fix session's MCP servers start only when
 //! the workflow begins, bound to that repository, and are dropped when
@@ -35,14 +43,16 @@ use acp::{
 };
 use agent_client_protocol::Error as AcpError;
 use commit_fix_open::{CommitFixRequest, CommitFixVerdict};
+use explore_open::{ExploreRequest as OpenExploreRequest, ExploreVerdict};
 use git_tools::ToolFinished;
 use paths::Directory;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{self, JoinError, JoinHandle};
 use tui::{RepoPath, TurnReport};
 use workflow::{
-    CommitFix, Completed, Defined, Programming, Running, SessionContract, Started, Tool, ToolEvent,
-    ToolResult, Workflow, WorkflowCompletionReason, WorkflowName, WorkflowPromptProvider,
+    CommitFix, Completed, Defined, Explore, Programming, Running, SessionContract, Started, Tool,
+    ToolEvent, ToolResult, Workflow, WorkflowCompletionReason, WorkflowName,
+    WorkflowPromptProvider,
 };
 
 use crate::AgentOptions;
@@ -64,16 +74,21 @@ pub struct Runner {
     cwd: Directory,
     /// The channel the lazily started fix-session git tools report to.
     git_events: mpsc::Sender<ToolFinished>,
+    /// The channel the lazily started explore-session tools report to.
+    explore_events: mpsc::Sender<explore_tools::ToolFinished>,
     /// The agent the commit-fix sessions run on: its own command and
     /// model, distinct from the main session's.
     commit_fix: AgentOptions,
+    /// The agent the explore sessions run on: its own command and
+    /// model, distinct from the main session's.
+    explore: AgentOptions,
 }
 
 impl Runner {
     /// Creates a runner for the programming workflow.
     ///
-    /// The commit-fix session's MCP servers are not started here: they
-    /// start per fix, bound to the Git repository the agent chose, when
+    /// The delegated sessions' MCP servers are not started here: they
+    /// start per entry, bound to the directory the agent chose, when
     /// the workflow begins.
     #[must_use]
     pub fn new(
@@ -81,14 +96,18 @@ impl Runner {
         client: Arc<Client<Connected>>,
         cwd: Directory,
         git_events: mpsc::Sender<ToolFinished>,
+        explore_events: mpsc::Sender<explore_tools::ToolFinished>,
         commit_fix: AgentOptions,
+        explore: AgentOptions,
     ) -> Self {
         Self {
             workflow,
             client,
             cwd,
             git_events,
+            explore_events,
             commit_fix,
+            explore,
         }
     }
 
@@ -103,14 +122,18 @@ impl Runner {
     /// prompt channel closes, or a server channel closes.
     ///
     /// `entry` carries the commit-fix entry requests; `git` carries the
-    /// finished git tools of the fix sessions; `interrupts` carries the
-    /// session ids whose running turns the user wants stopped.
+    /// finished git tools of the fix sessions; `explore_entry` carries
+    /// the explore entry requests; `explore_tools` carries the finished
+    /// tools of the explore sessions; `interrupts` carries the session
+    /// ids whose running turns the user wants stopped.
     pub async fn run(self, session: Arc<Session<Active>>, channels: RunChannels) {
         let RunChannels {
             mut prompts,
             mut tools,
             mut entry,
             mut git,
+            mut explore_entry,
+            mut explore_tools,
             mut interrupts,
             reports,
             view,
@@ -121,7 +144,9 @@ impl Runner {
             client,
             cwd,
             git_events,
+            explore_events,
             commit_fix,
+            explore,
         } = self;
         // The main session's system prompt, prepended to the first
         // prompt when the agent lacks the `systemPrompt` capability:
@@ -136,6 +161,10 @@ impl Runner {
             running_fixes: HashMap::new(),
             finished_fixes: HashMap::new(),
             fix_sessions: HashMap::new(),
+            running_explores: HashMap::new(),
+            finished_explores: HashMap::new(),
+            explore_sessions: HashMap::new(),
+            next_exploration_id: 0,
         };
         // The drive lives outside the state, as a loop-local binding:
         // its type state transitions consume it, and rebinding keeps it
@@ -154,11 +183,13 @@ impl Runner {
         let (pending_tx, mut pending_rx) = mpsc::channel(1);
         'run: loop {
             let control = tokio::select! {
-                // Entry and git events are delivered before the turns'
-                // outcomes, so they must be observed first.
+                // Entry and tool-fact events are delivered before the
+                // turns' outcomes, so they must be observed first.
                 biased;
                 request = entry.recv() => Control::Entry(request),
                 finished = git.recv() => Control::Git(finished),
+                request = explore_entry.recv() => Control::ExploreEntry(request),
+                finished = explore_tools.recv() => Control::ExploreTool(finished),
                 event = tools.recv() => Control::Tool(event),
                 interrupt = interrupts.recv() => Control::Interrupt(interrupt),
                 settled = turns.recv() => Control::Turn(settled),
@@ -173,6 +204,8 @@ impl Runner {
                         let _ = session.cancel().await;
                     } else if let Some(fix_session) = fix_session(&state, &id) {
                         let _ = fix_session.cancel().await;
+                    } else if let Some(explore_session) = explore_session(&state, &id) {
+                        let _ = explore_session.cancel().await;
                     }
                 }
                 Control::Interrupt(None) => {
@@ -203,14 +236,40 @@ impl Runner {
                         state.hold_running(fix);
                     }
                 }
+                Control::ExploreEntry(Some(request)) => {
+                    let presentation = Presentation {
+                        reports: &reports,
+                        view: &view,
+                        tool_facts: &tool_facts,
+                        turns: &turns_tx,
+                    };
+                    if let Some(exploration) = open_explore(
+                        &cwd,
+                        &explore,
+                        &drive,
+                        &mut state.next_exploration_id,
+                        &explore_events,
+                        &presentation,
+                        request,
+                    )
+                    .await
+                    {
+                        state.hold_explore_running(exploration);
+                    }
+                }
                 Control::Entry(None)
                 | Control::Git(None)
+                | Control::ExploreEntry(None)
+                | Control::ExploreTool(None)
                 | Control::Tool(None)
                 | Control::Prompt(None)
                 | Control::Turn(None) => {
                     // A channel the runner depends on closed: the run is
                     // over.
                     break 'run;
+                }
+                Control::ExploreTool(Some(finished)) => {
+                    apply_explore_fact(&mut state, &finished);
                 }
                 Control::Git(Some(finished)) => {
                     apply_git_fact(&mut state, &finished);
@@ -225,7 +284,11 @@ impl Runner {
                         drive = updated;
                         // The run ends once the workflow completed
                         // and nothing is in flight.
-                        if completed && state.main_turn.is_none() && state.fixes_settled() {
+                        if completed
+                            && state.main_turn.is_none()
+                            && state.fixes_settled()
+                            && state.explores_settled()
+                        {
                             let text = completion_text.expect("the workflow just completed");
                             if reports.send(TurnReport::Ended(text)).await.is_err() {
                                 break 'run;
@@ -340,6 +403,78 @@ impl Runner {
                             );
                             fix.turn = None;
                         }
+                    } else if let Some(exploration_id) = state.explore_sessions.get(&id).copied() {
+                        // The exploration's last tool results may still
+                        // be in flight; drain them before settling, so a
+                        // final successful summary completes the
+                        // workflow. The other explorations' facts are
+                        // observed as they arrive.
+                        while let Ok(finished) = explore_tools.try_recv() {
+                            apply_explore_fact(&mut state, &finished);
+                        }
+                        let outcome = settle(joined);
+                        // Report the turn's end before any teardown: the
+                        // viewer releases the explore tab right away,
+                        // whatever happens next.
+                        if reports
+                            .send(TurnReport::Finished {
+                                session: id.clone(),
+                                result: outcome,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break 'run;
+                        }
+                        // The exploration is either terminal — its
+                        // workflow reached a finite state, in the
+                        // finished map — or still running, awaiting
+                        // intervention.
+                        if let Some(mut exploration) = state.take_explore_finished(&exploration_id)
+                        {
+                            // The workflow reached its finite state. The
+                            // turn has ended, so the runner's handle is
+                            // now the last one: close the session, then
+                            // delete it best-effort.
+                            shutdown_exploration(&exploration).await;
+                            exploration.answer();
+                            // The session is closed; the viewer strikes
+                            // the tab through and stops prompting it.
+                            if reports
+                                .send(TurnReport::Closed {
+                                    session: id.clone(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break 'run;
+                            }
+                            // A prompt that arrived while an exploration
+                            // ran goes out now; the explore session is
+                            // closed, unless the workflow has completed.
+                            if let Ok((_, prompt)) = pending_rx.try_recv() {
+                                let (updated, notice) =
+                                    start_main_turn(&mut state, drive, &session, prompt, &turns_tx);
+                                drive = updated;
+                                if let Some(text) = notice {
+                                    let _ = reports.send(TurnReport::Ended(text)).await;
+                                    break 'run;
+                                }
+                            }
+                        } else if let Some(exploration) =
+                            state.running_explores.get_mut(&exploration_id)
+                        {
+                            // The turn ended without the completion tool:
+                            // cancelled, refused, or out of limits. That
+                            // is an intervention point, not the workflow's
+                            // end: the explore session stays alive, and
+                            // the next prompt typed into its tab
+                            // continues it.
+                            tracing::info!(
+                                "explore turn ended without completion; awaiting intervention"
+                            );
+                            exploration.turn = None;
+                        }
                     }
                 }
                 Control::Prompt(Some((target, prompt))) => {
@@ -351,6 +486,11 @@ impl Runner {
                     // workflow is still running or already finished.
                     if let Some(id) = &target
                         && park_fix_turn(&mut state, id, &prompt, &turns_tx)
+                    {
+                        continue 'run;
+                    }
+                    if let Some(id) = &target
+                        && park_explore_turn(&mut state, id, &prompt, &turns_tx)
                     {
                         continue 'run;
                     }
@@ -677,6 +817,221 @@ async fn open_fix(
     })
 }
 
+/// Opens an explore session for `request`, returning it on success.
+///
+/// The agent's directory decides where the exploration runs: a relative
+/// path resolves against `cwd`. Unlike a fix, the directory need not be
+/// a Git repository, and several explorations can run at once, even for
+/// the same directory — each carries the unique `id` the runner
+/// assigned, by which its tools' facts are routed. On failure the
+/// verdict is `Ignored` (the drive is not running) or `Rejected` (the
+/// request is invalid, the directory is not usable, or the session
+/// failed), and `None` is returned so the main conversation can
+/// continue.
+///
+/// The presentation ends an explore session reports to and streams
+/// through: the exploration's turn reports, and the fanout targets its
+/// events reuse.
+async fn open_explore(
+    cwd: &Directory,
+    explore: &AgentOptions,
+    drive: &Drive<Programming>,
+    next_exploration_id: &mut u64,
+    explore_events: &mpsc::Sender<explore_tools::ToolFinished>,
+    presentation: &Presentation<'_>,
+    request: OpenExploreRequest,
+) -> Option<Exploration<Exploring>> {
+    let running = match drive {
+        Drive::Running(running) => running,
+        _ => {
+            let _ = request.verdict.send(ExploreVerdict::Ignored {
+                reason: "the programming workflow is not running".to_owned(),
+            });
+            return None;
+        }
+    };
+    let entry = match workflow::ExploreRequest::new(&request.directory, &request.question) {
+        Ok(entry) => entry,
+        Err(error) => {
+            let _ = request.verdict.send(ExploreVerdict::Rejected {
+                reason: format!("the explore request was invalid: {error}"),
+            });
+            return None;
+        }
+    };
+    let directory = match Directory::new(cwd.as_path().join(&request.directory)) {
+        Ok(directory) => directory,
+        Err(error) => {
+            let _ = request.verdict.send(ExploreVerdict::Rejected {
+                reason: format!(
+                    "the explore directory `{}` is not a usable directory: {error}",
+                    request.directory
+                ),
+            });
+            return None;
+        }
+    };
+    // The exploration's unique id: two explorations of the same
+    // directory can be in flight, so the directory alone cannot route
+    // their tools' facts.
+    let exploration_id = *next_exploration_id;
+    // The id space is the session's lifetime: the ids wrap long after
+    // any session has ended.
+    *next_exploration_id = next_exploration_id.wrapping_add(1);
+    let call = Explore::entry_call(&entry);
+    let started = match running.enter_explore(&call) {
+        Ok(started) => started,
+        Err(error) => {
+            let _ = request.verdict.send(ExploreVerdict::Rejected {
+                reason: format!("the explore request was rejected: {error:?}"),
+            });
+            return None;
+        }
+    };
+    // The exploration session's tools server starts now, bound to the
+    // chosen directory, and is dropped when the exploration ends.
+    let explore_server =
+        match explore_tools::serve(explore_events.clone(), exploration_id, directory.clone()).await
+        {
+            Ok(server) => server,
+            Err(error) => {
+                let _ = request.verdict.send(ExploreVerdict::Rejected {
+                    reason: format!("the explore session's tools could not be started: {error}"),
+                });
+                return None;
+            }
+        };
+    // The exploration runs in its own agent process: OpenCode registers
+    // the MCP servers of a session for the whole instance, so a session
+    // on the main process would also see the entry tools — and the
+    // explore agent might call one instead of exploring. The process
+    // comes from the explore workflow's own agent options, so the
+    // exploration can run on a different binary than the main
+    // conversation.
+    let (explore_event_tx, explore_event_rx) = mpsc::channel(32);
+    spawn_event_fanout(
+        explore_event_rx,
+        presentation.view.clone(),
+        presentation.tool_facts.clone(),
+    );
+    let explore_client = Arc::new(
+        match Client::new(explore.command.as_str())
+            .connect(explore_event_tx)
+            .await
+        {
+            Ok(client) => client,
+            Err(error) => {
+                let _ = request.verdict.send(ExploreVerdict::Rejected {
+                    reason: format!("the explore session's agent could not be started: {error}"),
+                });
+                return None;
+            }
+        },
+    );
+    // The explore session opens with the workflow's contract as its
+    // system prompt: the read-only rules, which tool ends the session,
+    // which aborts it. The entry request's data stays in the first
+    // prompt. An agent without the `systemPrompt` capability gets the
+    // contract prepended to its first prompt instead; the TUI shows it
+    // as the system prompt either way. The contract was validated in
+    // the workflow crate; the boundary to the agent protocol re-checks
+    // it, and a failure rejects the entry request instead of panicking.
+    let supports_system_prompt = explore_client.supports_system_prompt();
+    let system_prompt = match acp::SystemPrompt::new(started.system_prompt().as_str()) {
+        Ok(system_prompt) => system_prompt,
+        Err(_) => {
+            let _ = request.verdict.send(ExploreVerdict::Rejected {
+                reason: "the explore workflow's contract is empty".to_owned(),
+            });
+            return None;
+        }
+    };
+    let session = match explore_client
+        .new_session(
+            directory.as_path().to_owned(),
+            McpServers {
+                confetti: false,
+                http: vec![HttpServer {
+                    name: explore_tools::SERVER_NAME.to_owned(),
+                    url: ServerUrl::new(explore_server.url.clone())
+                        .expect("the bound explore tools server advertises a loopback http URL"),
+                }],
+            },
+            supports_system_prompt.then(|| system_prompt.clone()),
+        )
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            if let Ok(client) = Arc::try_unwrap(explore_client) {
+                let _ = client.disconnect().await;
+            }
+            let _ = request.verdict.send(ExploreVerdict::Rejected {
+                reason: format!("the explore session could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    // The exploration's model was validated at startup; a failure here
+    // is the agent drifting from its menu, so the exploration runs on
+    // the agent's default instead of failing the entry request.
+    if let Some(model) = &explore.model
+        && let Err(error) = session.set_model(model).await
+    {
+        tracing::warn!(%model, %error, "could not select the explore model; running on the agent's default");
+    }
+    for (key, value) in &explore.options {
+        if let Err(error) = session.set_config_option(key, value).await {
+            tracing::warn!(key = %key, value = %value, %error, "could not select the explore option; running on the agent's default");
+        }
+    }
+    let text = started.initial_prompt().into_inner();
+    let session = Arc::new(session);
+    // The tab exists before the first event of the new session: the
+    // viewer switches to it and sees the turn from the start. The
+    // system prompt is reported with the start, so the tab shows it
+    // above the initial prompt — also when the agent lacked the
+    // `systemPrompt` capability and the contract traveled inside the
+    // prompt instead.
+    let _ = presentation
+        .reports
+        .send(TurnReport::Started {
+            session: session.id().clone(),
+            workflow: started.definition().name().to_string(),
+            repo: Some(RepoPath::relative_to(directory.as_path(), cwd.as_path())),
+            model: session.model(),
+            prompt: text.clone(),
+            system_prompt: Some(started.system_prompt().as_str().to_owned()),
+        })
+        .await;
+    // Without the capability the contract travels with the data: the
+    // system prompt opens the first prompt.
+    let text = if supports_system_prompt {
+        text
+    } else {
+        format!("{}\n\n{text}", system_prompt.as_str())
+    };
+    let turn = spawn_turn(
+        &session,
+        Prompt(text.clone()),
+        session.id().clone(),
+        presentation.turns,
+    );
+    // The entry tool stays pending until the workflow's finite state:
+    // the verdict is answered when the exploration completes, in the
+    // explore-turn handler.
+    Some(Exploration {
+        client: explore_client,
+        session,
+        id: exploration_id,
+        directory,
+        verdict: Some(request.verdict),
+        turn: Some(turn),
+        explore_server,
+        phase: Exploring(started.run()),
+    })
+}
+
 /// The presentation ends a fix session reports to and streams through.
 struct Presentation<'a> {
     /// The turn reports for the presentation.
@@ -820,12 +1175,30 @@ struct State {
     /// runner routes by session id with, kept in step with the two
     /// maps of fixes.
     fix_sessions: HashMap<SessionId, Directory>,
+    /// The explorations whose workflow is still running, keyed by the
+    /// unique id the runner assigned to each: several can be in
+    /// flight at once, even for the same directory.
+    running_explores: HashMap<u64, Exploration<Exploring>>,
+    /// The explorations whose workflow reached its finite state,
+    /// waiting for their turn to end.
+    finished_explores: HashMap<u64, Exploration<ExploredTerminal>>,
+    /// The explore sessions' ids and their exploration ids: the index
+    /// the runner routes by session id with, kept in step with the two
+    /// maps of explorations.
+    explore_sessions: HashMap<SessionId, u64>,
+    /// The id the next exploration receives.
+    next_exploration_id: u64,
 }
 
 impl State {
     /// Whether no fix session is in flight.
     fn fixes_settled(&self) -> bool {
         self.running_fixes.is_empty() && self.finished_fixes.is_empty()
+    }
+
+    /// Whether no exploration is in flight.
+    fn explores_settled(&self) -> bool {
+        self.running_explores.is_empty() && self.finished_explores.is_empty()
     }
 
     /// Holds the fix in the running map, indexing its session.
@@ -847,6 +1220,28 @@ impl State {
         let fix = self.finished_fixes.remove(repo)?;
         self.fix_sessions.remove(fix.session.id());
         Some(fix)
+    }
+
+    /// Holds the exploration in the running map, indexing its session.
+    fn hold_explore_running(&mut self, exploration: Exploration<Exploring>) {
+        self.explore_sessions
+            .insert(exploration.session.id().clone(), exploration.id);
+        self.running_explores.insert(exploration.id, exploration);
+    }
+
+    /// Holds the exploration in the finished map, indexing its session.
+    fn hold_explore_finished(&mut self, exploration: Exploration<ExploredTerminal>) {
+        self.explore_sessions
+            .insert(exploration.session.id().clone(), exploration.id);
+        self.finished_explores.insert(exploration.id, exploration);
+    }
+
+    /// Takes the finished exploration for `id`, dropping its session's
+    /// index.
+    fn take_explore_finished(&mut self, id: &u64) -> Option<Exploration<ExploredTerminal>> {
+        let exploration = self.finished_explores.remove(id)?;
+        self.explore_sessions.remove(exploration.session.id());
+        Some(exploration)
     }
 }
 
@@ -871,6 +1266,29 @@ fn apply_git_fact(state: &mut State, finished: &ToolFinished) {
     }
 }
 
+/// Applies a finished explore tool to the running exploration it
+/// belongs to, parking the exploration in the finished map when its
+/// workflow reaches a finite state. A fact whose exploration is not
+/// running — an unknown id, or an exploration that already finished —
+/// is stale and dropped.
+fn apply_explore_fact(state: &mut State, finished: &explore_tools::ToolFinished) {
+    let Some(exploration) = state.running_explores.remove(&finished.id) else {
+        return;
+    };
+    match exploration.observe(finished) {
+        // The workflow reached its finite state: the exploration waits
+        // in the finished map for its turn to end.
+        ExploreObserved::Terminal(exploration) => {
+            state.hold_explore_finished(exploration);
+        }
+        // The fact did not end the workflow: the exploration keeps
+        // running.
+        ExploreObserved::Ongoing(exploration) => {
+            state.hold_explore_running(exploration);
+        }
+    }
+}
+
 /// The session of the fix whose session is `id`, in either phase.
 fn fix_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
     let repo = state.fix_sessions.get(id)?;
@@ -881,6 +1299,19 @@ fn fix_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
         .finished_fixes
         .get(repo)
         .map(|fix| fix.session.clone())
+}
+
+/// The session of the exploration whose session is `id`, in either
+/// phase.
+fn explore_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
+    let exploration_id = state.explore_sessions.get(id)?;
+    if let Some(exploration) = state.running_explores.get(exploration_id) {
+        return Some(exploration.session.clone());
+    }
+    state
+        .finished_explores
+        .get(exploration_id)
+        .map(|exploration| exploration.session.clone())
 }
 
 /// Parks a follow-up turn on the fix whose session is `id`, whether
@@ -908,6 +1339,36 @@ fn park_fix_turn(
         true
     } else if let Some(fix) = state.finished_fixes.get_mut(&repo) {
         fix.turn = Some(turn);
+        true
+    } else {
+        false
+    }
+}
+
+/// Parks a follow-up turn on the exploration whose session is `id`,
+/// whether the exploration is still running or already finished: the
+/// session lives across turns in both phases. Returns whether the
+/// exploration was found.
+fn park_explore_turn(
+    state: &mut State,
+    id: &SessionId,
+    text: &str,
+    turns: &mpsc::Sender<(SessionId, TurnJoin)>,
+) -> bool {
+    let Some(exploration_id) = state.explore_sessions.get(id).copied() else {
+        return false;
+    };
+    let Some(session) = explore_session(state, id) else {
+        return false;
+    };
+    let turn = spawn_turn(&session, Prompt(text.to_owned()), id.clone(), turns);
+    // The session's index and the maps are kept in step, so the
+    // exploration sits in exactly one of them.
+    if let Some(exploration) = state.running_explores.get_mut(&exploration_id) {
+        exploration.turn = Some(turn);
+        true
+    } else if let Some(exploration) = state.finished_explores.get_mut(&exploration_id) {
+        exploration.turn = Some(turn);
         true
     } else {
         false
@@ -1096,6 +1557,195 @@ impl Fix<Terminal> {
     }
 }
 
+/// An explore session in flight, in one of two phases.
+///
+/// The phases are type states: an [`Exploring`] exploration observes
+/// the explore tools' facts and transitions to an [`ExploredTerminal`]
+/// exploration when its workflow reaches its finite state — a
+/// successful `explore_summary` completes it with the summary, the
+/// explore agent's `explore_abort` abandons it. A terminal exploration
+/// has no transitions left, so a fact arriving after the end is
+/// unrepresentable and dropped by the routing in
+/// [`apply_explore_fact`].
+struct Exploration<Phase> {
+    /// The exploration's own agent process; shut down when the
+    /// exploration ends.
+    client: Arc<Client<Connected>>,
+    session: Arc<Session<Active>>,
+    /// The id the runner assigned to the exploration: its identity
+    /// among the explorations in flight, and the routing key of its
+    /// tools' facts.
+    id: u64,
+    /// The directory the exploration runs in, for logs and
+    /// presentation.
+    directory: Directory,
+    /// The entry request's verdict channel, answered once the workflow
+    /// reaches its finite state. `None` once answered.
+    verdict: Option<oneshot::Sender<ExploreVerdict>>,
+    /// The explore session's turn, while one is in flight. The session
+    /// lives across turns until the completion tool ends it, so the
+    /// slot parks between turns.
+    turn: Option<Turn>,
+    /// Keeps the explore session's MCP tools server alive; dropped
+    /// with the exploration.
+    #[allow(
+        dead_code,
+        reason = "the running server must outlive the turn to keep serving the explore session"
+    )]
+    explore_server: explore_tools::RunningServer,
+    /// The exploration's phase; carries the workflow while it runs.
+    phase: Phase,
+}
+
+/// Phase of an exploration whose workflow is still running.
+struct Exploring(Workflow<Explore, Running>);
+
+/// Phase of an exploration whose workflow reached a finite state.
+/// Terminal: no transition leaves this phase.
+enum ExploredTerminal {
+    /// The completion tool succeeded; the summary is the answer.
+    Answered {
+        completed: Workflow<Explore, Completed>,
+        summary: String,
+    },
+    /// The explore agent gave up on the question.
+    Abandoned { reason: String },
+}
+
+impl<From> Exploration<From> {
+    /// Moves the exploration into the next phase, keeping the session
+    /// and everything the exploration carries across its phases.
+    fn into_phase<To>(self, phase: To) -> Exploration<To> {
+        Exploration {
+            client: self.client,
+            session: self.session,
+            id: self.id,
+            directory: self.directory,
+            verdict: self.verdict,
+            turn: self.turn,
+            explore_server: self.explore_server,
+            phase,
+        }
+    }
+}
+
+impl Exploration<Exploring> {
+    /// Observes a finished explore tool, transitioning the exploration
+    /// when its workflow reaches its finite state.
+    fn observe(self, finished: &explore_tools::ToolFinished) -> ExploreObserved {
+        if finished.tool == explore_tools::ABORT_TOOL {
+            return self.observe_abort(finished);
+        }
+        self.observe_completion(finished)
+    }
+
+    /// Observes the abort tool: the explore agent's `explore_abort` is
+    /// the abort fact, and the workflow abandons the exploration. An
+    /// abort tool call without a reason is not the fact; the
+    /// exploration keeps running.
+    fn observe_abort(self, finished: &explore_tools::ToolFinished) -> ExploreObserved {
+        let Some(reason) = &finished.abort_reason else {
+            return ExploreObserved::Ongoing(self);
+        };
+        tracing::info!(reason, "the explore agent aborted the explore workflow");
+        ExploreObserved::Terminal(self.into_phase(ExploredTerminal::Abandoned {
+            reason: reason.clone(),
+        }))
+    }
+
+    /// Observes an explore tool other than the abort tool: a
+    /// successful call to the completion tool ends the workflow with
+    /// the summary it carried, every other result leaves it running.
+    fn observe_completion(self, finished: &explore_tools::ToolFinished) -> ExploreObserved {
+        tracing::debug!(
+            tool = %finished.tool,
+            success = finished.success,
+            "explore tool finished"
+        );
+        if !(finished.success && finished.tool == explore_tools::SUMMARY_TOOL) {
+            return ExploreObserved::Ongoing(self);
+        }
+        let Some(summary) = finished.summary.clone() else {
+            // A summary success without summary text is not the fact;
+            // the exploration keeps running.
+            return ExploreObserved::Ongoing(self);
+        };
+        let Exploration {
+            client,
+            session,
+            id,
+            directory,
+            verdict,
+            turn,
+            explore_server,
+            phase: Exploring(running),
+        } = self;
+        let result = ToolResult::success(Tool::new(finished.tool.as_str()));
+        match running.try_complete(&result) {
+            Ok(completed) => {
+                tracing::info!("explore workflow completed");
+                ExploreObserved::Terminal(Exploration {
+                    client,
+                    session,
+                    id,
+                    directory,
+                    verdict,
+                    turn,
+                    explore_server,
+                    phase: ExploredTerminal::Answered { completed, summary },
+                })
+            }
+            Err(running) => ExploreObserved::Ongoing(Exploration {
+                client,
+                session,
+                id,
+                directory,
+                verdict,
+                turn,
+                explore_server,
+                phase: Exploring(running),
+            }),
+        }
+    }
+}
+
+/// The outcome of observing an explore fact: the exploration either
+/// keeps running or has reached its finite state.
+enum ExploreObserved {
+    /// The fact did not end the workflow.
+    Ongoing(Exploration<Exploring>),
+    /// The workflow reached its finite state.
+    Terminal(Exploration<ExploredTerminal>),
+}
+
+impl Exploration<ExploredTerminal> {
+    /// Answers the entry request's verdict with the exploration's
+    /// outcome: the summary on completion, the explore agent's reason
+    /// on abandonment. The verdict has been pending since the entry
+    /// request.
+    fn answer(&mut self) {
+        let Some(verdict) = self.verdict.take() else {
+            return;
+        };
+        let response = match &self.phase {
+            ExploredTerminal::Answered { completed, summary } => {
+                let reason = completed.completion_reason();
+                tracing::info!(reason = ?reason, "explore workflow completed");
+                ExploreVerdict::Explored {
+                    summary: summary.clone(),
+                }
+            }
+            ExploredTerminal::Abandoned { reason } => {
+                tracing::info!(%reason, "explore workflow aborted");
+                ExploreVerdict::Aborted {
+                    reason: reason.clone(),
+                }
+            }
+        };
+        let _ = verdict.send(response);
+    }
+}
+
 /// Closes a finished fix's session and shuts its agent process down.
 ///
 /// The turn has ended, so the runner's handles are the last ones. The
@@ -1129,12 +1779,50 @@ async fn shutdown_fix<Phase>(fix: &Fix<Phase>) {
     }
 }
 
+/// Closes a finished exploration's session and shuts its agent process
+/// down.
+///
+/// The turn has ended, so the runner's handles are the last ones. The
+/// session closes and is deleted best-effort; the process disconnects
+/// in the background, so a slow shutdown never holds up the resumed
+/// main conversation.
+async fn shutdown_exploration<Phase>(exploration: &Exploration<Phase>) {
+    match Arc::try_unwrap(Arc::clone(&exploration.session)) {
+        Ok(session) => match session.close().await {
+            Ok(closed) => {
+                if let Err(error) = closed.delete().await {
+                    tracing::warn!(%error, "could not delete the explore session");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not close the explore session");
+            }
+        },
+        Err(_session) => {
+            tracing::warn!("could not take the last handle to the explore session");
+        }
+    }
+    if let Ok(client) = Arc::try_unwrap(Arc::clone(&exploration.client)) {
+        task::spawn(async move {
+            if let Err(error) = client.disconnect().await {
+                tracing::warn!(%error, "could not disconnect the explore client");
+            }
+        });
+    } else {
+        tracing::warn!("could not take the last handle to the explore client");
+    }
+}
+
 /// A select arm of the run loop: the channel it read and its value.
 enum Control {
     /// A commit-fix entry request, or the entry channel closed.
     Entry(Option<CommitFixRequest>),
     /// A finished git tool, or the git channel closed.
     Git(Option<ToolFinished>),
+    /// An explore entry request, or the entry channel closed.
+    ExploreEntry(Option<OpenExploreRequest>),
+    /// A finished explore tool, or the explore tools channel closed.
+    ExploreTool(Option<explore_tools::ToolFinished>),
     /// A tool event from the adapter, or the tool channel closed.
     Tool(Option<ToolEvent>),
     /// A session id whose running turn the user wants stopped, or the
@@ -1243,6 +1931,10 @@ pub struct RunChannels {
     pub entry: mpsc::Receiver<CommitFixRequest>,
     /// The finished git tools of the fix sessions.
     pub git: mpsc::Receiver<ToolFinished>,
+    /// The explore entry requests.
+    pub explore_entry: mpsc::Receiver<OpenExploreRequest>,
+    /// The finished tools of the explore sessions.
+    pub explore_tools: mpsc::Receiver<explore_tools::ToolFinished>,
     /// The session ids whose running turns the user wants stopped.
     pub interrupts: mpsc::Receiver<SessionId>,
     /// The turn reports for the presentation.

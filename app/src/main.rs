@@ -73,6 +73,11 @@ struct Cli {
     #[arg(long, value_name = "COMMAND")]
     command_commit_fix: Option<String>,
 
+    /// The agent command for the explore workflow, overriding
+    /// `--command`.
+    #[arg(long, value_name = "COMMAND")]
+    command_explore: Option<String>,
+
     /// The model for every workflow without its own `--model-<workflow>`
     /// override, as the agent's model value id (e.g. "anthropic/claude-sonnet-4.5").
     #[arg(long)]
@@ -85,6 +90,10 @@ struct Cli {
     /// The model for the commit-fix workflow, overriding `--model`.
     #[arg(long)]
     model_commit_fix: Option<String>,
+
+    /// The model for the explore workflow, overriding `--model`.
+    #[arg(long)]
+    model_explore: Option<String>,
 
     /// A session configuration option to set on every workflow without
     /// its own `--option-<workflow>` override, as `key=value` — the
@@ -105,6 +114,12 @@ struct Cli {
     /// repeated.
     #[arg(long = "option-commit-fix", value_name = "KEY=VALUE")]
     option_commit_fix: Vec<String>,
+
+    /// A session configuration option for the explore workflow,
+    /// overriding the global `--option` with the same key. May be
+    /// repeated.
+    #[arg(long = "option-explore", value_name = "KEY=VALUE")]
+    option_explore: Vec<String>,
 
     /// Run without the terminal UI: prompts are read from standard
     /// input, one per line, and turn reports are printed to standard
@@ -143,6 +158,7 @@ impl Cli {
             merge_options(&parse_options(&self.option_programming)?, &global_options);
         let commit_fix_options =
             merge_options(&parse_options(&self.option_commit_fix)?, &global_options);
+        let explore_options = merge_options(&parse_options(&self.option_explore)?, &global_options);
         Ok(WorkflowAgents {
             programming: AgentOptions {
                 command: agent_command(&self.command_programming)?,
@@ -156,6 +172,11 @@ impl Cli {
                 command: agent_command(&self.command_commit_fix)?,
                 model: self.model_commit_fix.clone().or_else(|| self.model.clone()),
                 options: commit_fix_options,
+            },
+            explore: AgentOptions {
+                command: agent_command(&self.command_explore)?,
+                model: self.model_explore.clone().or_else(|| self.model.clone()),
+                options: explore_options,
             },
         })
     }
@@ -207,6 +228,8 @@ struct WorkflowAgents {
     programming: AgentOptions,
     /// The delegated commit-fix sessions' agent.
     commit_fix: AgentOptions,
+    /// The delegated explore sessions' agent.
+    explore: AgentOptions,
 }
 
 #[tokio::main]
@@ -223,21 +246,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let agents = cli.agent_options()?;
     let cwd = Directory::new(env::current_dir().unwrap_or_else(|_| PathBuf::from("/")))?;
 
-    // The configured agent is validated before anything runs: the
+    // The configured agents are validated before anything runs: the
     // programming workflow's session is checked when it opens below,
-    // and the commit-fix agent is probed with a throwaway process up
+    // and the delegated agents are probed with a throwaway process up
     // front — a misconfigured binary or model fails at startup, not
-    // mid-fix.
-    validate_commit_fix_agent(&agents.commit_fix, &cwd).await?;
+    // mid-run.
+    validate_delegated_agent(&agents.commit_fix, &cwd, "commit-fix").await?;
+    validate_delegated_agent(&agents.explore, &cwd, "explore").await?;
 
-    // The commit-fix entry tool attaches to the main session: the agent
-    // needs it to trigger the workflow. The fix session's own servers
-    // start only when the workflow begins, bound to the Git repository
-    // the agent chose — see the runner.
+    // The workflow entry tools attach to the main session: the agent
+    // needs them to trigger the workflows. The delegated sessions' own
+    // servers start only when a workflow begins, bound to the
+    // directory the agent chose — see the runner.
     let (entry_tx, entry_rx) = mpsc::channel(8);
     let entry_server = commit_fix_open::serve(entry_tx).await?;
+    let (explore_entry_tx, explore_entry_rx) = mpsc::channel(8);
+    let explore_entry_server = explore_open::serve(explore_entry_tx).await?;
 
     let (git_tx, git_rx) = mpsc::channel(8);
+    let (explore_tools_tx, explore_tools_rx) = mpsc::channel(8);
 
     let (events_tx, events_rx) = mpsc::channel(32);
     let client = Arc::new(
@@ -265,11 +292,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 cwd.as_path().to_owned(),
                 McpServers {
                     confetti: true,
-                    http: vec![HttpServer {
-                        name: commit_fix_open::SERVER_NAME.to_owned(),
-                        url: ServerUrl::new(entry_server.url.clone())
-                            .expect("the bound entry server advertises a loopback http URL"),
-                    }],
+                    http: vec![
+                        HttpServer {
+                            name: commit_fix_open::SERVER_NAME.to_owned(),
+                            url: ServerUrl::new(entry_server.url.clone())
+                                .expect("the bound entry server advertises a loopback http URL"),
+                        },
+                        HttpServer {
+                            name: explore_open::SERVER_NAME.to_owned(),
+                            url: ServerUrl::new(explore_entry_server.url.clone())
+                                .expect("the bound entry server advertises a loopback http URL"),
+                        },
+                    ],
                 },
                 supports_system_prompt.then(|| system_prompt.clone()),
             )
@@ -297,7 +331,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         client.clone(),
         cwd.clone(),
         git_tx,
+        explore_tools_tx,
         agents.commit_fix,
+        agents.explore,
     );
     let workflow = runner.name().to_string();
     let (prompts_tx, prompts_rx) = mpsc::channel(1);
@@ -308,6 +344,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         tools: tools_rx,
         entry: entry_rx,
         git: git_rx,
+        explore_entry: explore_entry_rx,
+        explore_tools: explore_tools_rx,
         interrupts: interrupts_rx,
         reports: reports_tx,
         view: view_tx,
@@ -351,10 +389,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
 /// or the agent rejected it.
 #[derive(Debug)]
 enum ConfigError {
-    /// The commit-fix probe could not start the agent.
-    Start { error: String },
-    /// The commit-fix probe's throwaway session failed.
-    ProbeSession { error: String },
+    /// The probe could not start the agent.
+    Start {
+        workflow: &'static str,
+        error: String,
+    },
+    /// The probe's throwaway session failed.
+    ProbeSession {
+        workflow: &'static str,
+        error: String,
+    },
     /// The agent reports no model selection to configure.
     NoModelSelection {
         workflow: &'static str,
@@ -406,12 +450,12 @@ fn offered_list(offered: &[String], none: &str) -> String {
 impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Start { error } => write!(
+            Self::Start { workflow, error } => write!(
                 formatter,
-                "the commit-fix agent could not be started: {error}"
+                "the {workflow} agent could not be started: {error}"
             ),
-            Self::ProbeSession { error } => {
-                write!(formatter, "the commit-fix probe session failed: {error}")
+            Self::ProbeSession { workflow, error } => {
+                write!(formatter, "the {workflow} probe session failed: {error}")
             }
             Self::NoModelSelection { workflow, model } => write!(
                 formatter,
@@ -551,19 +595,21 @@ async fn apply_options(
     Ok(())
 }
 
-/// Probes the commit-fix agent: the workflow runs in its own process
-/// that only starts when a fix begins, so a broken command would fail
-/// the first real fix, mid-conversation. The probe starts the process
-/// once up front — with a model or session options configured, it also
-/// opens a throwaway session and selects them — so a misconfiguration
-/// fails at startup, binary, model, and options alike.
+/// Probes a delegated workflow's agent: the workflow runs in its own
+/// process that only starts when a run begins, so a broken command
+/// would fail the first real entry, mid-conversation. The probe starts
+/// the process once up front — with a model or session options
+/// configured, it also opens a throwaway session and selects them — so
+/// a misconfiguration fails at startup, binary, model, and options
+/// alike.
 ///
-/// A fix session's model problem then remains a warning: it cannot
-/// happen after this validation short of an agent that changes its menu
-/// between sessions.
-async fn validate_commit_fix_agent(
+/// A delegated session's model problem then remains a warning: it
+/// cannot happen after this validation short of an agent that changes
+/// its menu between sessions.
+async fn validate_delegated_agent(
     agent: &AgentOptions,
     cwd: &Directory,
+    workflow: &'static str,
 ) -> Result<(), ConfigError> {
     let (events_tx, events_rx) = mpsc::channel(32);
     // The events are drained by dropping the receiver: the probe never
@@ -573,6 +619,7 @@ async fn validate_commit_fix_agent(
         .connect(events_tx)
         .await
         .map_err(|error| ConfigError::Start {
+            workflow,
             error: error.to_string(),
         })?;
     let probe = async {
@@ -585,29 +632,30 @@ async fn validate_commit_fix_agent(
             .new_session(cwd.as_path().to_owned(), McpServers::default(), None)
             .await
             .map_err(|error| ConfigError::ProbeSession {
+                workflow,
                 error: error.to_string(),
             })?;
         if let Some(model) = &agent.model {
-            apply_model(&session, model, "commit-fix")?;
+            apply_model(&session, model, workflow)?;
             // The model is selectable: select it once, so an agent that
             // advertises the value but rejects the set fails here, too.
             session
                 .set_model(model)
                 .await
                 .map_err(|error| ConfigError::ModelRejected {
-                    workflow: "commit-fix",
+                    workflow,
                     model: model.clone(),
                     error: error.to_string(),
                 })?;
         }
-        apply_options(&session, &agent.options, "commit-fix").await?;
+        apply_options(&session, &agent.options, workflow).await?;
         let _ = session.close().await;
         Ok(())
     };
     let result = probe.await;
     let _ = client.disconnect().await;
     if result.is_ok() {
-        tracing::debug!(command = %agent.command, "the commit-fix agent validated");
+        tracing::debug!(workflow, command = %agent.command, "the delegated agent validated");
     }
     result
 }
