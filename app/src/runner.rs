@@ -137,6 +137,7 @@ impl Runner {
             main_turn: None,
             running_fixes: HashMap::new(),
             finished_fixes: HashMap::new(),
+            fix_sessions: HashMap::new(),
         };
         // The turns' results arrive tagged with their session: the
         // main session's and every fix session's turns report through
@@ -194,7 +195,7 @@ impl Runner {
                     )
                     .await
                     {
-                        state.running_fixes.insert(fix.repo.clone(), fix);
+                        state.hold_running(fix);
                     }
                 }
                 Control::Entry(None)
@@ -267,7 +268,7 @@ impl Runner {
                                 pending_prompt = Some((target, prompt));
                             }
                         }
-                    } else if let Some(repo) = fix_repo(&state, &id) {
+                    } else if let Some(repo) = state.fix_sessions.get(&id).cloned() {
                         // The fix's last tool results may still be in
                         // flight; drain them before settling, so a final
                         // successful commit completes the workflow. The
@@ -292,7 +293,7 @@ impl Runner {
                         // The fix is either terminal — its workflow
                         // reached a finite state, in the finished map —
                         // or still running, awaiting intervention.
-                        if let Some(mut fix) = state.finished_fixes.remove(&repo) {
+                        if let Some(mut fix) = state.take_finished(&repo) {
                             // The workflow reached its finite state. The
                             // turn has ended, so the runner's handle is
                             // now the last one: close the session, then
@@ -341,8 +342,7 @@ impl Runner {
                     // turn continues the fix session — whether its
                     // workflow is still running or already finished.
                     if let Some(id) = &target
-                        && (park_turn(&mut state.running_fixes, id, &prompt, &turns_tx)
-                            || park_turn(&mut state.finished_fixes, id, &prompt, &turns_tx))
+                        && park_fix_turn(&mut state, id, &prompt, &turns_tx)
                     {
                         continue 'run;
                     }
@@ -803,12 +803,37 @@ struct State {
     /// The commit-fix sessions whose workflow reached its finite
     /// state, waiting for their turn to end.
     finished_fixes: HashMap<Directory, Fix<Terminal>>,
+    /// The fix sessions' ids and their repositories: the index the
+    /// runner routes by session id with, kept in step with the two
+    /// maps of fixes.
+    fix_sessions: HashMap<SessionId, Directory>,
 }
 
 impl State {
     /// Whether no fix session is in flight.
     fn fixes_settled(&self) -> bool {
         self.running_fixes.is_empty() && self.finished_fixes.is_empty()
+    }
+
+    /// Holds the fix in the running map, indexing its session.
+    fn hold_running(&mut self, fix: Fix<Ongoing>) {
+        self.fix_sessions
+            .insert(fix.session.id().clone(), fix.repo.clone());
+        self.running_fixes.insert(fix.repo.clone(), fix);
+    }
+
+    /// Holds the fix in the finished map, indexing its session.
+    fn hold_finished(&mut self, fix: Fix<Terminal>) {
+        self.fix_sessions
+            .insert(fix.session.id().clone(), fix.repo.clone());
+        self.finished_fixes.insert(fix.repo.clone(), fix);
+    }
+
+    /// Takes the finished fix for `repo`, dropping its session's index.
+    fn take_finished(&mut self, repo: &Directory) -> Option<Fix<Terminal>> {
+        let fix = self.finished_fixes.remove(repo)?;
+        self.fix_sessions.remove(fix.session.id());
+        Some(fix)
     }
 }
 
@@ -820,72 +845,60 @@ fn apply_git_fact(state: &mut State, finished: &ToolFinished) {
     let Some(fix) = state.running_fixes.remove(&finished.repo) else {
         return;
     };
-    let repo = fix.repo.clone();
     match fix.observe(finished) {
         // The workflow reached its finite state: the fix waits in the
         // finished map for its turn to end.
         Observed::Terminal(fix) => {
-            state.finished_fixes.insert(repo, fix);
+            state.hold_finished(fix);
         }
         // The fact did not end the workflow: the fix keeps running.
         Observed::Ongoing(fix) => {
-            state.running_fixes.insert(repo, fix);
+            state.hold_running(fix);
         }
     }
-}
-
-/// The repository of the fix whose session is `id`, in either phase.
-fn fix_repo(state: &State, id: &SessionId) -> Option<Directory> {
-    if let Some((repo, _)) = state
-        .running_fixes
-        .iter()
-        .find(|(_, fix)| fix.session.id() == id)
-    {
-        return Some(repo.clone());
-    }
-    state
-        .finished_fixes
-        .iter()
-        .find(|(_, fix)| fix.session.id() == id)
-        .map(|(repo, _)| repo.clone())
 }
 
 /// The session of the fix whose session is `id`, in either phase.
 fn fix_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
-    if let Some(fix) = state
-        .running_fixes
-        .values()
-        .find(|fix| fix.session.id() == id)
-    {
+    let repo = state.fix_sessions.get(id)?;
+    if let Some(fix) = state.running_fixes.get(repo) {
         return Some(fix.session.clone());
     }
     state
         .finished_fixes
-        .values()
-        .find(|fix| fix.session.id() == id)
+        .get(repo)
         .map(|fix| fix.session.clone())
 }
 
 /// Parks a follow-up turn on the fix whose session is `id`, whether
 /// the fix is still running or already finished: the session lives
 /// across turns in both phases. Returns whether the fix was found.
-fn park_turn<P>(
-    fixes: &mut HashMap<Directory, Fix<P>>,
+fn park_fix_turn(
+    state: &mut State,
     id: &SessionId,
     text: &str,
     turns: &mpsc::Sender<(SessionId, TurnJoin)>,
 ) -> bool {
-    let Some(fix) = fixes.values_mut().find(|fix| fix.session.id() == id) else {
+    let Some((repo, session)) = state
+        .fix_sessions
+        .get(id)
+        .cloned()
+        .zip(fix_session(state, id))
+    else {
         return false;
     };
-    let session = fix.session.clone();
-    fix.turn = Some(spawn_turn(
-        &session,
-        Prompt(text.to_owned()),
-        session.id().clone(),
-        turns,
-    ));
-    true
+    let turn = spawn_turn(&session, Prompt(text.to_owned()), id.clone(), turns);
+    // The session's index and the maps are kept in step, so the fix
+    // sits in exactly one of them.
+    if let Some(fix) = state.running_fixes.get_mut(&repo) {
+        fix.turn = Some(turn);
+        true
+    } else if let Some(fix) = state.finished_fixes.get_mut(&repo) {
+        fix.turn = Some(turn);
+        true
+    } else {
+        false
+    }
 }
 
 /// A commit-fix session in flight, in one of two phases.
