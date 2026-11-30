@@ -40,8 +40,8 @@ use kid_agentic_coding_paths::Directory;
 use kid_agentic_coding_rust_tools_mcp as rust_tools;
 use kid_agentic_coding_tui::{RepoPath, TurnReport};
 use kid_agentic_coding_workflow::{
-    CommitFix, Completed, Defined, Programming, Running, Started, Tool, ToolEvent, ToolResult,
-    Workflow, WorkflowCompletionReason, WorkflowName, WorkflowPromptProvider,
+    CommitFix, Completed, Defined, Programming, Running, SessionContract, Started, Tool, ToolEvent,
+    ToolResult, Workflow, WorkflowCompletionReason, WorkflowName, WorkflowPromptProvider,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{self, JoinError, JoinHandle};
@@ -130,7 +130,7 @@ impl Runner {
         // TUI shows it as the system prompt either way.
         let system_prompt = client
             .supports_system_prompt()
-            .then(|| workflow.system_prompt().into_inner());
+            .then(|| workflow.system_prompt());
         let mut state = State {
             drive: Some(Drive::First(workflow.start())),
             system_prompt,
@@ -569,10 +569,20 @@ async fn open_fix(
     // request's data stays in the first prompt. An agent without the
     // `systemPrompt` capability gets the contract prepended to its
     // first prompt instead; the TUI shows it as the system prompt
-    // either way.
+    // either way. The contract was validated in the workflow crate;
+    // the boundary to the agent protocol re-checks it, and a failure
+    // rejects the entry request instead of panicking.
     let supports_system_prompt = fix_client.supports_system_prompt();
-    let system_prompt = kid_agentic_coding_acp::SystemPrompt::new(started.system_prompt().as_str())
-        .expect("the workflow's system prompt is non-empty");
+    let system_prompt =
+        match kid_agentic_coding_acp::SystemPrompt::new(started.system_prompt().as_str()) {
+            Ok(system_prompt) => system_prompt,
+            Err(_) => {
+                let _ = request.verdict.send(CommitFixVerdict::Rejected {
+                    reason: "the commit-fix workflow's contract is empty".to_owned(),
+                });
+                return None;
+            }
+        };
     let session = match fix_client
         .new_session(
             repo.as_path().to_owned(),
@@ -624,7 +634,7 @@ async fn open_fix(
             repo: Some(shown),
             model: session.model(),
             prompt: text.clone(),
-            system_prompt: Some(started.system_prompt().into_inner()),
+            system_prompt: Some(started.system_prompt().as_str().to_owned()),
         })
         .await;
     // Without the capability the contract travels with the data: the
@@ -732,7 +742,11 @@ fn start_main_turn(
 /// Prepends the main session's system prompt to the first prompt when
 /// the agent lacks the `systemPrompt` capability: the contract travels
 /// with the data one way or the other.
-fn carry_system_prompt(system_prompt: &Option<String>, first: bool, text: String) -> String {
+fn carry_system_prompt(
+    system_prompt: &Option<SessionContract>,
+    first: bool,
+    text: String,
+) -> String {
     match (system_prompt, first) {
         (Some(system_prompt), true) => format!("{system_prompt}\n\n{text}"),
         _ => text,
@@ -780,7 +794,7 @@ struct State {
     drive: Option<Drive<Programming>>,
     /// The main session's system prompt, prepended to the first
     /// prompt when the agent lacks the `systemPrompt` capability.
-    system_prompt: Option<String>,
+    system_prompt: Option<SessionContract>,
     /// The main session's turn in flight, if any.
     main_turn: Option<Turn>,
     /// The commit-fix sessions whose workflow is still running, at
@@ -1283,7 +1297,9 @@ mod tests {
 
     #[test]
     fn the_system_prompt_opens_the_first_prompt_without_the_capability() {
-        let system_prompt = Some("Do not use the shell tool.".to_owned());
+        let system_prompt = Some(
+            SessionContract::new("Do not use the shell tool.").expect("the contract is non-empty"),
+        );
 
         assert_eq!(
             carry_system_prompt(&system_prompt, true, "Fix the parser".to_owned()),

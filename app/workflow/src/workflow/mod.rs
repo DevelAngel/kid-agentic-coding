@@ -13,7 +13,7 @@ mod state;
 pub use definition::{WorkflowCompletionReason, WorkflowDefinition, WorkflowName, WorkflowPrompt};
 pub use kind::{
     CommitFix, CommitFixRequest, EntryError, InitialWorkflow, ParameterError, Planning,
-    Programming, RepoLocation, Tldr, What, Why, WorkflowPromptProvider,
+    Programming, RepoLocation, SessionContract, Tldr, What, Why, WorkflowPromptProvider,
 };
 pub use state::{Completed, Defined, Running, Started};
 
