@@ -14,7 +14,7 @@ pub use definition::{WorkflowCompletionReason, WorkflowDefinition, WorkflowName,
 pub use kind::{
     CommitFix, CommitFixRequest, EntryError, Explore, ExploreRequest, Implement, ImplementRequest,
     InitialWorkflow, ParameterError, Planning, Programming, Question, RepoLocation,
-    SessionContract, Task, Tldr, What, Why, WorkflowPromptProvider,
+    SessionContract, Task, Tldr, Verify, VerifyRequest, What, Why, WorkflowPromptProvider,
 };
 pub use state::{Completed, Defined, Running, Started};
 

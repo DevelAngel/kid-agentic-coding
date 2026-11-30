@@ -29,6 +29,18 @@ const IMPLEMENT_SUMMARY_TOOL: &str = "implement_summary";
 /// ends the workflow with an error.
 const IMPLEMENT_ABORT_TOOL: &str = "implement_abort";
 
+/// The entry tool of the verify workflow.
+const VERIFY_ENTRY_TOOL: &str = "verify_change";
+
+/// The verify session's completion tool: its successful call with the
+/// report ends the workflow as a pass.
+const VERIFY_SUMMARY_TOOL: &str = "verify_summary";
+
+/// The verify session's abort tool, by which the verify agent ends the
+/// workflow with an error: the deficiencies it found, or why the
+/// change could not be reviewed at all.
+const VERIFY_ABORT_TOOL: &str = "verify_abort";
+
 /// The entry server the agent addresses for the commit-fix workflow's
 /// entry tool: MCP tool names are qualified with their server.
 ///
@@ -72,6 +84,20 @@ const IMPLEMENT_OPEN_SERVER: &str = "implement-open-tools";
 /// It mirrors `implement_tools::SERVER_NAME`; the workflow crate
 /// cannot depend on that crate, which depends back on it.
 const IMPLEMENT_SESSION_SERVER: &str = "implement-session-tools";
+
+/// The entry server the agent addresses for the verify workflow's
+/// entry tool: MCP tool names are qualified with their server.
+///
+/// It mirrors `verify_open::SERVER_NAME`; the workflow crate cannot
+/// depend on that crate, which depends back on it.
+const VERIFY_OPEN_SERVER: &str = "verify-open-tools";
+
+/// The verify session's own tools server, as the agent addresses it:
+/// MCP tool names are qualified with their server.
+///
+/// It mirrors `verify_tools::SERVER_NAME`; the workflow crate cannot
+/// depend on that crate, which depends back on it.
+const VERIFY_SESSION_SERVER: &str = "verify-session-tools";
 
 /// Why a parameter value is not acceptable.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -181,6 +207,14 @@ pub struct Implement {
     request: ImplementRequest,
 }
 
+/// The verify workflow's kind: a read-only review session that judges
+/// one change in one directory against the quality requirements,
+/// ended by its verdict.
+#[cfg_attr(test, derive(Debug))]
+pub struct Verify {
+    request: VerifyRequest,
+}
+
 /// The explore entry request, as the entry tool's input carries it
 /// and as the runner builds it.
 ///
@@ -231,7 +265,6 @@ pub struct ImplementRequest {
     pub cwd: RepoLocation,
     pub task: Task,
 }
-
 impl ImplementRequest {
     /// Builds the request from the raw strings the entry tool carries.
     ///
@@ -241,6 +274,50 @@ impl ImplementRequest {
         Ok(Self {
             cwd: RepoLocation::new(cwd)?,
             task: Task::new(task)?,
+        })
+    }
+
+    /// The request the entry tool's input carries.
+    fn from_input(input: &Value) -> Result<Self, EntryError> {
+        serde_json::from_value(input.clone())
+            .map_err(|error| EntryError::InvalidParameters(error.to_string()))
+    }
+}
+
+/// The verify entry request, as the entry tool's input carries it and
+/// as the runner builds it.
+///
+/// It names the change to review the way a commit-fix request names
+/// the change to commit: a one-line summary, the motivation, and what
+/// changed — the reviewer reads the change in the directory, the
+/// request tells it what it is looking at and why it exists.
+///
+/// The entry tool names the directory `cwd` — the agent passes the
+/// directory the way it names a working directory — and the field
+/// mirrors that wire name. The directory need not be a Git
+/// repository: reviewing works in any folder the agent can read.
+///
+/// Every parameter newtype validates itself; deserializing the wire
+/// format re-runs exactly that validation, so nothing else checks.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct VerifyRequest {
+    pub cwd: RepoLocation,
+    pub tldr: Tldr,
+    pub why: Why,
+    pub what: What,
+}
+
+impl VerifyRequest {
+    /// Builds the request from the raw strings the entry tool carries.
+    ///
+    /// The parameter newtypes validate; an empty or blank string is a
+    /// [`ParameterError`].
+    pub fn new(cwd: &str, tldr: &str, why: &str, what: &str) -> Result<Self, ParameterError> {
+        Ok(Self {
+            cwd: RepoLocation::new(cwd)?,
+            tldr: Tldr::new(tldr)?,
+            why: Why::new(why)?,
+            what: What::new(what)?,
         })
     }
 
@@ -306,6 +383,36 @@ impl Implement {
         WorkflowDefinition::default()
             .named("implement")
             .entered_by(Tool::new(IMPLEMENT_ENTRY_TOOL))
+            .with_tools(tools)
+            .completes_on_successful_tool(summary)
+    }
+}
+
+impl Verify {
+    /// The entry tool call that starts a verify workflow for a typed
+    /// `request`.
+    ///
+    /// The call's input is the request, serialized; building the call
+    /// from the typed struct turns a missing or misspelled field into
+    /// a compile error instead of a runtime rejection.
+    #[must_use]
+    pub fn entry_call(request: &VerifyRequest) -> ToolCall {
+        ToolCall::new(
+            Tool::new(VERIFY_ENTRY_TOOL),
+            serde_json::to_value(request)
+                .expect("the verify request serializes to its wire format"),
+        )
+    }
+
+    fn definition() -> WorkflowDefinition {
+        let summary = Tool::new(VERIFY_SUMMARY_TOOL);
+        let tools = ToolSet::default()
+            .with(summary.clone())
+            .with(Tool::new(VERIFY_ABORT_TOOL));
+
+        WorkflowDefinition::default()
+            .named("verify")
+            .entered_by(Tool::new(VERIFY_ENTRY_TOOL))
             .with_tools(tools)
             .completes_on_successful_tool(summary)
     }
@@ -456,7 +563,23 @@ impl Workflow<Programming, Defined> {
              `{IMPLEMENT_OPEN_SERVER}` server enters an implement \
              workflow, which carries out a task in a directory in its \
              own write session and returns a summary of what changed; \
-             several implement workflows can be in flight at once."
+             several implement workflows can be in flight at once.\n\n\
+             Calling the `{VERIFY_ENTRY_TOOL}` tool of the \
+             `{VERIFY_OPEN_SERVER}` server enters a verify workflow, \
+             which reviews a change in a directory in its own \
+             read-only session against the quality requirements — \
+             idiomatic style for the language, the newtype, builder, \
+             and type-state patterns where they fit, and invariants \
+             checked at compile time rather than at run time — and \
+             reports its verdict; several verify workflows can be in \
+             flight at once.\n\n\
+             Implement and verify form the implement loop: enter an \
+             implement workflow for a task, then a verify workflow for \
+             the change it made. A change the verify workflow reports \
+             deficient comes back as an error naming the \
+             deficiencies: enter an implement workflow again to fix \
+             them, and verify again. The loop is closed when a verify \
+             workflow reports the change as meeting the requirements."
         ))
         .expect("the workflow's contract is static and non-empty")
     }
@@ -533,6 +656,24 @@ impl Workflow<Programming, Running> {
             Err(error) => Err(error),
         }
     }
+
+    /// Enters a verify workflow for an entry tool `call`.
+    ///
+    /// The caller stays running: several verify workflows can be in
+    /// flight at once, even for the same directory, so the entry does
+    /// not hold the caller.
+    pub fn enter_verify(&self, call: &ToolCall) -> Result<Workflow<Verify, Started>, EntryError> {
+        if call.tool().name() != VERIFY_ENTRY_TOOL {
+            return Err(EntryError::NotEntryTool);
+        }
+        match VerifyRequest::from_input(call.input()) {
+            Ok(request) => {
+                let kind = Verify { request };
+                Ok(Workflow::from_parts(kind, Verify::definition()).start())
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 impl Workflow<Explore, Started> {
@@ -593,6 +734,12 @@ impl Workflow<Implement, Started> {
              commit-fix workflow's job. Do not use the shell tool; when \
              the directory holds a Rust project, use the rust tools \
              server's tools to build and test.\n\n\
+             The change you make is reviewed afterwards by a verify \
+             workflow: carry the task out so the code meets the \
+             quality requirements — idiomatic style for the language, \
+             the newtype, builder, and type-state patterns where they \
+             fit, and invariants checked at compile time rather than \
+             at run time — not only so it works.\n\n\
              Finish by calling the `{IMPLEMENT_SUMMARY_TOOL}` tool of \
              the `{IMPLEMENT_SESSION_SERVER}` server with your summary: \
              prose that names the files and symbols you changed, not \
@@ -614,6 +761,66 @@ impl Workflow<Implement, Started> {
     pub fn initial_prompt(&self) -> WorkflowPrompt {
         let ImplementRequest { cwd, task } = &self.kind.request;
         WorkflowPrompt::new(format!("Implement in {cwd}.\n\nTask: {task}"))
+    }
+}
+
+impl Workflow<Verify, Started> {
+    /// The system prompt the verify session opens with.
+    ///
+    /// The contract is static per session: the read-only rules, the
+    /// quality requirements the review judges, which tool ends the
+    /// session as a pass, and which aborts it. It travels as the
+    /// session's `systemPrompt` (append mode), so the per-request
+    /// prompt stays data only.
+    ///
+    /// The contract is born as a [`SessionContract`]: validated once,
+    /// here, and never re-checked by its consumers.
+    pub fn system_prompt(&self) -> SessionContract {
+        SessionContract::new(&format!(
+            "Handle tasks within the Verify workflow: review the change the \
+             request describes, read-only, against the quality \
+             requirements.\n\n\
+             Do not change anything: do not create, modify, or delete \
+             files, do not stage or commit. Read, search, and inspect \
+             only. When the directory holds a Rust project, use the \
+             rust tools server's tools to build and test; they inform \
+             the review, and never change the code.\n\n\
+             Judge the code against the quality requirements: idiomatic \
+             style for the language, the newtype, builder, and \
+             type-state patterns where they fit, and invariants checked \
+             at compile time rather than at run time. The goal is code \
+             that is readable, maintainable, and as correct as the \
+             compiler can make it.\n\n\
+             If the change meets the requirements, call the \
+             `{VERIFY_SUMMARY_TOOL}` tool of the `{VERIFY_SESSION_SERVER}` \
+             server with your report: prose that names the files and \
+             symbols you judged and the grounds you judged them on, not \
+             diffs or file contents. Its success ends this session, and \
+             the report is the verdict the caller receives.\n\n\
+             If the change does not meet the requirements, call the \
+             `{VERIFY_ABORT_TOOL}` tool of the same server with the \
+             deficiencies: its call aborts this workflow, and the \
+             caller receives the deficiencies as the error. Call it \
+             likewise when the change cannot be reviewed at all."
+        ))
+        .expect("the workflow's contract is static and non-empty")
+    }
+
+    /// The verify session's first prompt: the entry request's data.
+    ///
+    /// The workflow contract lives in the system prompt
+    /// ([`system_prompt`](Self::system_prompt)); the request varies per
+    /// review and is all that is left here.
+    pub fn initial_prompt(&self) -> WorkflowPrompt {
+        let VerifyRequest {
+            cwd,
+            tldr,
+            why,
+            what,
+        } = &self.kind.request;
+        WorkflowPrompt::new(format!(
+            "Verify the change in {cwd}.\n\nTL;DR: {tldr}\nWhy: {why}\nWhat: {what}"
+        ))
     }
 }
 
@@ -1087,5 +1294,149 @@ mod tests {
             programming.enter_implement(&call),
             Err(EntryError::NotEntryTool)
         ));
+    }
+
+    fn verify_request() -> VerifyRequest {
+        VerifyRequest::new(
+            "/repo",
+            "Rename the parser module to parse.",
+            "The name collides with the parser crate.",
+            "parser.rs became parse.rs, and its callers follow.",
+        )
+        .expect("valid parameters")
+    }
+
+    #[test]
+    fn the_verify_definition_declares_summary_and_abort() {
+        let definition = Verify::definition();
+
+        assert_eq!(definition.name().as_str(), "verify");
+        assert_eq!(
+            definition.entry_tool().map(Tool::name),
+            Some(VERIFY_ENTRY_TOOL)
+        );
+        assert!(definition.tools().contains(VERIFY_SUMMARY_TOOL));
+        assert!(definition.tools().contains(VERIFY_ABORT_TOOL));
+        assert_eq!(
+            definition.exit_tool().map(CompletionTool::name),
+            Some(VERIFY_SUMMARY_TOOL)
+        );
+    }
+
+    #[test]
+    fn the_verify_system_prompt_carries_the_review_contract() {
+        let started = Workflow::<Programming, Defined>::initial()
+            .start()
+            .run()
+            .enter_verify(&Verify::entry_call(&verify_request()))
+            .expect("valid entry parameters");
+
+        let system_prompt = started.system_prompt();
+        let system_prompt = system_prompt.as_str();
+        assert!(system_prompt.starts_with("Handle tasks within the Verify workflow"));
+        assert!(system_prompt.contains("read-only"));
+        assert!(system_prompt.contains("Do not change anything"));
+        assert!(system_prompt.contains("idiomatic"));
+        assert!(system_prompt.contains("newtype, builder, and type-state patterns"));
+        assert!(system_prompt.contains("invariants checked at compile time"));
+        assert!(system_prompt.contains("the `verify_summary` tool"));
+        assert!(system_prompt.contains("call the `verify_abort` tool"));
+        // The contract is per session: no request data in it.
+        assert!(!system_prompt.contains("/repo"));
+        assert!(!system_prompt.contains("Rename the parser module"));
+    }
+
+    #[test]
+    fn the_verify_initial_prompt_carries_the_request() {
+        let started = Workflow::<Programming, Defined>::initial()
+            .start()
+            .run()
+            .enter_verify(&Verify::entry_call(&verify_request()))
+            .expect("valid entry parameters");
+
+        assert_eq!(
+            started.initial_prompt().as_str(),
+            "Verify the change in /repo.\n\n\
+             TL;DR: Rename the parser module to parse.\n\
+             Why: The name collides with the parser crate.\n\
+             What: parser.rs became parse.rs, and its callers follow."
+        );
+    }
+
+    #[test]
+    fn verify_entry_keeps_the_caller_running() {
+        let programming = Workflow::<Programming, Defined>::initial().start().run();
+
+        let first = programming.enter_verify(&Verify::entry_call(&verify_request()));
+        let second = programming.enter_verify(&Verify::entry_call(&verify_request()));
+
+        assert!(first.is_ok());
+        // Several verifies can be in flight at once, even for the same
+        // directory.
+        assert!(second.is_ok());
+        assert_eq!(programming.prompt("next".to_owned()).as_str(), "next");
+    }
+
+    #[test]
+    fn verify_entry_call_round_trips_through_enter_verify() {
+        let call = Verify::entry_call(&verify_request());
+        let started = Workflow::<Programming, Defined>::initial()
+            .start()
+            .run()
+            .enter_verify(&call)
+            .expect("entry call is accepted");
+
+        assert!(
+            started
+                .initial_prompt()
+                .as_str()
+                .contains("Rename the parser module")
+        );
+    }
+
+    #[test]
+    fn a_blank_tldr_rejects_the_verify_entry() {
+        let programming = Workflow::<Programming, Defined>::initial().start().run();
+        // The wire format is written by hand on purpose: a blank TL;DR
+        // is invalid, so the typed struct cannot carry it.
+        #[expect(
+            clippy::disallowed_macros,
+            reason = "the blank tldr is invalid, so the typed struct cannot carry it"
+        )]
+        let call = ToolCall::new(
+            Tool::new(VERIFY_ENTRY_TOOL),
+            json!({ "cwd": "/repo", "tldr": "  ", "why": "why", "what": "what" }),
+        );
+
+        assert!(matches!(
+            programming.enter_verify(&call),
+            Err(EntryError::InvalidParameters(_))
+        ));
+    }
+
+    #[test]
+    fn other_tools_do_not_enter_verify() {
+        let programming = Workflow::<Programming, Defined>::initial().start().run();
+        #[expect(
+            clippy::disallowed_macros,
+            reason = "the entry tool's input is never deserialized here; an empty object needs no typed struct"
+        )]
+        let call = ToolCall::new(Tool::new("git_status"), serde_json::json!({}));
+
+        assert!(matches!(
+            programming.enter_verify(&call),
+            Err(EntryError::NotEntryTool)
+        ));
+    }
+
+    #[test]
+    fn the_programming_system_prompt_carries_the_implement_loop() {
+        let workflow = Workflow::<Programming, Defined>::initial();
+
+        let system_prompt = workflow.system_prompt();
+        let system_prompt = system_prompt.as_str();
+        assert!(system_prompt.contains("the `verify_change` tool"));
+        assert!(system_prompt.contains("Implement and verify form the implement loop"));
+        assert!(system_prompt.contains("several verify workflows can be in flight"));
     }
 }
