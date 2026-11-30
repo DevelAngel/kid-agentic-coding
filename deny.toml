@@ -42,6 +42,7 @@ deny = [
         "kid-agentic-coding-implement-tools-mcp",
         "kid-agentic-coding-verify-tools-mcp",
         "kid-agentic-coding-review-tools-mcp",
+        "kid-agentic-coding-specify-tools-mcp",
         "kid-agentic-coding-tui",
     ] },
     { crate = "kid-agentic-coding-log-buffer", reason = "only app and tui consume the log buffer", wrappers = [
@@ -69,6 +70,7 @@ deny = [
         "kid-agentic-coding-implement-open-mcp",
         "kid-agentic-coding-verify-open-mcp",
         "kid-agentic-coding-review-open-mcp",
+        "kid-agentic-coding-specify-open-mcp",
     ] },
     { crate = "kid-agentic-coding-commit-fix-open-mcp", reason = "only app may wire the commit-fix entry tool", wrappers = [
         "kid-agentic-coding-app",
@@ -83,6 +85,9 @@ deny = [
         "kid-agentic-coding-app",
     ] },
     { crate = "kid-agentic-coding-review-open-mcp", reason = "only app may wire the review entry tool", wrappers = [
+        "kid-agentic-coding-app",
+    ] },
+    { crate = "kid-agentic-coding-specify-open-mcp", reason = "only app may wire the specify entry tool", wrappers = [
         "kid-agentic-coding-app",
     ] },
     { crate = "kid-agentic-coding-acp", reason = "only app, info and tui may talk to the agent over ACP", wrappers = [

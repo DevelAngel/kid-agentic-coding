@@ -53,6 +53,17 @@ const REVIEW_SUMMARY_TOOL: &str = "review_summary";
 /// could not be reviewed at all.
 const REVIEW_ABORT_TOOL: &str = "review_abort";
 
+/// The entry tool of the specify workflow.
+const SPECIFY_ENTRY_TOOL: &str = "specify_task";
+
+/// The specify session's completion tool: its successful call with the
+/// spec ends the workflow.
+const SPECIFY_SUMMARY_TOOL: &str = "specify_summary";
+
+/// The specify session's abort tool, by which the specify agent ends
+/// the workflow with an error.
+const SPECIFY_ABORT_TOOL: &str = "specify_abort";
+
 /// The entry server the agent addresses for the commit-fix workflow's
 /// entry tool: MCP tool names are qualified with their server.
 ///
@@ -124,6 +135,20 @@ const REVIEW_OPEN_SERVER: &str = "review-open-tools";
 /// It mirrors `review_tools::SERVER_NAME`; the workflow crate cannot
 /// depend on that crate, which depends back on it.
 const REVIEW_SESSION_SERVER: &str = "review-session-tools";
+
+/// The entry server the agent addresses for the specify workflow's
+/// entry tool: MCP tool names are qualified with their server.
+///
+/// It mirrors `specify_open::SERVER_NAME`; the workflow crate cannot
+/// depend on that crate, which depends back on it.
+const SPECIFY_OPEN_SERVER: &str = "specify-open-tools";
+
+/// The specify session's own tools server, as the agent addresses it:
+/// MCP tool names are qualified with their server.
+///
+/// It mirrors `specify_tools::SERVER_NAME`; the workflow crate cannot
+/// depend on that crate, which depends back on it.
+const SPECIFY_SESSION_SERVER: &str = "specify-session-tools";
 
 /// Why a parameter value is not acceptable.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -253,6 +278,14 @@ pub struct Verify {
 #[cfg_attr(test, derive(Debug))]
 pub struct Review {
     request: ReviewRequest,
+}
+
+/// The specify workflow's kind: an interactive read-only session that
+/// develops a shared understanding of one task in one directory with
+/// the caller, ended by its spec.
+#[cfg_attr(test, derive(Debug))]
+pub struct Specify {
+    request: SpecifyRequest,
 }
 
 /// The explore entry request, as the entry tool's input carries it
@@ -408,6 +441,43 @@ impl ReviewRequest {
     }
 }
 
+/// The specify entry request, as the entry tool's input carries it and
+/// as the runner builds it.
+///
+/// The request carries the task to specify, in prose — it may be
+/// under-specified: sharpening it is the specify session's job. The
+/// entry tool names the directory `cwd` — the agent passes the
+/// directory the way it names a working directory — and the field
+/// mirrors that wire name. The directory need not be a Git
+/// repository: specifying works in any folder the agent can read.
+///
+/// Every parameter newtype validates itself; deserializing the wire
+/// format re-runs exactly that validation, so nothing else checks.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct SpecifyRequest {
+    pub cwd: RepoLocation,
+    pub task: Task,
+}
+
+impl SpecifyRequest {
+    /// Builds the request from the raw strings the entry tool carries.
+    ///
+    /// The parameter newtypes validate; an empty or blank string is a
+    /// [`ParameterError`].
+    pub fn new(cwd: &str, task: &str) -> Result<Self, ParameterError> {
+        Ok(Self {
+            cwd: RepoLocation::new(cwd)?,
+            task: Task::new(task)?,
+        })
+    }
+
+    /// The request the entry tool's input carries.
+    fn from_input(input: &Value) -> Result<Self, EntryError> {
+        serde_json::from_value(input.clone())
+            .map_err(|error| EntryError::InvalidParameters(error.to_string()))
+    }
+}
+
 impl Explore {
     /// The entry tool call that starts an explore workflow for a
     /// typed `request`.
@@ -523,6 +593,36 @@ impl Review {
         WorkflowDefinition::default()
             .named("review")
             .entered_by(Tool::new(REVIEW_ENTRY_TOOL))
+            .with_tools(tools)
+            .completes_on_successful_tool(summary)
+    }
+}
+
+impl Specify {
+    /// The entry tool call that starts a specify workflow for a typed
+    /// `request`.
+    ///
+    /// The call's input is the request, serialized; building the call
+    /// from the typed struct turns a missing or misspelled field into
+    /// a compile error instead of a runtime rejection.
+    #[must_use]
+    pub fn entry_call(request: &SpecifyRequest) -> ToolCall {
+        ToolCall::new(
+            Tool::new(SPECIFY_ENTRY_TOOL),
+            serde_json::to_value(request)
+                .expect("the specify request serializes to its wire format"),
+        )
+    }
+
+    fn definition() -> WorkflowDefinition {
+        let summary = Tool::new(SPECIFY_SUMMARY_TOOL);
+        let tools = ToolSet::default()
+            .with(summary.clone())
+            .with(Tool::new(SPECIFY_ABORT_TOOL));
+
+        WorkflowDefinition::default()
+            .named("specify")
+            .entered_by(Tool::new(SPECIFY_ENTRY_TOOL))
             .with_tools(tools)
             .completes_on_successful_tool(summary)
     }
@@ -701,7 +801,20 @@ impl Workflow<Programming, Defined> {
              written, review judges what it does against the spec. A \
              change the review reports deviating comes back as an \
              error naming the deviations: enter an implement workflow \
-             to close the gaps, and review again."
+             to close the gaps, and review again.\n\n\
+             Calling the `{SPECIFY_ENTRY_TOOL}` tool of the \
+             `{SPECIFY_OPEN_SERVER}` server enters a specify workflow, \
+             which develops a shared understanding of a task in its \
+             own read-only session: it interviews you in rounds of \
+             questions until every decision is settled, and reports \
+             the spec — the requirements, the decisions, and, when the \
+             task was broken down, the components and their tasks. \
+             Enter a specify workflow for a task whose subtasks are \
+             not yet precise enough to implement, before entering an \
+             implement workflow for it. The specify workflow is \
+             exclusive: only one specify workflow can be in flight at \
+             a time — enter the next one once the previous has \
+             ended, also for tasks in different repositories."
         ))
         .expect("the workflow's contract is static and non-empty")
     }
@@ -810,6 +923,27 @@ impl Workflow<Programming, Running> {
             Ok(request) => {
                 let kind = Review { request };
                 Ok(Workflow::from_parts(kind, Review::definition()).start())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Enters a specify workflow for an entry tool `call`.
+    ///
+    /// The specify workflow is exclusive: the runner allows one
+    /// specification in flight at a time — interviewing in several
+    /// sessions at once would have the user active in several
+    /// conversations simultaneously — but it can be entered
+    /// repeatedly, one after another. The caller stays running, so
+    /// the entry does not hold the caller.
+    pub fn enter_specify(&self, call: &ToolCall) -> Result<Workflow<Specify, Started>, EntryError> {
+        if call.tool().name() != SPECIFY_ENTRY_TOOL {
+            return Err(EntryError::NotEntryTool);
+        }
+        match SpecifyRequest::from_input(call.input()) {
+            Ok(request) => {
+                let kind = Specify { request };
+                Ok(Workflow::from_parts(kind, Specify::definition()).start())
             }
             Err(error) => Err(error),
         }
@@ -1015,6 +1149,80 @@ impl Workflow<Review, Started> {
         WorkflowPrompt::new(format!(
             "Review the change in {cwd} against the spec.\n\nSpec: {spec}\nChange: {what}"
         ))
+    }
+}
+
+impl Workflow<Specify, Started> {
+    /// The system prompt the specify session opens with.
+    ///
+    /// The contract is static per session: the read-only rules, the
+    /// interview the shared understanding is developed with, which
+    /// tool ends the session, and which aborts it. It travels as the
+    /// session's `systemPrompt` (append mode), so the per-request
+    /// prompt stays data only.
+    ///
+    /// The contract is born as a [`SessionContract`]: validated once,
+    /// here, and never re-checked by its consumers.
+    pub fn system_prompt(&self) -> SessionContract {
+        SessionContract::new(&format!(
+            "Handle tasks within the Specify workflow: develop a shared \
+             understanding of the task with the caller, and report it \
+             back as the spec.\n\n\
+             Do not change anything: do not create, modify, or delete \
+             files, do not stage or commit, do not run shell commands. \
+             Read, search, and inspect only.\n\n\
+             Interview the caller relentlessly until you reach a \
+             shared understanding. Map the task as a design tree: \
+             every decision branches into the decisions that hang off \
+             it.\n\n\
+             Work the tree in rounds. The frontier is every decision \
+             whose prerequisites are already settled: the questions \
+             you can ask now without guessing at answers you have not \
+             heard yet. Ask the whole frontier in one turn: number \
+             each question and give your recommended answer. Then end \
+             your turn and wait for the caller's answers before the \
+             next round. Word each question so that yes accepts your \
+             recommended answer.\n\n\
+             Each round of answers reshapes the tree: settled \
+             decisions push the frontier outward and unblock questions \
+             that depended on them. Recompute the frontier and ask the \
+             next round. A question whose answer depends on another \
+             question still open in this round belongs to a later \
+             round, not this one.\n\n\
+             Finding facts is your job, never the caller's. When a \
+             question needs a fact from the directory, look it up \
+             yourself, read-only, before asking; do not ask for \
+             anything you can find out yourself. The decisions are \
+             the caller's: put each to them and wait.\n\n\
+             The interview is done when the frontier is empty: every \
+             branch of the design tree visited, nothing left silently \
+             assumed. When the task is bigger than one implement \
+             session can carry out, break it down: name the \
+             components, and for each the task it carries.\n\n\
+             Finish by calling the `{SPECIFY_SUMMARY_TOOL}` tool of the \
+             `{SPECIFY_SESSION_SERVER}` server with the spec: prose \
+             that states what was settled — the requirements, the \
+             decisions, and, when the task was broken down, the \
+             components and their tasks — precise enough that an \
+             implement workflow can carry the task out from it. Its \
+             success ends this session, and the spec is reported to \
+             the caller.\n\n\
+             If the task cannot be specified, call the \
+             `{SPECIFY_ABORT_TOOL}` tool of the same server with the \
+             reason: its call aborts this workflow, and the caller \
+             receives the reason as the error."
+        ))
+        .expect("the workflow's contract is static and non-empty")
+    }
+
+    /// The specify session's first prompt: the entry request's data.
+    ///
+    /// The workflow contract lives in the system prompt
+    /// ([`system_prompt`](Self::system_prompt)); the request varies per
+    /// task and is all that is left here.
+    pub fn initial_prompt(&self) -> WorkflowPrompt {
+        let SpecifyRequest { cwd, task } = &self.kind.request;
+        WorkflowPrompt::new(format!("Specify {cwd}.\n\nTask: {task}"))
     }
 }
 
@@ -1772,5 +1980,142 @@ mod tests {
         assert!(system_prompt.contains("the `review_spec` tool"));
         assert!(system_prompt.contains("several review workflows can be in flight"));
         assert!(system_prompt.contains("verify judges how the code is written"));
+    }
+
+    fn specify_request() -> SpecifyRequest {
+        SpecifyRequest::new("/repo", "Add a parser cache.").expect("valid parameters")
+    }
+
+    #[test]
+    fn the_specify_definition_declares_summary_and_abort() {
+        let definition = Specify::definition();
+
+        assert_eq!(definition.name().as_str(), "specify");
+        assert_eq!(
+            definition.entry_tool().map(Tool::name),
+            Some(SPECIFY_ENTRY_TOOL)
+        );
+        assert!(definition.tools().contains(SPECIFY_SUMMARY_TOOL));
+        assert!(definition.tools().contains(SPECIFY_ABORT_TOOL));
+        assert_eq!(
+            definition.exit_tool().map(CompletionTool::name),
+            Some(SPECIFY_SUMMARY_TOOL)
+        );
+    }
+
+    #[test]
+    fn the_specify_system_prompt_carries_the_interview_contract() {
+        let started = Workflow::<Programming, Defined>::initial()
+            .start()
+            .run()
+            .enter_specify(&Specify::entry_call(&specify_request()))
+            .expect("valid entry parameters");
+
+        let system_prompt = started.system_prompt();
+        let system_prompt = system_prompt.as_str();
+        assert!(system_prompt.starts_with("Handle tasks within the Specify workflow"));
+        assert!(system_prompt.contains("read-only"));
+        assert!(system_prompt.contains("Do not change anything"));
+        assert!(system_prompt.contains("shared understanding"));
+        assert!(system_prompt.contains("design tree"));
+        assert!(system_prompt.contains("the frontier"));
+        assert!(system_prompt.contains("recommended answer"));
+        assert!(system_prompt.contains("Finding facts is your job"));
+        assert!(system_prompt.contains("name the components"));
+        assert!(system_prompt.contains("the `specify_summary` tool"));
+        assert!(system_prompt.contains("call the `specify_abort` tool"));
+        // The contract is per session: no request data in it.
+        assert!(!system_prompt.contains("/repo"));
+        assert!(!system_prompt.contains("Add a parser cache"));
+    }
+
+    #[test]
+    fn the_specify_initial_prompt_carries_the_request() {
+        let started = Workflow::<Programming, Defined>::initial()
+            .start()
+            .run()
+            .enter_specify(&Specify::entry_call(&specify_request()))
+            .expect("valid entry parameters");
+
+        assert_eq!(
+            started.initial_prompt().as_str(),
+            "Specify /repo.\n\nTask: Add a parser cache."
+        );
+    }
+
+    #[test]
+    fn specify_entry_does_not_hold_the_caller() {
+        let programming = Workflow::<Programming, Defined>::initial().start().run();
+
+        // The specify workflow is exclusive at the runner — one
+        // specification in flight at a time — but entering it must
+        // not consume the caller: the next specification is entered
+        // once the previous has ended.
+        let entered = programming.enter_specify(&Specify::entry_call(&specify_request()));
+        assert!(entered.is_ok());
+        assert_eq!(programming.prompt("next".to_owned()).as_str(), "next");
+    }
+
+    #[test]
+    fn specify_entry_call_round_trips_through_enter_specify() {
+        let call = Specify::entry_call(&specify_request());
+        let started = Workflow::<Programming, Defined>::initial()
+            .start()
+            .run()
+            .enter_specify(&call)
+            .expect("entry call is accepted");
+
+        assert!(
+            started
+                .initial_prompt()
+                .as_str()
+                .contains("Add a parser cache")
+        );
+    }
+
+    #[test]
+    fn a_blank_task_rejects_the_specify_entry() {
+        let programming = Workflow::<Programming, Defined>::initial().start().run();
+        // The wire format is written by hand on purpose: a blank task
+        // is invalid, so the typed struct cannot carry it.
+        #[expect(
+            clippy::disallowed_macros,
+            reason = "the blank task is invalid, so the typed struct cannot carry it"
+        )]
+        let call = ToolCall::new(
+            Tool::new(SPECIFY_ENTRY_TOOL),
+            json!({ "cwd": "/repo", "task": "  " }),
+        );
+
+        assert!(matches!(
+            programming.enter_specify(&call),
+            Err(EntryError::InvalidParameters(_))
+        ));
+    }
+
+    #[test]
+    fn other_tools_do_not_enter_specify() {
+        let programming = Workflow::<Programming, Defined>::initial().start().run();
+        #[expect(
+            clippy::disallowed_macros,
+            reason = "the entry tool's input is never deserialized here; an empty object needs no typed struct"
+        )]
+        let call = ToolCall::new(Tool::new("git_status"), serde_json::json!({}));
+
+        assert!(matches!(
+            programming.enter_specify(&call),
+            Err(EntryError::NotEntryTool)
+        ));
+    }
+
+    #[test]
+    fn the_programming_system_prompt_carries_the_specify_workflow() {
+        let workflow = Workflow::<Programming, Defined>::initial();
+
+        let system_prompt = workflow.system_prompt();
+        let system_prompt = system_prompt.as_str();
+        assert!(system_prompt.contains("the `specify_task` tool"));
+        assert!(system_prompt.contains("only one specify workflow can be in flight at a time"));
+        assert!(system_prompt.contains("interviews you in rounds of questions"));
     }
 }
