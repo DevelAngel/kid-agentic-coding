@@ -135,7 +135,8 @@ impl Runner {
             drive: Some(Drive::First(workflow.start())),
             system_prompt,
             main_turn: None,
-            fixes: HashMap::new(),
+            running_fixes: HashMap::new(),
+            finished_fixes: HashMap::new(),
         };
         // The turns' results arrive tagged with their session: the
         // main session's and every fix session's turns report through
@@ -164,10 +165,8 @@ impl Runner {
                     // arrives as this turn's outcome.
                     if session.id() == &id {
                         let _ = session.cancel().await;
-                    } else if let Some(fix) =
-                        state.fixes.values().find(|fix| fix.session.id() == &id)
-                    {
-                        let _ = fix.session.cancel().await;
+                    } else if let Some(fix_session) = fix_session(&state, &id) {
+                        let _ = fix_session.cancel().await;
                     }
                 }
                 Control::Interrupt(None) => {
@@ -185,14 +184,17 @@ impl Runner {
                         &cwd,
                         &commit_fix,
                         state.drive.as_ref(),
-                        &state.fixes,
+                        &Fixes {
+                            running: &state.running_fixes,
+                            finished: &state.finished_fixes,
+                        },
                         &git_events,
                         &presentation,
                         request,
                     )
                     .await
                     {
-                        state.fixes.insert(fix.repo.clone(), fix);
+                        state.running_fixes.insert(fix.repo.clone(), fix);
                     }
                 }
                 Control::Entry(None)
@@ -205,11 +207,7 @@ impl Runner {
                     break 'run;
                 }
                 Control::Git(Some(finished)) => {
-                    if let Some(fix) = state.fixes.get_mut(&finished.repo) {
-                        fix.observe(&finished);
-                    }
-                    // A finished git tool whose fix is gone is stale:
-                    // its session has closed, and the fact is dropped.
+                    apply_git_fact(&mut state, &finished);
                 }
                 Control::Tool(Some(event)) => {
                     if let ToolEvent::Result(result) = &event {
@@ -220,7 +218,7 @@ impl Runner {
                             state.drive = Some(drive);
                             // The run ends once the workflow completed
                             // and nothing is in flight.
-                            if completed && state.main_turn.is_none() && state.fixes.is_empty() {
+                            if completed && state.main_turn.is_none() && state.fixes_settled() {
                                 let text = completion_text.expect("the workflow just completed");
                                 if reports.send(TurnReport::Ended(text)).await.is_err() {
                                     break 'run;
@@ -258,7 +256,7 @@ impl Runner {
                         // A prompt that arrived while the turn ran goes
                         // out now, unless fixes are still active.
                         if let Some((target, prompt)) = pending_prompt.take() {
-                            if state.fixes.is_empty() {
+                            if state.fixes_settled() {
                                 if let Some(text) =
                                     start_main_turn(&mut state, &session, prompt, &turns_tx)
                                 {
@@ -269,18 +267,13 @@ impl Runner {
                                 pending_prompt = Some((target, prompt));
                             }
                         }
-                    } else if let Some(mut fix) = take_fix(&mut state.fixes, &id) {
-                        let fix_session = fix.session.id().clone();
+                    } else if let Some(repo) = fix_repo(&state, &id) {
                         // The fix's last tool results may still be in
                         // flight; drain them before settling, so a final
                         // successful commit completes the workflow. The
                         // other fixes' facts are observed as they arrive.
                         while let Ok(finished) = git.try_recv() {
-                            if fix.repo == finished.repo {
-                                fix.observe(&finished);
-                            } else if let Some(other) = state.fixes.get_mut(&finished.repo) {
-                                other.observe(&finished);
-                            }
+                            apply_git_fact(&mut state, &finished);
                         }
                         let outcome = settle(joined);
                         // Report the turn's end before any teardown: the
@@ -288,7 +281,7 @@ impl Runner {
                         // happens next.
                         if reports
                             .send(TurnReport::Finished {
-                                session: fix_session.clone(),
+                                session: id.clone(),
                                 result: outcome,
                             })
                             .await
@@ -296,89 +289,61 @@ impl Runner {
                         {
                             break 'run;
                         }
-                        if fix.completed.is_none() && fix.aborted.is_none() {
+                        // The fix is either terminal — its workflow
+                        // reached a finite state, in the finished map —
+                        // or still running, awaiting intervention.
+                        if let Some(mut fix) = state.finished_fixes.remove(&repo) {
+                            // The workflow reached its finite state. The
+                            // turn has ended, so the runner's handle is
+                            // now the last one: close the session, then
+                            // delete it best-effort.
+                            shutdown_fix(&fix).await;
+                            fix.answer();
+                            // The session is closed; the viewer strikes
+                            // the tab through and stops prompting it.
+                            if reports
+                                .send(TurnReport::Closed {
+                                    session: id.clone(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break 'run;
+                            }
+                            // A prompt that arrived while a fix ran goes
+                            // out now; the fix session is closed, unless
+                            // the workflow has completed.
+                            if let Some((_, prompt)) = pending_prompt.take()
+                                && let Some(text) =
+                                    start_main_turn(&mut state, &session, prompt, &turns_tx)
+                            {
+                                let _ = reports.send(TurnReport::Ended(text)).await;
+                                break 'run;
+                            }
+                        } else if let Some(fix) = state.running_fixes.get_mut(&repo) {
                             // The turn ended without the completion tool:
-                            // cancelled, refused, or out of limits. That is
-                            // an intervention point, not the workflow's
+                            // cancelled, refused, or out of limits. That
+                            // is an intervention point, not the workflow's
                             // end: the fix session stays alive, and the
                             // next prompt typed into its tab continues it.
                             tracing::info!(
                                 "commit-fix turn ended without completion; awaiting intervention"
                             );
                             fix.turn = None;
-                            state.fixes.insert(fix.repo.clone(), fix);
-                            continue 'run;
-                        }
-                        // The workflow reached a finite state. The turn has
-                        // ended, so the runner's handle is now the last
-                        // one: close the session, then delete it
-                        // best-effort.
-                        shutdown_fix(&fix).await;
-                        if let Some(reason) = fix.aborted.take() {
-                            // The fix agent gave up on the fix: the
-                            // workflow aborts, and the entry tool returns
-                            // the reason as its error.
-                            tracing::info!(%reason, "commit-fix workflow aborted");
-                            if let Some(verdict) = fix.verdict.take() {
-                                let _ = verdict.send(CommitFixVerdict::Aborted { reason });
-                            }
-                        } else {
-                            let completed = fix.completed.expect("the fix just completed");
-                            let reason = completed.completion_reason();
-                            tracing::info!(reason = ?reason, "commit-fix workflow completed");
-                            // The entry tool has been pending since the
-                            // request; now the workflow reached its finite
-                            // state, answer it with the outcome.
-                            if let Some(verdict) = fix.verdict.take() {
-                                let detail = match reason {
-                                    WorkflowCompletionReason::ToolSucceeded { tool } => {
-                                        format!("the tool `{}` succeeded", tool.name())
-                                    }
-                                };
-                                let _ =
-                                    verdict.send(CommitFixVerdict::Committed { reason: detail });
-                            }
-                        }
-                        // The session is closed; the viewer strikes the tab
-                        // through and stops prompting it.
-                        if reports
-                            .send(TurnReport::Closed {
-                                session: fix_session.clone(),
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break 'run;
-                        }
-                        // A prompt that arrived while a fix ran goes out
-                        // now; the fix session is closed, unless the
-                        // workflow has completed.
-                        if let Some((_, prompt)) = pending_prompt.take()
-                            && let Some(text) =
-                                start_main_turn(&mut state, &session, prompt, &turns_tx)
-                        {
-                            let _ = reports.send(TurnReport::Ended(text)).await;
-                            break 'run;
                         }
                     }
                 }
                 Control::Prompt(Some((target, prompt))) => {
                     // A prompt typed into a fix tab drives that fix
                     // session; everything else drives the main session.
+                    // The viewer locks the input while a turn is in
+                    // flight, so the fix's turn has ended; a follow-up
+                    // turn continues the fix session — whether its
+                    // workflow is still running or already finished.
                     if let Some(id) = &target
-                        && let Some(fix) =
-                            state.fixes.values_mut().find(|fix| fix.session.id() == id)
+                        && (park_turn(&mut state.running_fixes, id, &prompt, &turns_tx)
+                            || park_turn(&mut state.finished_fixes, id, &prompt, &turns_tx))
                     {
-                        // The viewer locks the input while a turn is in
-                        // flight, so the fix's turn has ended; a
-                        // follow-up turn continues the fix session.
-                        let session = fix.session.clone();
-                        fix.turn = Some(spawn_turn(
-                            &session,
-                            Prompt(prompt),
-                            session.id().clone(),
-                            &turns_tx,
-                        ));
                         continue 'run;
                     }
                     // The viewer keeps prompting closed workflow tabs,
@@ -390,7 +355,7 @@ impl Runner {
                         tracing::warn!(session = %id, "ignoring a prompt for an unknown session");
                         continue 'run;
                     }
-                    if state.main_turn.is_some() || !state.fixes.is_empty() {
+                    if state.main_turn.is_some() || !state.fixes_settled() {
                         // The prompt waits for the in-flight turn or fix
                         // to end. A second one is dropped: the
                         // presentation only buffers one.
@@ -428,15 +393,23 @@ impl Runner {
 ///
 /// The presentation ends a fix session reports to and streams through:
 /// the fix's turn reports, and the fanout targets its events reuse.
+/// The two maps of fixes in flight: the ones whose workflows are
+/// still running, and the ones that already reached their finite
+/// state, waiting for their turn to end.
+struct Fixes<'a> {
+    running: &'a HashMap<Directory, Fix<Ongoing>>,
+    finished: &'a HashMap<Directory, Fix<Terminal>>,
+}
+
 async fn open_fix(
     cwd: &Directory,
     commit_fix: &AgentOptions,
     drive: Option<&Drive<Programming>>,
-    fixes: &HashMap<Directory, Fix>,
+    fixes: &Fixes<'_>,
     git_events: &mpsc::Sender<ToolFinished>,
     presentation: &Presentation<'_>,
     request: CommitFixRequest,
-) -> Option<Fix> {
+) -> Option<Fix<Ongoing>> {
     let running = match drive {
         Some(Drive::Running(running)) => running,
         _ => {
@@ -497,14 +470,19 @@ async fn open_fix(
     };
     // The per-repo invariant: one commit-fix workflow per repository.
     // A second request for the same repository is an error the entry
-    // tool reports, so the calling agent can react. The map of fixes
-    // makes the invariant structural: two fixes per repository cannot
+    // tool reports, so the calling agent can react. The maps of fixes
+    // make the invariant structural: two fixes per repository cannot
     // be held.
-    if let Some(active) = fixes.get(&repo) {
+    let active = fixes
+        .running
+        .get(&repo)
+        .map(|fix| &fix.repo)
+        .or_else(|| fixes.finished.get(&repo).map(|fix| &fix.repo));
+    if let Some(active) = active {
         let _ = request.verdict.send(CommitFixVerdict::Rejected {
             reason: format!(
                 "a commit-fix session is already active for the repository {}",
-                active.repo.as_path().display()
+                active.as_path().display()
             ),
         });
         return None;
@@ -669,13 +647,11 @@ async fn open_fix(
         client: fix_client,
         session,
         repo,
-        running: Some(started.run()),
-        completed: None,
-        aborted: None,
         verdict: Some(request.verdict),
         turn: Some(turn),
         git_server,
         rust_server,
+        phase: Ongoing(started.run()),
     })
 }
 
@@ -807,38 +783,112 @@ struct State {
     system_prompt: Option<String>,
     /// The main session's turn in flight, if any.
     main_turn: Option<Turn>,
-    /// The commit-fix sessions in flight, at most one per repository.
-    fixes: HashMap<Directory, Fix>,
+    /// The commit-fix sessions whose workflow is still running, at
+    /// most one per repository.
+    running_fixes: HashMap<Directory, Fix<Ongoing>>,
+    /// The commit-fix sessions whose workflow reached its finite
+    /// state, waiting for their turn to end.
+    finished_fixes: HashMap<Directory, Fix<Terminal>>,
 }
 
-/// Takes the fix whose session is `id` out of `fixes`.
-fn take_fix(fixes: &mut HashMap<Directory, Fix>, id: &SessionId) -> Option<Fix> {
-    let repo = fixes
+impl State {
+    /// Whether no fix session is in flight.
+    fn fixes_settled(&self) -> bool {
+        self.running_fixes.is_empty() && self.finished_fixes.is_empty()
+    }
+}
+
+/// Applies a finished git tool to the running fix it belongs to,
+/// parking the fix in the finished map when its workflow reaches a
+/// finite state. A fact whose fix is not running — an unknown
+/// repository, or a fix that already finished — is stale and dropped.
+fn apply_git_fact(state: &mut State, finished: &ToolFinished) {
+    let Some(fix) = state.running_fixes.remove(&finished.repo) else {
+        return;
+    };
+    let repo = fix.repo.clone();
+    match fix.observe(finished) {
+        // The workflow reached its finite state: the fix waits in the
+        // finished map for its turn to end.
+        Observed::Terminal(fix) => {
+            state.finished_fixes.insert(repo, fix);
+        }
+        // The fact did not end the workflow: the fix keeps running.
+        Observed::Ongoing(fix) => {
+            state.running_fixes.insert(repo, fix);
+        }
+    }
+}
+
+/// The repository of the fix whose session is `id`, in either phase.
+fn fix_repo(state: &State, id: &SessionId) -> Option<Directory> {
+    if let Some((repo, _)) = state
+        .running_fixes
         .iter()
         .find(|(_, fix)| fix.session.id() == id)
-        .map(|(repo, _)| repo.clone())?;
-    fixes.remove(&repo)
+    {
+        return Some(repo.clone());
+    }
+    state
+        .finished_fixes
+        .iter()
+        .find(|(_, fix)| fix.session.id() == id)
+        .map(|(repo, _)| repo.clone())
 }
 
-/// A commit-fix session in flight.
+/// The session of the fix whose session is `id`, in either phase.
+fn fix_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
+    if let Some(fix) = state
+        .running_fixes
+        .values()
+        .find(|fix| fix.session.id() == id)
+    {
+        return Some(fix.session.clone());
+    }
+    state
+        .finished_fixes
+        .values()
+        .find(|fix| fix.session.id() == id)
+        .map(|fix| fix.session.clone())
+}
+
+/// Parks a follow-up turn on the fix whose session is `id`, whether
+/// the fix is still running or already finished: the session lives
+/// across turns in both phases. Returns whether the fix was found.
+fn park_turn<P>(
+    fixes: &mut HashMap<Directory, Fix<P>>,
+    id: &SessionId,
+    text: &str,
+    turns: &mpsc::Sender<(SessionId, TurnJoin)>,
+) -> bool {
+    let Some(fix) = fixes.values_mut().find(|fix| fix.session.id() == id) else {
+        return false;
+    };
+    let session = fix.session.clone();
+    fix.turn = Some(spawn_turn(
+        &session,
+        Prompt(text.to_owned()),
+        session.id().clone(),
+        turns,
+    ));
+    true
+}
+
+/// A commit-fix session in flight, in one of two phases.
 ///
-/// Exactly one of `running`, `completed`, and `aborted` drives the
-/// fix's finite state: a successful `git_commit` moves the workflow
-/// from `running` to `completed`, the fix agent's `commit_fix_abort`
-/// sets `aborted`.
-struct Fix {
+/// The phases are type states: an [`Ongoing`] fix observes git facts
+/// and transitions to a [`Terminal`] fix when its workflow reaches its
+/// finite state — a successful `git_commit` commits it, the fix
+/// agent's `commit_fix_abort` abandons it. A terminal fix has no
+/// transitions left, so a fact arriving after the end is
+/// unrepresentable and dropped by the routing in [`apply_git_fact`].
+struct Fix<Phase> {
     /// The fix's own agent process; shut down when the fix ends.
     client: Arc<Client<Connected>>,
     session: Arc<Session<Active>>,
     /// The repository the fix runs in: its identity among the fixes
     /// in flight, and the routing key of its git tools' facts.
     repo: Directory,
-    /// The workflow, while it is still running.
-    running: Option<Workflow<CommitFix, Running>>,
-    /// The workflow, once its completion tool succeeded.
-    completed: Option<Workflow<CommitFix, Completed>>,
-    /// Why the fix agent aborted the workflow, if it did.
-    aborted: Option<String>,
     /// The entry request's verdict channel, answered once the workflow
     /// reaches its finite state. `None` once answered.
     verdict: Option<oneshot::Sender<CommitFixVerdict>>,
@@ -857,28 +907,67 @@ struct Fix {
         reason = "the rust tools server lives as long as the fix session"
     )]
     rust_server: Option<rust_tools::RunningServer>,
+    /// The fix's phase; carries the workflow while it runs.
+    phase: Phase,
 }
 
-impl Fix {
-    /// Observes a finished git tool, completing the workflow on a
-    /// successful `git_commit` and aborting it on the fix agent's
-    /// `commit_fix_abort`.
-    fn observe(&mut self, finished: &ToolFinished) {
-        let tool = finished.tool.as_str();
-        if tool == kid_agentic_coding_git_tools_mcp::ABORT_TOOL
-            && self.completed.is_none()
-            && let Some(reason) = &finished.abort_reason
-        {
-            tracing::info!(reason, "the fix agent aborted the commit-fix workflow");
-            self.aborted = Some(reason.clone());
-            return;
+/// Phase of a fix whose workflow is still running.
+struct Ongoing(Workflow<CommitFix, Running>);
+
+/// Phase of a fix whose workflow reached a finite state. Terminal:
+/// no transition leaves this phase.
+enum Terminal {
+    /// The completion tool succeeded.
+    Committed(Workflow<CommitFix, Completed>),
+    /// The fix agent gave up on the fix.
+    Abandoned { reason: String },
+}
+
+impl<From> Fix<From> {
+    /// Moves the fix into the next phase, keeping the session and
+    /// everything the fix carries across its phases.
+    fn into_phase<To>(self, phase: To) -> Fix<To> {
+        Fix {
+            client: self.client,
+            session: self.session,
+            repo: self.repo,
+            verdict: self.verdict,
+            turn: self.turn,
+            git_server: self.git_server,
+            rust_server: self.rust_server,
+            phase,
         }
-        if tool == kid_agentic_coding_git_tools_mcp::ABORT_TOOL {
-            return;
+    }
+}
+
+impl Fix<Ongoing> {
+    /// Observes a finished git tool, transitioning the fix when its
+    /// workflow reaches its finite state.
+    fn observe(self, finished: &ToolFinished) -> Observed {
+        if finished.tool.as_str() == kid_agentic_coding_git_tools_mcp::ABORT_TOOL {
+            return self.observe_abort(finished);
         }
-        let Some(running) = self.running.take() else {
-            return;
+        self.observe_completion(finished)
+    }
+
+    /// Observes the abort tool: the fix agent's `commit_fix_abort` is
+    /// the abort fact, and the workflow abandons the fix. An abort
+    /// tool call without a reason is not the fact; the fix keeps
+    /// running.
+    fn observe_abort(self, finished: &ToolFinished) -> Observed {
+        let Some(reason) = &finished.abort_reason else {
+            return Observed::Ongoing(self);
         };
+        tracing::info!(reason, "the fix agent aborted the commit-fix workflow");
+        Observed::Terminal(self.into_phase(Terminal::Abandoned {
+            reason: reason.clone(),
+        }))
+    }
+
+    /// Observes a git tool other than the abort tool: a successful
+    /// call to the completion tool ends the workflow, every other
+    /// result leaves it running.
+    fn observe_completion(self, finished: &ToolFinished) -> Observed {
         tracing::debug!(
             tool = %finished.tool,
             success = finished.success,
@@ -889,13 +978,81 @@ impl Fix {
         } else {
             ToolResult::failure(Tool::new(finished.tool.as_str()))
         };
+        let Fix {
+            client,
+            session,
+            repo,
+            verdict,
+            turn,
+            git_server,
+            rust_server,
+            phase: Ongoing(running),
+        } = self;
         match running.try_complete(&result) {
             Ok(completed) => {
                 tracing::info!("commit-fix workflow completed");
-                self.completed = Some(completed);
+                Observed::Terminal(Fix {
+                    client,
+                    session,
+                    repo,
+                    verdict,
+                    turn,
+                    git_server,
+                    rust_server,
+                    phase: Terminal::Committed(completed),
+                })
             }
-            Err(running) => self.running = Some(running),
+            Err(running) => Observed::Ongoing(Fix {
+                client,
+                session,
+                repo,
+                verdict,
+                turn,
+                git_server,
+                rust_server,
+                phase: Ongoing(running),
+            }),
         }
+    }
+}
+
+/// The outcome of observing a git fact: the fix either keeps running
+/// or has reached its finite state.
+enum Observed {
+    /// The fact did not end the workflow.
+    Ongoing(Fix<Ongoing>),
+    /// The workflow reached its finite state.
+    Terminal(Fix<Terminal>),
+}
+
+impl Fix<Terminal> {
+    /// Answers the entry request's verdict with the fix's outcome:
+    /// the fix agent's reason on abandonment, the completion tool's
+    /// success otherwise. The verdict has been pending since the
+    /// entry request.
+    fn answer(&mut self) {
+        let Some(verdict) = self.verdict.take() else {
+            return;
+        };
+        let response = match &self.phase {
+            Terminal::Committed(completed) => {
+                let reason = completed.completion_reason();
+                tracing::info!(reason = ?reason, "commit-fix workflow completed");
+                let detail = match reason {
+                    WorkflowCompletionReason::ToolSucceeded { tool } => {
+                        format!("the tool `{}` succeeded", tool.name())
+                    }
+                };
+                CommitFixVerdict::Committed { reason: detail }
+            }
+            Terminal::Abandoned { reason } => {
+                tracing::info!(%reason, "commit-fix workflow aborted");
+                CommitFixVerdict::Aborted {
+                    reason: reason.clone(),
+                }
+            }
+        };
+        let _ = verdict.send(response);
     }
 }
 
@@ -905,7 +1062,7 @@ impl Fix {
 /// session closes and is deleted best-effort; the process disconnects
 /// in the background, so a slow shutdown never holds up the resumed
 /// main conversation.
-async fn shutdown_fix(fix: &Fix) {
+async fn shutdown_fix<Phase>(fix: &Fix<Phase>) {
     match Arc::try_unwrap(Arc::clone(&fix.session)) {
         Ok(session) => match session.close().await {
             Ok(closed) => {
