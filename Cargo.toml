@@ -38,6 +38,8 @@ verify-open = { path = "mcp/verify-open", package = "kid-agentic-coding-verify-o
 verify-tools = { path = "mcp/verify-tools", package = "kid-agentic-coding-verify-tools-mcp" }
 review-open = { path = "mcp/review-open", package = "kid-agentic-coding-review-open-mcp" }
 review-tools = { path = "mcp/review-tools", package = "kid-agentic-coding-review-tools-mcp" }
+specify-open = { path = "mcp/specify-open", package = "kid-agentic-coding-specify-open-mcp" }
+specify-tools = { path = "mcp/specify-tools", package = "kid-agentic-coding-specify-tools-mcp" }
 agent-client-protocol = { version = "5.6.1", features = ["process", "unstable_mcp_over_acp", "unstable_protocol_v2"] }
 agent-client-protocol-rmcp = { version = "5.6.1", features = ["rmcp_3", "unstable_mcp_over_acp"] }
 ansi-to-tui = "8"

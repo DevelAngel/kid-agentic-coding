@@ -93,6 +93,11 @@ struct Cli {
     #[arg(long, value_name = "COMMAND")]
     command_review: Option<String>,
 
+    /// The agent command for the specify workflow, overriding
+    /// `--command`.
+    #[arg(long, value_name = "COMMAND")]
+    command_specify: Option<String>,
+
     /// The model for every workflow without its own `--model-<workflow>`
     /// override, as the agent's model value id (e.g. "anthropic/claude-sonnet-4.5").
     #[arg(long)]
@@ -121,6 +126,10 @@ struct Cli {
     /// The model for the review workflow, overriding `--model`.
     #[arg(long)]
     model_review: Option<String>,
+
+    /// The model for the specify workflow, overriding `--model`.
+    #[arg(long)]
+    model_specify: Option<String>,
 
     /// A session configuration option to set on every workflow without
     /// its own `--option-<workflow>` override, as `key=value` — the
@@ -166,6 +175,12 @@ struct Cli {
     #[arg(long = "option-review", value_name = "KEY=VALUE")]
     option_review: Vec<String>,
 
+    /// A session configuration option for the specify workflow,
+    /// overriding the global `--option` with the same key. May be
+    /// repeated.
+    #[arg(long = "option-specify", value_name = "KEY=VALUE")]
+    option_specify: Vec<String>,
+
     /// Run without the terminal UI: prompts are read from standard
     /// input, one per line, and turn reports are printed to standard
     /// output.
@@ -208,6 +223,7 @@ impl Cli {
             merge_options(&parse_options(&self.option_implement)?, &global_options);
         let verify_options = merge_options(&parse_options(&self.option_verify)?, &global_options);
         let review_options = merge_options(&parse_options(&self.option_review)?, &global_options);
+        let specify_options = merge_options(&parse_options(&self.option_specify)?, &global_options);
         Ok(WorkflowAgents {
             programming: AgentOptions {
                 command: agent_command(&self.command_programming)?,
@@ -241,6 +257,11 @@ impl Cli {
                 command: agent_command(&self.command_review)?,
                 model: self.model_review.clone().or_else(|| self.model.clone()),
                 options: review_options,
+            },
+            specify: AgentOptions {
+                command: agent_command(&self.command_specify)?,
+                model: self.model_specify.clone().or_else(|| self.model.clone()),
+                options: specify_options,
             },
         })
     }
@@ -300,6 +321,8 @@ struct WorkflowAgents {
     verify: AgentOptions,
     /// The delegated review sessions' agent.
     review: AgentOptions,
+    /// The delegated specify sessions' agent.
+    specify: AgentOptions,
 }
 
 #[tokio::main]
@@ -326,6 +349,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     validate_delegated_agent(&agents.implement, &cwd, "implement").await?;
     validate_delegated_agent(&agents.verify, &cwd, "verify").await?;
     validate_delegated_agent(&agents.review, &cwd, "review").await?;
+    validate_delegated_agent(&agents.specify, &cwd, "specify").await?;
 
     // The workflow entry tools attach to the main session: the agent
     // needs them to trigger the workflows. The delegated sessions' own
@@ -341,12 +365,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let verify_entry_server = verify_open::serve(verify_entry_tx).await?;
     let (review_entry_tx, review_entry_rx) = mpsc::channel(8);
     let review_entry_server = review_open::serve(review_entry_tx).await?;
+    let (specify_entry_tx, specify_entry_rx) = mpsc::channel(8);
+    let specify_entry_server = specify_open::serve(specify_entry_tx).await?;
 
     let (git_tx, git_rx) = mpsc::channel(8);
     let (explore_tools_tx, explore_tools_rx) = mpsc::channel(8);
     let (implement_tools_tx, implement_tools_rx) = mpsc::channel(8);
     let (verify_tools_tx, verify_tools_rx) = mpsc::channel(8);
     let (review_tools_tx, review_tools_rx) = mpsc::channel(8);
+    let (specify_tools_tx, specify_tools_rx) = mpsc::channel(8);
 
     let (events_tx, events_rx) = mpsc::channel(32);
     let client = Arc::new(
@@ -400,6 +427,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             url: ServerUrl::new(review_entry_server.url.clone())
                                 .expect("the bound entry server advertises a loopback http URL"),
                         },
+                        HttpServer {
+                            name: specify_open::SERVER_NAME.to_owned(),
+                            url: ServerUrl::new(specify_entry_server.url.clone())
+                                .expect("the bound entry server advertises a loopback http URL"),
+                        },
                     ],
                 },
                 supports_system_prompt.then(|| system_prompt.clone()),
@@ -432,11 +464,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         implement_tools_tx,
         verify_tools_tx,
         review_tools_tx,
+        specify_tools_tx,
         agents.commit_fix,
         agents.explore,
         agents.implement,
         agents.verify,
         agents.review,
+        agents.specify,
     );
     let workflow = runner.name().to_string();
     let (prompts_tx, prompts_rx) = mpsc::channel(1);
@@ -455,6 +489,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         verify_tools: verify_tools_rx,
         review_entry: review_entry_rx,
         review_tools: review_tools_rx,
+        specify_entry: specify_entry_rx,
+        specify_tools: specify_tools_rx,
         interrupts: interrupts_rx,
         reports: reports_tx,
         view: view_tx,
@@ -934,10 +970,12 @@ mod tests {
         assert_eq!(agents.commit_fix.command.as_str(), "opencode acp");
         assert_eq!(agents.verify.command.as_str(), "opencode acp");
         assert_eq!(agents.review.command.as_str(), "opencode acp");
+        assert_eq!(agents.specify.command.as_str(), "opencode acp");
         assert_eq!(agents.programming.model.as_deref(), Some("m"));
         assert_eq!(agents.commit_fix.model.as_deref(), Some("m"));
         assert_eq!(agents.verify.model.as_deref(), Some("m"));
         assert_eq!(agents.review.model.as_deref(), Some("m"));
+        assert_eq!(agents.specify.model.as_deref(), Some("m"));
     }
 
     #[test]

@@ -53,6 +53,19 @@
 //! once, even for the same directory; the runner keys them by an id
 //! it assigns, not by the directory.
 //!
+//! A `specify_task` entry request develops a task's shared
+//! understanding, read-only and interactive: the runner opens a
+//! delegated specify session bound to the requested directory, the
+//! session's `specify_summary` is its completion fact — the spec the
+//! interview settled, and it travels back to the caller — and its
+//! `specify_abort` the abort fact. The specify workflow is exclusive:
+//! only one specification can be in flight at a time — interviewing
+//! in several sessions at once would have the user active in several
+//! conversations simultaneously — but it can be entered repeatedly,
+//! one after another, so tasks in different repositories are specified
+//! in sequence; the runner rejects a second entry while one is in
+//! flight.
+//!
 //! The agent chooses the Git repository the fix runs in via the entry
 //! request's directory. The fix session's MCP servers start only when
 //! the workflow begins, bound to that repository, and are dropped when
@@ -79,13 +92,14 @@ use git_tools::ToolFinished;
 use implement_open::{ImplementRequest as OpenImplementRequest, ImplementVerdict};
 use paths::Directory;
 use review_open::{ReviewRequest as OpenReviewRequest, ReviewVerdict};
+use specify_open::{SpecifyRequest as OpenSpecifyRequest, SpecifyVerdict};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{self, JoinError, JoinHandle};
 use tui::{RepoPath, TurnReport};
 use verify_open::{VerifyRequest as OpenVerifyRequest, VerifyVerdict};
 use workflow::{
     CommitFix, Completed, Defined, Explore, Implement, Programming, Review, Running,
-    SessionContract, Started, Tool, ToolEvent, ToolResult, Verify, Workflow,
+    SessionContract, Specify, Started, Tool, ToolEvent, ToolResult, Verify, Workflow,
     WorkflowCompletionReason, WorkflowName, WorkflowPromptProvider,
 };
 
@@ -116,6 +130,8 @@ pub struct Runner {
     verify_events: mpsc::Sender<verify_tools::ToolFinished>,
     /// The channel the lazily started review-session tools report to.
     review_events: mpsc::Sender<review_tools::ToolFinished>,
+    /// The channel the lazily started specify-session tools report to.
+    specify_events: mpsc::Sender<specify_tools::ToolFinished>,
     /// The agent the commit-fix sessions run on: its own command and
     /// model, distinct from the main session's.
     commit_fix: AgentOptions,
@@ -131,6 +147,9 @@ pub struct Runner {
     /// The agent the review sessions run on: its own command and
     /// model, distinct from the main session's.
     review: AgentOptions,
+    /// The agent the specify sessions run on: its own command and
+    /// model, distinct from the main session's.
+    specify: AgentOptions,
 }
 
 impl Runner {
@@ -153,11 +172,13 @@ impl Runner {
         implement_events: mpsc::Sender<implement_tools::ToolFinished>,
         verify_events: mpsc::Sender<verify_tools::ToolFinished>,
         review_events: mpsc::Sender<review_tools::ToolFinished>,
+        specify_events: mpsc::Sender<specify_tools::ToolFinished>,
         commit_fix: AgentOptions,
         explore: AgentOptions,
         implement: AgentOptions,
         verify: AgentOptions,
         review: AgentOptions,
+        specify: AgentOptions,
     ) -> Self {
         Self {
             workflow,
@@ -168,11 +189,13 @@ impl Runner {
             implement_events,
             verify_events,
             review_events,
+            specify_events,
             commit_fix,
             explore,
             implement,
             verify,
             review,
+            specify,
         }
     }
 
@@ -207,6 +230,8 @@ impl Runner {
             mut verify_tools,
             mut review_entry,
             mut review_tools,
+            mut specify_entry,
+            mut specify_tools,
             mut interrupts,
             reports,
             view,
@@ -221,11 +246,13 @@ impl Runner {
             implement_events,
             verify_events,
             review_events,
+            specify_events,
             commit_fix,
             explore,
             implement,
             verify,
             review,
+            specify,
         } = self;
         // The main session's system prompt, prepended to the first
         // prompt when the agent lacks the `systemPrompt` capability:
@@ -252,10 +279,14 @@ impl Runner {
             running_reviews: HashMap::new(),
             finished_reviews: HashMap::new(),
             review_sessions: HashMap::new(),
+            running_specifies: HashMap::new(),
+            finished_specifies: HashMap::new(),
+            specify_sessions: HashMap::new(),
             next_exploration_id: 0,
             next_implementation_id: 0,
             next_verification_id: 0,
             next_review_id: 0,
+            next_specification_id: 0,
         };
         // The drive lives outside the state, as a loop-local binding:
         // its type state transitions consume it, and rebinding keeps it
@@ -287,6 +318,8 @@ impl Runner {
                 finished = verify_tools.recv() => Control::VerifyTool(finished),
                 request = review_entry.recv() => Control::ReviewEntry(request),
                 finished = review_tools.recv() => Control::ReviewTool(finished),
+                request = specify_entry.recv() => Control::SpecifyEntry(request),
+                finished = specify_tools.recv() => Control::SpecifyTool(finished),
                 event = tools.recv() => Control::Tool(event),
                 interrupt = interrupts.recv() => Control::Interrupt(interrupt),
                 settled = turns.recv() => Control::Turn(settled),
@@ -309,6 +342,8 @@ impl Runner {
                         let _ = verify_session.cancel().await;
                     } else if let Some(review_session) = review_session(&state, &id) {
                         let _ = review_session.cancel().await;
+                    } else if let Some(specify_session) = specify_session(&state, &id) {
+                        let _ = specify_session.cancel().await;
                     }
                 }
                 Control::Interrupt(None) => {
@@ -423,6 +458,42 @@ impl Runner {
                         state.hold_review_running(review);
                     }
                 }
+                Control::SpecifyEntry(Some(request)) => {
+                    // The specify workflow is exclusive: interviewing
+                    // in several sessions at once would have the user
+                    // active in several conversations at the same
+                    // time. A second entry while one is in flight is
+                    // rejected, not queued: the next specification is
+                    // entered once this one has ended — sequential
+                    // entries, one after another, stay fine.
+                    if !state.specifies_settled() {
+                        let _ = request.verdict.send(SpecifyVerdict::Rejected {
+                            reason: "another specify workflow is in flight; specify workflows \
+                                 cannot run in parallel"
+                                .to_owned(),
+                        });
+                    } else {
+                        let presentation = Presentation {
+                            reports: &reports,
+                            view: &view,
+                            tool_facts: &tool_facts,
+                            turns: &turns_tx,
+                        };
+                        if let Some(specification) = open_specify(
+                            &cwd,
+                            &specify,
+                            &drive,
+                            &mut state.next_specification_id,
+                            &specify_events,
+                            &presentation,
+                            request,
+                        )
+                        .await
+                        {
+                            state.hold_specify_running(specification);
+                        }
+                    }
+                }
                 Control::Entry(None)
                 | Control::Git(None)
                 | Control::ExploreEntry(None)
@@ -433,6 +504,8 @@ impl Runner {
                 | Control::VerifyTool(None)
                 | Control::ReviewEntry(None)
                 | Control::ReviewTool(None)
+                | Control::SpecifyEntry(None)
+                | Control::SpecifyTool(None)
                 | Control::Tool(None)
                 | Control::Prompt(None)
                 | Control::Turn(None) => {
@@ -451,6 +524,9 @@ impl Runner {
                 }
                 Control::ReviewTool(Some(finished)) => {
                     apply_review_fact(&mut state, &finished);
+                }
+                Control::SpecifyTool(Some(finished)) => {
+                    apply_specify_fact(&mut state, &finished);
                 }
                 Control::Git(Some(finished)) => {
                     apply_git_fact(&mut state, &finished);
@@ -472,6 +548,7 @@ impl Runner {
                             && state.implements_settled()
                             && state.verifies_settled()
                             && state.reviews_settled()
+                            && state.specifies_settled()
                         {
                             let text = completion_text.expect("the workflow just completed");
                             if reports.send(TurnReport::Ended(text)).await.is_err() {
@@ -877,6 +954,83 @@ impl Runner {
                             );
                             review.turn = None;
                         }
+                    } else if let Some(specification_id) = state.specify_sessions.get(&id).copied()
+                    {
+                        // The specification's last tool results may
+                        // still be in flight; drain them before
+                        // settling, so a final successful spec
+                        // completes the workflow. The other
+                        // specifications' facts are observed as they
+                        // arrive.
+                        while let Ok(finished) = specify_tools.try_recv() {
+                            apply_specify_fact(&mut state, &finished);
+                        }
+                        let outcome = settle(joined);
+                        // Report the turn's end before any teardown: the
+                        // viewer releases the specify tab right away,
+                        // whatever happens next.
+                        if reports
+                            .send(TurnReport::Finished {
+                                session: id.clone(),
+                                result: outcome,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break 'run;
+                        }
+                        // The specification is either terminal — its
+                        // workflow reached a finite state, in the
+                        // finished map — or still running, awaiting
+                        // intervention.
+                        if let Some(mut specification) =
+                            state.take_specify_finished(&specification_id)
+                        {
+                            // The workflow reached its finite state. The
+                            // turn has ended, so the runner's handle is
+                            // now the last one: close the session, then
+                            // delete it best-effort.
+                            shutdown_specification(&specification).await;
+                            specification.answer();
+                            // The session is closed; the viewer strikes
+                            // the tab through and stops prompting it.
+                            if reports
+                                .send(TurnReport::Closed {
+                                    session: id.clone(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break 'run;
+                            }
+                            // A prompt that arrived while a
+                            // specification ran goes out now; the
+                            // specify session is closed, unless the
+                            // workflow has completed.
+                            if let Ok((_, prompt)) = pending_rx.try_recv() {
+                                let (updated, notice) =
+                                    start_main_turn(&mut state, drive, &session, prompt, &turns_tx);
+                                drive = updated;
+                                if let Some(text) = notice {
+                                    let _ = reports.send(TurnReport::Ended(text)).await;
+                                    break 'run;
+                                }
+                            }
+                        } else if let Some(specification) =
+                            state.running_specifies.get_mut(&specification_id)
+                        {
+                            // The turn ended without the completion tool:
+                            // cancelled, refused, or out of limits. That
+                            // is an intervention point, not the workflow's
+                            // end: the specify session stays alive, and
+                            // the next prompt typed into its tab
+                            // continues it — it is how the interview's
+                            // rounds travel.
+                            tracing::info!(
+                                "specify turn ended without completion; awaiting intervention"
+                            );
+                            specification.turn = None;
+                        }
                     }
                 }
                 Control::Prompt(Some((target, prompt))) => {
@@ -908,6 +1062,11 @@ impl Runner {
                     }
                     if let Some(id) = &target
                         && park_review_turn(&mut state, id, &prompt, &turns_tx)
+                    {
+                        continue 'run;
+                    }
+                    if let Some(id) = &target
+                        && park_specify_turn(&mut state, id, &prompt, &turns_tx)
                     {
                         continue 'run;
                     }
@@ -2158,6 +2317,226 @@ async fn open_review(
     })
 }
 
+/// Opens a specify session for `request`, returning it on success.
+///
+/// The agent's directory decides where the specification runs: a
+/// relative path resolves against `cwd`. The directory need not be a
+/// Git repository, and several specifications can run at once, even
+/// for the same directory — each carries the unique `id` the runner
+/// assigned, by which its tools' facts are routed. On failure the
+/// verdict is `Ignored` (the drive is not running) or `Rejected` (the
+/// request is invalid, the directory is not usable, or the session
+/// failed), and `None` is returned so the main conversation can
+/// continue.
+///
+/// The presentation ends a specify session reports to and streams
+/// through: the specification's turn reports, and the fanout targets
+/// its events reuse.
+async fn open_specify(
+    cwd: &Directory,
+    specify: &AgentOptions,
+    drive: &Drive<Programming>,
+    next_specification_id: &mut u64,
+    specify_events: &mpsc::Sender<specify_tools::ToolFinished>,
+    presentation: &Presentation<'_>,
+    request: OpenSpecifyRequest,
+) -> Option<Specification<Specifying>> {
+    let running = match drive {
+        Drive::Running(running) => running,
+        _ => {
+            let _ = request.verdict.send(SpecifyVerdict::Ignored {
+                reason: "the programming workflow is not running".to_owned(),
+            });
+            return None;
+        }
+    };
+    let entry = match workflow::SpecifyRequest::new(&request.directory, &request.task) {
+        Ok(entry) => entry,
+        Err(error) => {
+            let _ = request.verdict.send(SpecifyVerdict::Rejected {
+                reason: format!("the specify request was invalid: {error}"),
+            });
+            return None;
+        }
+    };
+    let directory = match Directory::new(cwd.as_path().join(&request.directory)) {
+        Ok(directory) => directory,
+        Err(error) => {
+            let _ = request.verdict.send(SpecifyVerdict::Rejected {
+                reason: format!(
+                    "the specify directory `{}` is not a usable directory: {error}",
+                    request.directory
+                ),
+            });
+            return None;
+        }
+    };
+    // The specification's unique id: two specifications in the same
+    // directory can be in flight, so the directory alone cannot route
+    // their tools' facts.
+    let specification_id = *next_specification_id;
+    // The id space is the session's lifetime: the ids wrap long after
+    // any session has ended.
+    *next_specification_id = next_specification_id.wrapping_add(1);
+    let call = Specify::entry_call(&entry);
+    let started = match running.enter_specify(&call) {
+        Ok(started) => started,
+        Err(error) => {
+            let _ = request.verdict.send(SpecifyVerdict::Rejected {
+                reason: format!("the specify request was rejected: {error:?}"),
+            });
+            return None;
+        }
+    };
+    // The specify session's tools server starts now, bound to the
+    // chosen directory, and is dropped when the specification ends.
+    let specify_server =
+        match specify_tools::serve(specify_events.clone(), specification_id, directory.clone())
+            .await
+        {
+            Ok(server) => server,
+            Err(error) => {
+                let _ = request.verdict.send(SpecifyVerdict::Rejected {
+                    reason: format!("the specify session's tools could not be started: {error}"),
+                });
+                return None;
+            }
+        };
+    // The interview reads and asks; it builds and runs nothing,
+    // so no rust tools attach here — the specification stays purely
+    // read-only. The specification runs in its own agent process:
+    // OpenCode registers the MCP servers of a session for the whole
+    // instance, so a session on the main process would also see the
+    // entry tools — and the specify agent might call one instead of
+    // specifying. The process comes from the specify workflow's own
+    // agent options, so the specify can run on a different binary
+    // than the main conversation.
+    let (specify_event_tx, specify_event_rx) = mpsc::channel(32);
+    spawn_event_fanout(
+        specify_event_rx,
+        presentation.view.clone(),
+        presentation.tool_facts.clone(),
+    );
+    let specify_client = Arc::new(
+        match Client::new(specify.command.as_str())
+            .connect(specify_event_tx)
+            .await
+        {
+            Ok(client) => client,
+            Err(error) => {
+                let _ = request.verdict.send(SpecifyVerdict::Rejected {
+                    reason: format!("the specify session's agent could not be started: {error}"),
+                });
+                return None;
+            }
+        },
+    );
+    // The specify session opens with the workflow's contract as its
+    // system prompt: the read-only rules, the interview the shared
+    // understanding is developed with, which tool ends the session,
+    // and which aborts it. The entry request's data stays in the
+    // first prompt. An agent without the `systemPrompt` capability
+    // gets the contract prepended to its first prompt instead; the
+    // TUI shows it as the system prompt either way. The contract was
+    // validated in the workflow crate; the boundary to the agent
+    // protocol re-checks it, and a failure rejects the entry request
+    // instead of panicking.
+    let supports_system_prompt = specify_client.supports_system_prompt();
+    let system_prompt = match acp::SystemPrompt::new(started.system_prompt().as_str()) {
+        Ok(system_prompt) => system_prompt,
+        Err(_) => {
+            let _ = request.verdict.send(SpecifyVerdict::Rejected {
+                reason: "the specify workflow's contract is empty".to_owned(),
+            });
+            return None;
+        }
+    };
+    let session = match specify_client
+        .new_session(
+            directory.as_path().to_owned(),
+            McpServers {
+                confetti: false,
+                http: vec![HttpServer {
+                    name: specify_tools::SERVER_NAME.to_owned(),
+                    url: ServerUrl::new(specify_server.url.clone())
+                        .expect("the bound specify tools server advertises a loopback http URL"),
+                }],
+            },
+            supports_system_prompt.then(|| system_prompt.clone()),
+        )
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            if let Ok(client) = Arc::try_unwrap(specify_client) {
+                let _ = client.disconnect().await;
+            }
+            let _ = request.verdict.send(SpecifyVerdict::Rejected {
+                reason: format!("the specify session could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    // The specification's model was validated at startup; a failure
+    // here is the agent drifting from its menu, so the specify runs
+    // on the agent's default instead of failing the entry request.
+    if let Some(model) = &specify.model
+        && let Err(error) = session.set_model(model).await
+    {
+        tracing::warn!(%model, %error, "could not select the specify model; running on the agent's default");
+    }
+    for (key, value) in &specify.options {
+        if let Err(error) = session.set_config_option(key, value).await {
+            tracing::warn!(key = %key, value = %value, %error, "could not select the specify option; running on the agent's default");
+        }
+    }
+    let text = started.initial_prompt().into_inner();
+    let session = Arc::new(session);
+    // The tab exists before the first event of the new session: the
+    // viewer switches to it and sees the turn from the start. The
+    // system prompt is reported with the start, so the tab shows it
+    // above the initial prompt — also when the agent lacked the
+    // `systemPrompt` capability and the contract traveled inside the
+    // prompt instead.
+    let _ = presentation
+        .reports
+        .send(TurnReport::Started {
+            session: session.id().clone(),
+            workflow: started.definition().name().to_string(),
+            repo: Some(RepoPath::relative_to(directory.as_path(), cwd.as_path())),
+            model: session.model(),
+            prompt: text.clone(),
+            system_prompt: Some(started.system_prompt().as_str().to_owned()),
+        })
+        .await;
+    // Without the capability the contract travels with the data: the
+    // system prompt opens the first prompt.
+    let text = if supports_system_prompt {
+        text
+    } else {
+        format!("{}\n\n{text}", system_prompt.as_str())
+    };
+    let turn = spawn_turn(
+        &session,
+        Prompt(text.clone()),
+        session.id().clone(),
+        presentation.turns,
+    );
+    // The entry tool stays pending until the workflow's finite state:
+    // the verdict is answered when the specification completes, in the
+    // specify-turn handler.
+    Some(Specification {
+        client: specify_client,
+        session,
+        id: specification_id,
+        directory,
+        verdict: Some(request.verdict),
+        turn: Some(turn),
+        specify_server,
+        phase: Specifying(started.run()),
+    })
+}
+
 /// The presentation ends a fix session reports to and streams through.
 struct Presentation<'a> {
     /// The turn reports for the presentation.
@@ -2345,6 +2724,17 @@ struct State {
     /// runner routes by session id with, kept in step with the two
     /// maps of reviews.
     review_sessions: HashMap<SessionId, u64>,
+    /// The specifications whose workflow is still running, keyed by
+    /// the unique id the runner assigned to each: several can be in
+    /// flight at once, even for the same directory.
+    running_specifies: HashMap<u64, Specification<Specifying>>,
+    /// The specifications whose workflow reached its finite state,
+    /// waiting for their turn to end.
+    finished_specifies: HashMap<u64, Specification<SpecifiedTerminal>>,
+    /// The specify sessions' ids and their specification ids: the
+    /// index the runner routes by session id with, kept in step with
+    /// the two maps of specifications.
+    specify_sessions: HashMap<SessionId, u64>,
     /// The id the next exploration receives.
     next_exploration_id: u64,
     /// The id the next implementation receives.
@@ -2353,6 +2743,8 @@ struct State {
     next_verification_id: u64,
     /// The id the next review receives.
     next_review_id: u64,
+    /// The id the next specification receives.
+    next_specification_id: u64,
 }
 
 impl State {
@@ -2495,6 +2887,37 @@ impl State {
         self.review_sessions.remove(review.session.id());
         Some(review)
     }
+
+    /// Whether no specify session is in flight.
+    fn specifies_settled(&self) -> bool {
+        self.running_specifies.is_empty() && self.finished_specifies.is_empty()
+    }
+
+    /// Holds the specification in the running map, indexing its
+    /// session.
+    fn hold_specify_running(&mut self, specification: Specification<Specifying>) {
+        self.specify_sessions
+            .insert(specification.session.id().clone(), specification.id);
+        self.running_specifies
+            .insert(specification.id, specification);
+    }
+
+    /// Holds the specification in the finished map, indexing its
+    /// session.
+    fn hold_specify_finished(&mut self, specification: Specification<SpecifiedTerminal>) {
+        self.specify_sessions
+            .insert(specification.session.id().clone(), specification.id);
+        self.finished_specifies
+            .insert(specification.id, specification);
+    }
+
+    /// Takes the finished specification for `id`, dropping its
+    /// session's index.
+    fn take_specify_finished(&mut self, id: &u64) -> Option<Specification<SpecifiedTerminal>> {
+        let specification = self.finished_specifies.remove(id)?;
+        self.specify_sessions.remove(specification.session.id());
+        Some(specification)
+    }
 }
 
 /// Applies a finished git tool to the running fix it belongs to,
@@ -2608,6 +3031,29 @@ fn apply_review_fact(state: &mut State, finished: &review_tools::ToolFinished) {
     }
 }
 
+/// Applies a finished specify tool to the running specification it
+/// belongs to, parking the specification in the finished map when its
+/// workflow reaches a finite state. A fact whose specification is not
+/// running — an unknown id, or a specification that already finished —
+/// is stale and dropped.
+fn apply_specify_fact(state: &mut State, finished: &specify_tools::ToolFinished) {
+    let Some(specification) = state.running_specifies.remove(&finished.id) else {
+        return;
+    };
+    match specification.observe(finished) {
+        // The workflow reached its finite state: the specification
+        // waits in the finished map for its turn to end.
+        SpecifyObserved::Terminal(specification) => {
+            state.hold_specify_finished(specification);
+        }
+        // The fact did not end the workflow: the specification keeps
+        // running.
+        SpecifyObserved::Ongoing(specification) => {
+            state.hold_specify_running(specification);
+        }
+    }
+}
+
 /// The session of the fix whose session is `id`, in either phase.
 fn fix_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
     let repo = state.fix_sessions.get(id)?;
@@ -2669,6 +3115,19 @@ fn review_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>>
         .finished_reviews
         .get(review_id)
         .map(|review| review.session.clone())
+}
+
+/// The session of the specification whose session is `id`, in either
+/// phase.
+fn specify_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
+    let specification_id = state.specify_sessions.get(id)?;
+    if let Some(specification) = state.running_specifies.get(specification_id) {
+        return Some(specification.session.clone());
+    }
+    state
+        .finished_specifies
+        .get(specification_id)
+        .map(|specification| specification.session.clone())
 }
 
 /// Parks a follow-up turn on the fix whose session is `id`, whether
@@ -2815,6 +3274,36 @@ fn park_review_turn(
         true
     } else if let Some(review) = state.finished_reviews.get_mut(&review_id) {
         review.turn = Some(turn);
+        true
+    } else {
+        false
+    }
+}
+
+/// Parks a follow-up turn on the specification whose session is `id`,
+/// whether the specification is still running or already finished: the
+/// session lives across turns in both phases. Returns whether the
+/// specification was found.
+fn park_specify_turn(
+    state: &mut State,
+    id: &SessionId,
+    text: &str,
+    turns: &mpsc::Sender<(SessionId, TurnJoin)>,
+) -> bool {
+    let Some(specification_id) = state.specify_sessions.get(id).copied() else {
+        return false;
+    };
+    let Some(session) = specify_session(state, id) else {
+        return false;
+    };
+    let turn = spawn_turn(&session, Prompt(text.to_owned()), id.clone(), turns);
+    // The session's index and the maps are kept in step, so the
+    // specification sits in exactly one of them.
+    if let Some(specification) = state.running_specifies.get_mut(&specification_id) {
+        specification.turn = Some(turn);
+        true
+    } else if let Some(specification) = state.finished_specifies.get_mut(&specification_id) {
+        specification.turn = Some(turn);
         true
     } else {
         false
@@ -3962,6 +4451,230 @@ async fn shutdown_review<Phase>(review: &SpecReview<Phase>) {
     }
 }
 
+/// A specify session in flight, in one of two phases.
+///
+/// The phases are type states: a [`Specifying`] specification observes
+/// the specify tools' facts and transitions to a
+/// [`SpecifiedTerminal`] specification when its workflow reaches its
+/// finite state — a successful `specify_summary` completes it with the
+/// spec, the specify agent's `specify_abort` abandons it. A terminal
+/// specification has no transitions left, so a fact arriving after the
+/// end is unrepresentable and dropped by the routing in
+/// [`apply_specify_fact`].
+struct Specification<Phase> {
+    /// The specification's own agent process; shut down when the
+    /// specification ends.
+    client: Arc<Client<Connected>>,
+    session: Arc<Session<Active>>,
+    /// The id the runner assigned to the specification: its identity
+    /// among the specifications in flight, and the routing key of its
+    /// tools' facts.
+    id: u64,
+    /// The directory the specification runs in, for logs and
+    /// presentation.
+    directory: Directory,
+    /// The entry request's verdict channel, answered once the workflow
+    /// reaches its finite state. `None` once answered.
+    verdict: Option<oneshot::Sender<SpecifyVerdict>>,
+    /// The specify session's turn, while one is in flight. The
+    /// session lives across turns until the completion tool ends it,
+    /// so the slot parks between turns — the interview's rounds are
+    /// the turns between them.
+    turn: Option<Turn>,
+    /// Keeps the specify session's MCP tools server alive; dropped
+    /// with the specification.
+    #[allow(
+        dead_code,
+        reason = "the running server must outlive the turn to keep serving the specify session"
+    )]
+    specify_server: specify_tools::RunningServer,
+    /// The specification's phase; carries the workflow while it runs.
+    phase: Phase,
+}
+
+/// Phase of a specification whose workflow is still running.
+struct Specifying(Workflow<Specify, Running>);
+
+/// Phase of a specification whose workflow reached a finite state.
+/// Terminal: no transition leaves this phase.
+enum SpecifiedTerminal {
+    /// The completion tool succeeded; the shared understanding is
+    /// settled, and the spec is the verdict.
+    Specified {
+        completed: Workflow<Specify, Completed>,
+        spec: String,
+    },
+    /// The specify agent gave up on the task.
+    Abandoned { reason: String },
+}
+
+impl<From> Specification<From> {
+    /// Moves the specification into the next phase, keeping the
+    /// session and everything the specification carries across its
+    /// phases.
+    fn into_phase<To>(self, phase: To) -> Specification<To> {
+        Specification {
+            client: self.client,
+            session: self.session,
+            id: self.id,
+            directory: self.directory,
+            verdict: self.verdict,
+            turn: self.turn,
+            specify_server: self.specify_server,
+            phase,
+        }
+    }
+}
+
+impl Specification<Specifying> {
+    /// Observes a finished specify tool, transitioning the
+    /// specification when its workflow reaches its finite state.
+    fn observe(self, finished: &specify_tools::ToolFinished) -> SpecifyObserved {
+        if finished.tool == specify_tools::ABORT_TOOL {
+            return self.observe_abort(finished);
+        }
+        self.observe_completion(finished)
+    }
+
+    /// Observes the abort tool: the specify agent's `specify_abort` is
+    /// the abort fact, and the workflow abandons the specification. An
+    /// abort tool call without a reason is not the fact; the
+    /// specification keeps running.
+    fn observe_abort(self, finished: &specify_tools::ToolFinished) -> SpecifyObserved {
+        let Some(reason) = &finished.abort_reason else {
+            return SpecifyObserved::Ongoing(self);
+        };
+        tracing::info!(reason, "the specify agent aborted the specify workflow");
+        SpecifyObserved::Terminal(self.into_phase(SpecifiedTerminal::Abandoned {
+            reason: reason.clone(),
+        }))
+    }
+
+    /// Observes a specify tool other than the abort tool: a
+    /// successful call to the completion tool ends the workflow with
+    /// the spec it carried, every other result leaves it running.
+    fn observe_completion(self, finished: &specify_tools::ToolFinished) -> SpecifyObserved {
+        tracing::debug!(
+            tool = %finished.tool,
+            success = finished.success,
+            "specify tool finished"
+        );
+        if !(finished.success && finished.tool == specify_tools::SUMMARY_TOOL) {
+            return SpecifyObserved::Ongoing(self);
+        }
+        let Some(spec) = finished.summary.clone() else {
+            // A spec success without spec text is not the fact;
+            // the specification keeps running.
+            return SpecifyObserved::Ongoing(self);
+        };
+        let Specification {
+            client,
+            session,
+            id,
+            directory,
+            verdict,
+            turn,
+            specify_server,
+            phase: Specifying(running),
+        } = self;
+        let result = ToolResult::success(Tool::new(finished.tool.as_str()));
+        match running.try_complete(&result) {
+            Ok(completed) => {
+                tracing::info!("specify workflow completed");
+                SpecifyObserved::Terminal(Specification {
+                    client,
+                    session,
+                    id,
+                    directory,
+                    verdict,
+                    turn,
+                    specify_server,
+                    phase: SpecifiedTerminal::Specified { completed, spec },
+                })
+            }
+            Err(running) => SpecifyObserved::Ongoing(Specification {
+                client,
+                session,
+                id,
+                directory,
+                verdict,
+                turn,
+                specify_server,
+                phase: Specifying(running),
+            }),
+        }
+    }
+}
+
+/// The outcome of observing a specify fact: the specification either
+/// keeps running or has reached its finite state.
+enum SpecifyObserved {
+    /// The fact did not end the workflow.
+    Ongoing(Specification<Specifying>),
+    /// The workflow reached its finite state.
+    Terminal(Specification<SpecifiedTerminal>),
+}
+
+impl Specification<SpecifiedTerminal> {
+    /// Answers the entry request's verdict with the specification's
+    /// outcome: the spec on completion, the specify agent's reason on
+    /// abandonment. The verdict has been pending since the entry
+    /// request.
+    fn answer(&mut self) {
+        let Some(verdict) = self.verdict.take() else {
+            return;
+        };
+        let response = match &self.phase {
+            SpecifiedTerminal::Specified { completed, spec } => {
+                let reason = completed.completion_reason();
+                tracing::info!(reason = ?reason, "specify workflow completed");
+                SpecifyVerdict::Specified { spec: spec.clone() }
+            }
+            SpecifiedTerminal::Abandoned { reason } => {
+                tracing::info!(%reason, "specify workflow aborted");
+                SpecifyVerdict::Aborted {
+                    reason: reason.clone(),
+                }
+            }
+        };
+        let _ = verdict.send(response);
+    }
+}
+
+/// Closes a finished specification's session and shuts its agent
+/// process down.
+///
+/// The turn has ended, so the runner's handles are the last ones. The
+/// session closes and is deleted best-effort; the process disconnects
+/// in the background, so a slow shutdown never holds up the resumed
+/// main conversation.
+async fn shutdown_specification<Phase>(specification: &Specification<Phase>) {
+    match Arc::try_unwrap(Arc::clone(&specification.session)) {
+        Ok(session) => match session.close().await {
+            Ok(closed) => {
+                if let Err(error) = closed.delete().await {
+                    tracing::warn!(%error, "could not delete the specify session");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not close the specify session");
+            }
+        },
+        Err(_session) => {
+            tracing::warn!("could not take the last handle to the specify session");
+        }
+    }
+    if let Ok(client) = Arc::try_unwrap(Arc::clone(&specification.client)) {
+        task::spawn(async move {
+            if let Err(error) = client.disconnect().await {
+                tracing::warn!(%error, "could not disconnect the specify client");
+            }
+        });
+    } else {
+        tracing::warn!("could not take the last handle to the specify client");
+    }
+}
+
 /// A select arm of the run loop: the channel it read and its value.
 enum Control {
     /// A commit-fix entry request, or the entry channel closed.
@@ -3985,6 +4698,10 @@ enum Control {
     ReviewEntry(Option<OpenReviewRequest>),
     /// A finished review tool, or the review tools channel closed.
     ReviewTool(Option<review_tools::ToolFinished>),
+    /// A specify entry request, or the entry channel closed.
+    SpecifyEntry(Option<OpenSpecifyRequest>),
+    /// A finished specify tool, or the specify tools channel closed.
+    SpecifyTool(Option<specify_tools::ToolFinished>),
     /// A tool event from the adapter, or the tool channel closed.
     Tool(Option<ToolEvent>),
     /// A session id whose running turn the user wants stopped, or the
@@ -4109,6 +4826,10 @@ pub struct RunChannels {
     pub review_entry: mpsc::Receiver<OpenReviewRequest>,
     /// The finished tools of the review sessions.
     pub review_tools: mpsc::Receiver<review_tools::ToolFinished>,
+    /// The specify entry requests.
+    pub specify_entry: mpsc::Receiver<OpenSpecifyRequest>,
+    /// The finished tools of the specify sessions.
+    pub specify_tools: mpsc::Receiver<specify_tools::ToolFinished>,
     /// The session ids whose running turns the user wants stopped.
     pub interrupts: mpsc::Receiver<SessionId>,
     /// The turn reports for the presentation.
