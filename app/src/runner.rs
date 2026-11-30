@@ -31,6 +31,17 @@
 //! even for the same directory; the runner keys them by an id it
 //! assigns, not by the directory.
 //!
+//! A `verify_change` entry request closes the implement loop,
+//! read-only: the runner opens a delegated verify session bound to the
+//! requested directory, the session's `verify_summary` is its
+//! completion fact — the change meets the quality requirements, and
+//! its report travels back to the caller — and its `verify_abort` the
+//! abort fact, carrying the deficiencies the review found; the caller
+//! receives them as the entry tool's error. Like explorations and
+//! implementations, several verifications can be in flight at once,
+//! even for the same directory; the runner keys them by an id it
+//! assigns, not by the directory.
+//!
 //! The agent chooses the Git repository the fix runs in via the entry
 //! request's directory. The fix session's MCP servers start only when
 //! the workflow begins, bound to that repository, and are dropped when
@@ -59,9 +70,10 @@ use paths::Directory;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{self, JoinError, JoinHandle};
 use tui::{RepoPath, TurnReport};
+use verify_open::{VerifyRequest as OpenVerifyRequest, VerifyVerdict};
 use workflow::{
     CommitFix, Completed, Defined, Explore, Implement, Programming, Running, SessionContract,
-    Started, Tool, ToolEvent, ToolResult, Workflow, WorkflowCompletionReason, WorkflowName,
+    Started, Tool, ToolEvent, ToolResult, Verify, Workflow, WorkflowCompletionReason, WorkflowName,
     WorkflowPromptProvider,
 };
 
@@ -88,6 +100,8 @@ pub struct Runner {
     explore_events: mpsc::Sender<explore_tools::ToolFinished>,
     /// The channel the lazily started implement-session tools report to.
     implement_events: mpsc::Sender<implement_tools::ToolFinished>,
+    /// The channel the lazily started verify-session tools report to.
+    verify_events: mpsc::Sender<verify_tools::ToolFinished>,
     /// The agent the commit-fix sessions run on: its own command and
     /// model, distinct from the main session's.
     commit_fix: AgentOptions,
@@ -97,6 +111,9 @@ pub struct Runner {
     /// The agent the implement sessions run on: its own command and
     /// model, distinct from the main session's.
     implement: AgentOptions,
+    /// The agent the verify sessions run on: its own command and
+    /// model, distinct from the main session's.
+    verify: AgentOptions,
 }
 
 impl Runner {
@@ -117,9 +134,11 @@ impl Runner {
         git_events: mpsc::Sender<ToolFinished>,
         explore_events: mpsc::Sender<explore_tools::ToolFinished>,
         implement_events: mpsc::Sender<implement_tools::ToolFinished>,
+        verify_events: mpsc::Sender<verify_tools::ToolFinished>,
         commit_fix: AgentOptions,
         explore: AgentOptions,
         implement: AgentOptions,
+        verify: AgentOptions,
     ) -> Self {
         Self {
             workflow,
@@ -128,9 +147,11 @@ impl Runner {
             git_events,
             explore_events,
             implement_events,
+            verify_events,
             commit_fix,
             explore,
             implement,
+            verify,
         }
     }
 
@@ -161,6 +182,8 @@ impl Runner {
             mut explore_tools,
             mut implement_entry,
             mut implement_tools,
+            mut verify_entry,
+            mut verify_tools,
             mut interrupts,
             reports,
             view,
@@ -173,9 +196,11 @@ impl Runner {
             git_events,
             explore_events,
             implement_events,
+            verify_events,
             commit_fix,
             explore,
             implement,
+            verify,
         } = self;
         // The main session's system prompt, prepended to the first
         // prompt when the agent lacks the `systemPrompt` capability:
@@ -196,8 +221,12 @@ impl Runner {
             running_implements: HashMap::new(),
             finished_implements: HashMap::new(),
             implement_sessions: HashMap::new(),
+            running_verifies: HashMap::new(),
+            finished_verifies: HashMap::new(),
+            verify_sessions: HashMap::new(),
             next_exploration_id: 0,
             next_implementation_id: 0,
+            next_verification_id: 0,
         };
         // The drive lives outside the state, as a loop-local binding:
         // its type state transitions consume it, and rebinding keeps it
@@ -225,6 +254,8 @@ impl Runner {
                 finished = explore_tools.recv() => Control::ExploreTool(finished),
                 request = implement_entry.recv() => Control::ImplementEntry(request),
                 finished = implement_tools.recv() => Control::ImplementTool(finished),
+                request = verify_entry.recv() => Control::VerifyEntry(request),
+                finished = verify_tools.recv() => Control::VerifyTool(finished),
                 event = tools.recv() => Control::Tool(event),
                 interrupt = interrupts.recv() => Control::Interrupt(interrupt),
                 settled = turns.recv() => Control::Turn(settled),
@@ -243,6 +274,8 @@ impl Runner {
                         let _ = explore_session.cancel().await;
                     } else if let Some(implement_session) = implement_session(&state, &id) {
                         let _ = implement_session.cancel().await;
+                    } else if let Some(verify_session) = verify_session(&state, &id) {
+                        let _ = verify_session.cancel().await;
                     }
                 }
                 Control::Interrupt(None) => {
@@ -315,12 +348,35 @@ impl Runner {
                         state.hold_implement_running(implementation);
                     }
                 }
+                Control::VerifyEntry(Some(request)) => {
+                    let presentation = Presentation {
+                        reports: &reports,
+                        view: &view,
+                        tool_facts: &tool_facts,
+                        turns: &turns_tx,
+                    };
+                    if let Some(verification) = open_verify(
+                        &cwd,
+                        &verify,
+                        &drive,
+                        &mut state.next_verification_id,
+                        &verify_events,
+                        &presentation,
+                        request,
+                    )
+                    .await
+                    {
+                        state.hold_verify_running(verification);
+                    }
+                }
                 Control::Entry(None)
                 | Control::Git(None)
                 | Control::ExploreEntry(None)
                 | Control::ExploreTool(None)
                 | Control::ImplementEntry(None)
                 | Control::ImplementTool(None)
+                | Control::VerifyEntry(None)
+                | Control::VerifyTool(None)
                 | Control::Tool(None)
                 | Control::Prompt(None)
                 | Control::Turn(None) => {
@@ -333,6 +389,9 @@ impl Runner {
                 }
                 Control::ImplementTool(Some(finished)) => {
                     apply_implement_fact(&mut state, &finished);
+                }
+                Control::VerifyTool(Some(finished)) => {
+                    apply_verify_fact(&mut state, &finished);
                 }
                 Control::Git(Some(finished)) => {
                     apply_git_fact(&mut state, &finished);
@@ -352,6 +411,7 @@ impl Runner {
                             && state.fixes_settled()
                             && state.explores_settled()
                             && state.implements_settled()
+                            && state.verifies_settled()
                         {
                             let text = completion_text.expect("the workflow just completed");
                             if reports.send(TurnReport::Ended(text)).await.is_err() {
@@ -616,6 +676,79 @@ impl Runner {
                             );
                             implementation.turn = None;
                         }
+                    } else if let Some(verification_id) = state.verify_sessions.get(&id).copied() {
+                        // The verification's last tool results may still
+                        // be in flight; drain them before settling, so a
+                        // final successful report completes the
+                        // workflow. The other verifications' facts are
+                        // observed as they arrive.
+                        while let Ok(finished) = verify_tools.try_recv() {
+                            apply_verify_fact(&mut state, &finished);
+                        }
+                        let outcome = settle(joined);
+                        // Report the turn's end before any teardown: the
+                        // viewer releases the verify tab right away,
+                        // whatever happens next.
+                        if reports
+                            .send(TurnReport::Finished {
+                                session: id.clone(),
+                                result: outcome,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break 'run;
+                        }
+                        // The verification is either terminal — its
+                        // workflow reached a finite state, in the
+                        // finished map — or still running, awaiting
+                        // intervention.
+                        if let Some(mut verification) = state.take_verify_finished(&verification_id)
+                        {
+                            // The workflow reached its finite state. The
+                            // turn has ended, so the runner's handle is
+                            // now the last one: close the session, then
+                            // delete it best-effort.
+                            shutdown_verification(&verification).await;
+                            verification.answer();
+                            // The session is closed; the viewer strikes
+                            // the tab through and stops prompting it.
+                            if reports
+                                .send(TurnReport::Closed {
+                                    session: id.clone(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break 'run;
+                            }
+                            // A prompt that arrived while a
+                            // verification ran goes out now; the verify
+                            // session is closed, unless the workflow has
+                            // completed.
+                            if let Ok((_, prompt)) = pending_rx.try_recv() {
+                                let (updated, notice) =
+                                    start_main_turn(&mut state, drive, &session, prompt, &turns_tx);
+                                drive = updated;
+                                if let Some(text) = notice {
+                                    let _ = reports.send(TurnReport::Ended(text)).await;
+                                    break 'run;
+                                }
+                            }
+                        } else if let Some(verification) =
+                            state.running_verifies.get_mut(&verification_id)
+                        {
+                            // The turn ended without the completion tool:
+                            // cancelled, refused, or out of limits. That
+                            // is an intervention point, not the workflow's
+                            // end: the verify session stays alive, and
+                            // the next prompt typed into its tab
+                            // continues it.
+                            tracing::info!(
+                                "verify turn ended without completion; awaiting intervention"
+                            );
+                            verification.turn = None;
+                        }
                     }
                 }
                 Control::Prompt(Some((target, prompt))) => {
@@ -637,6 +770,11 @@ impl Runner {
                     }
                     if let Some(id) = &target
                         && park_implement_turn(&mut state, id, &prompt, &turns_tx)
+                    {
+                        continue 'run;
+                    }
+                    if let Some(id) = &target
+                        && park_verify_turn(&mut state, id, &prompt, &turns_tx)
                     {
                         continue 'run;
                     }
@@ -1421,6 +1559,255 @@ async fn open_implement(
     })
 }
 
+/// Opens a verify session for `request`, returning it on success.
+///
+/// The agent's directory decides where the review runs: a relative
+/// path resolves against `cwd`. The directory need not be a Git
+/// repository, and several verifications can run at once, even for the
+/// same directory — each carries the unique `id` the runner assigned,
+/// by which its tools' facts are routed. On failure the verdict is
+/// `Ignored` (the drive is not running) or `Rejected` (the request is
+/// invalid, the directory is not usable, or the session failed), and
+/// `None` is returned so the main conversation can continue.
+///
+/// The presentation ends a verify session reports to and streams
+/// through: the verification's turn reports, and the fanout targets
+/// its events reuse.
+async fn open_verify(
+    cwd: &Directory,
+    verify: &AgentOptions,
+    drive: &Drive<Programming>,
+    next_verification_id: &mut u64,
+    verify_events: &mpsc::Sender<verify_tools::ToolFinished>,
+    presentation: &Presentation<'_>,
+    request: OpenVerifyRequest,
+) -> Option<Verification<Verifying>> {
+    let running = match drive {
+        Drive::Running(running) => running,
+        _ => {
+            let _ = request.verdict.send(VerifyVerdict::Ignored {
+                reason: "the programming workflow is not running".to_owned(),
+            });
+            return None;
+        }
+    };
+    let entry = match workflow::VerifyRequest::new(
+        &request.directory,
+        &request.tldr,
+        &request.why,
+        &request.what,
+    ) {
+        Ok(entry) => entry,
+        Err(error) => {
+            let _ = request.verdict.send(VerifyVerdict::Rejected {
+                reason: format!("the verify request was invalid: {error}"),
+            });
+            return None;
+        }
+    };
+    let directory = match Directory::new(cwd.as_path().join(&request.directory)) {
+        Ok(directory) => directory,
+        Err(error) => {
+            let _ = request.verdict.send(VerifyVerdict::Rejected {
+                reason: format!(
+                    "the verify directory `{}` is not a usable directory: {error}",
+                    request.directory
+                ),
+            });
+            return None;
+        }
+    };
+    // The verification's unique id: two verifications in the same
+    // directory can be in flight, so the directory alone cannot route
+    // their tools' facts.
+    let verification_id = *next_verification_id;
+    // The id space is the session's lifetime: the ids wrap long after
+    // any session has ended.
+    *next_verification_id = next_verification_id.wrapping_add(1);
+    let call = Verify::entry_call(&entry);
+    let started = match running.enter_verify(&call) {
+        Ok(started) => started,
+        Err(error) => {
+            let _ = request.verdict.send(VerifyVerdict::Rejected {
+                reason: format!("the verify request was rejected: {error:?}"),
+            });
+            return None;
+        }
+    };
+    // The verification session's tools server starts now, bound to
+    // the chosen directory, and is dropped when the review ends.
+    let verify_server = match verify_tools::serve(
+        verify_events.clone(),
+        verification_id,
+        directory.clone(),
+    )
+    .await
+    {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = request.verdict.send(VerifyVerdict::Rejected {
+                reason: format!("the verify session's tools could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    let mut servers = vec![HttpServer {
+        name: verify_tools::SERVER_NAME.to_owned(),
+        url: ServerUrl::new(verify_server.url.clone())
+            .expect("the bound verify tools server advertises a loopback http URL"),
+    }];
+    // The rust tools attach to a verify session only when the
+    // directory holds a Rust project: they inform the review with
+    // builds and tests, the review itself stays read-only.
+    let mut rust_server = None;
+    if rust_tools::is_rust_workspace(directory.as_path()) {
+        match rust_tools::serve(directory.clone()).await {
+            Ok(server) => {
+                servers.push(HttpServer {
+                    name: rust_tools::SERVER_NAME.to_owned(),
+                    url: ServerUrl::new(server.url.clone())
+                        .expect("the bound rust tools server advertises a loopback http URL"),
+                });
+                rust_server = Some(server);
+            }
+            Err(error) => {
+                let _ = request.verdict.send(VerifyVerdict::Rejected {
+                    reason: format!(
+                        "the verify session's rust tools could not be started: {error}"
+                    ),
+                });
+                return None;
+            }
+        }
+    }
+    // The review runs in its own agent process: OpenCode registers
+    // the MCP servers of a session for the whole instance, so a session
+    // on the main process would also see the entry tools — and the
+    // verify agent might call one instead of verifying. The process
+    // comes from the verify workflow's own agent options, so the
+    // review can run on a different binary than the main conversation.
+    let (verify_event_tx, verify_event_rx) = mpsc::channel(32);
+    spawn_event_fanout(
+        verify_event_rx,
+        presentation.view.clone(),
+        presentation.tool_facts.clone(),
+    );
+    let verify_client = Arc::new(
+        match Client::new(verify.command.as_str())
+            .connect(verify_event_tx)
+            .await
+        {
+            Ok(client) => client,
+            Err(error) => {
+                let _ = request.verdict.send(VerifyVerdict::Rejected {
+                    reason: format!("the verify session's agent could not be started: {error}"),
+                });
+                return None;
+            }
+        },
+    );
+    // The verify session opens with the workflow's contract as its
+    // system prompt: the read-only rules, the quality requirements,
+    // which tool ends the session, and which aborts it. The entry
+    // request's data stays in the first prompt. An agent without the
+    // `systemPrompt` capability gets the contract prepended to its
+    // first prompt instead; the TUI shows it as the system prompt
+    // either way. The contract was validated in the workflow crate;
+    // the boundary to the agent protocol re-checks it, and a failure
+    // rejects the entry request instead of panicking.
+    let supports_system_prompt = verify_client.supports_system_prompt();
+    let system_prompt = match acp::SystemPrompt::new(started.system_prompt().as_str()) {
+        Ok(system_prompt) => system_prompt,
+        Err(_) => {
+            let _ = request.verdict.send(VerifyVerdict::Rejected {
+                reason: "the verify workflow's contract is empty".to_owned(),
+            });
+            return None;
+        }
+    };
+    let session = match verify_client
+        .new_session(
+            directory.as_path().to_owned(),
+            McpServers {
+                confetti: false,
+                http: servers,
+            },
+            supports_system_prompt.then(|| system_prompt.clone()),
+        )
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            if let Ok(client) = Arc::try_unwrap(verify_client) {
+                let _ = client.disconnect().await;
+            }
+            let _ = request.verdict.send(VerifyVerdict::Rejected {
+                reason: format!("the verify session could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    // The verification's model was validated at startup; a failure
+    // here is the agent drifting from its menu, so the review runs on
+    // the agent's default instead of failing the entry request.
+    if let Some(model) = &verify.model
+        && let Err(error) = session.set_model(model).await
+    {
+        tracing::warn!(%model, %error, "could not select the verify model; running on the agent's default");
+    }
+    for (key, value) in &verify.options {
+        if let Err(error) = session.set_config_option(key, value).await {
+            tracing::warn!(key = %key, value = %value, %error, "could not select the verify option; running on the agent's default");
+        }
+    }
+    let text = started.initial_prompt().into_inner();
+    let session = Arc::new(session);
+    // The tab exists before the first event of the new session: the
+    // viewer switches to it and sees the turn from the start. The
+    // system prompt is reported with the start, so the tab shows it
+    // above the initial prompt — also when the agent lacked the
+    // `systemPrompt` capability and the contract traveled inside the
+    // prompt instead.
+    let _ = presentation
+        .reports
+        .send(TurnReport::Started {
+            session: session.id().clone(),
+            workflow: started.definition().name().to_string(),
+            repo: Some(RepoPath::relative_to(directory.as_path(), cwd.as_path())),
+            model: session.model(),
+            prompt: text.clone(),
+            system_prompt: Some(started.system_prompt().as_str().to_owned()),
+        })
+        .await;
+    // Without the capability the contract travels with the data: the
+    // system prompt opens the first prompt.
+    let text = if supports_system_prompt {
+        text
+    } else {
+        format!("{}\n\n{text}", system_prompt.as_str())
+    };
+    let turn = spawn_turn(
+        &session,
+        Prompt(text.clone()),
+        session.id().clone(),
+        presentation.turns,
+    );
+    // The entry tool stays pending until the workflow's finite state:
+    // the verdict is answered when the review completes, in the
+    // verify-turn handler.
+    Some(Verification {
+        client: verify_client,
+        session,
+        id: verification_id,
+        directory,
+        verdict: Some(request.verdict),
+        turn: Some(turn),
+        verify_server,
+        rust_server,
+        phase: Verifying(started.run()),
+    })
+}
+
 /// The presentation ends a fix session reports to and streams through.
 struct Presentation<'a> {
     /// The turn reports for the presentation.
@@ -1586,10 +1973,23 @@ struct State {
     /// index the runner routes by session id with, kept in step with
     /// the two maps of implementations.
     implement_sessions: HashMap<SessionId, u64>,
+    /// The verifications whose workflow is still running, keyed by
+    /// the unique id the runner assigned to each: several can be in
+    /// flight at once, even for the same directory.
+    running_verifies: HashMap<u64, Verification<Verifying>>,
+    /// The verifications whose workflow reached its finite state,
+    /// waiting for their turn to end.
+    finished_verifies: HashMap<u64, Verification<VerifiedTerminal>>,
+    /// The verify sessions' ids and their verification ids: the index
+    /// the runner routes by session id with, kept in step with the
+    /// two maps of verifications.
+    verify_sessions: HashMap<SessionId, u64>,
     /// The id the next exploration receives.
     next_exploration_id: u64,
     /// The id the next implementation receives.
     next_implementation_id: u64,
+    /// The id the next verification receives.
+    next_verification_id: u64,
 }
 
 impl State {
@@ -1676,6 +2076,35 @@ impl State {
         self.implement_sessions.remove(implementation.session.id());
         Some(implementation)
     }
+
+    /// Whether no verify session is in flight.
+    fn verifies_settled(&self) -> bool {
+        self.running_verifies.is_empty() && self.finished_verifies.is_empty()
+    }
+
+    /// Holds the verification in the running map, indexing its
+    /// session.
+    fn hold_verify_running(&mut self, verification: Verification<Verifying>) {
+        self.verify_sessions
+            .insert(verification.session.id().clone(), verification.id);
+        self.running_verifies.insert(verification.id, verification);
+    }
+
+    /// Holds the verification in the finished map, indexing its
+    /// session.
+    fn hold_verify_finished(&mut self, verification: Verification<VerifiedTerminal>) {
+        self.verify_sessions
+            .insert(verification.session.id().clone(), verification.id);
+        self.finished_verifies.insert(verification.id, verification);
+    }
+
+    /// Takes the finished verification for `id`, dropping its session's
+    /// index.
+    fn take_verify_finished(&mut self, id: &u64) -> Option<Verification<VerifiedTerminal>> {
+        let verification = self.finished_verifies.remove(id)?;
+        self.verify_sessions.remove(verification.session.id());
+        Some(verification)
+    }
 }
 
 /// Applies a finished git tool to the running fix it belongs to,
@@ -1745,6 +2174,29 @@ fn apply_implement_fact(state: &mut State, finished: &implement_tools::ToolFinis
     }
 }
 
+/// Applies a finished verify tool to the running verification it
+/// belongs to, parking the verification in the finished map when its
+/// workflow reaches a finite state. A fact whose verification is not
+/// running — an unknown id, or a verification that already finished —
+/// is stale and dropped.
+fn apply_verify_fact(state: &mut State, finished: &verify_tools::ToolFinished) {
+    let Some(verification) = state.running_verifies.remove(&finished.id) else {
+        return;
+    };
+    match verification.observe(finished) {
+        // The workflow reached its finite state: the verification
+        // waits in the finished map for its turn to end.
+        VerifyObserved::Terminal(verification) => {
+            state.hold_verify_finished(verification);
+        }
+        // The fact did not end the workflow: the verification keeps
+        // running.
+        VerifyObserved::Ongoing(verification) => {
+            state.hold_verify_running(verification);
+        }
+    }
+}
+
 /// The session of the fix whose session is `id`, in either phase.
 fn fix_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
     let repo = state.fix_sessions.get(id)?;
@@ -1781,6 +2233,19 @@ fn implement_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active
         .finished_implements
         .get(implementation_id)
         .map(|implementation| implementation.session.clone())
+}
+
+/// The session of the verification whose session is `id`, in either
+/// phase.
+fn verify_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
+    let verification_id = state.verify_sessions.get(id)?;
+    if let Some(verification) = state.running_verifies.get(verification_id) {
+        return Some(verification.session.clone());
+    }
+    state
+        .finished_verifies
+        .get(verification_id)
+        .map(|verification| verification.session.clone())
 }
 
 /// Parks a follow-up turn on the fix whose session is `id`, whether
@@ -1868,6 +2333,36 @@ fn park_implement_turn(
         true
     } else if let Some(implementation) = state.finished_implements.get_mut(&implementation_id) {
         implementation.turn = Some(turn);
+        true
+    } else {
+        false
+    }
+}
+
+/// Parks a follow-up turn on the verification whose session is `id`,
+/// whether the verification is still running or already finished: the
+/// session lives across turns in both phases. Returns whether the
+/// verification was found.
+fn park_verify_turn(
+    state: &mut State,
+    id: &SessionId,
+    text: &str,
+    turns: &mpsc::Sender<(SessionId, TurnJoin)>,
+) -> bool {
+    let Some(verification_id) = state.verify_sessions.get(id).copied() else {
+        return false;
+    };
+    let Some(session) = verify_session(state, id) else {
+        return false;
+    };
+    let turn = spawn_turn(&session, Prompt(text.to_owned()), id.clone(), turns);
+    // The session's index and the maps are kept in step, so the
+    // verification sits in exactly one of them.
+    if let Some(verification) = state.running_verifies.get_mut(&verification_id) {
+        verification.turn = Some(turn);
+        true
+    } else if let Some(verification) = state.finished_verifies.get_mut(&verification_id) {
+        verification.turn = Some(turn);
         true
     } else {
         false
@@ -2547,6 +3042,250 @@ async fn shutdown_implementation<Phase>(implementation: &Implementation<Phase>) 
     }
 }
 
+/// A verify session in flight, in one of two phases.
+///
+/// The phases are type states: a [`Verifying`] verification observes
+/// the verify tools' facts and transitions to a [`VerifiedTerminal`]
+/// verification when its workflow reaches its finite state — a
+/// successful `verify_summary` completes it with the report, the
+/// verify agent's `verify_abort` abandons it with the deficiencies it
+/// found. A terminal verification has no transitions left, so a fact
+/// arriving after the end is unrepresentable and dropped by the
+/// routing in [`apply_verify_fact`].
+struct Verification<Phase> {
+    /// The verification's own agent process; shut down when the
+    /// verification ends.
+    client: Arc<Client<Connected>>,
+    session: Arc<Session<Active>>,
+    /// The id the runner assigned to the verification: its identity
+    /// among the verifications in flight, and the routing key of its
+    /// tools' facts.
+    id: u64,
+    /// The directory the review runs in, for logs and presentation.
+    directory: Directory,
+    /// The entry request's verdict channel, answered once the workflow
+    /// reaches its finite state. `None` once answered.
+    verdict: Option<oneshot::Sender<VerifyVerdict>>,
+    /// The verify session's turn, while one is in flight. The session
+    /// lives across turns until the completion tool ends it, so the
+    /// slot parks between turns.
+    turn: Option<Turn>,
+    /// Keeps the verify session's MCP tools server alive; dropped
+    /// with the verification.
+    #[allow(
+        dead_code,
+        reason = "the running server must outlive the turn to keep serving the verify session"
+    )]
+    verify_server: verify_tools::RunningServer,
+    /// Keeps the verification's rust tools alive, when the directory
+    /// holds a Rust project; dropped with the verification.
+    #[allow(
+        dead_code,
+        reason = "the rust tools server lives as long as the verify session"
+    )]
+    rust_server: Option<rust_tools::RunningServer>,
+    /// The verification's phase; carries the workflow while it runs.
+    phase: Phase,
+}
+
+/// Phase of a verification whose workflow is still running.
+struct Verifying(Workflow<Verify, Running>);
+
+/// Phase of a verification whose workflow reached a finite state.
+/// Terminal: no transition leaves this phase.
+// The completed workflow rides in the variant only until the verdict
+// is answered; boxing it would add indirection no reader benefits
+// from.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the completed workflow rides in the variant only until the verdict is answered; boxing it would add indirection no reader benefits from"
+)]
+enum VerifiedTerminal {
+    /// The completion tool succeeded; the change meets the quality
+    /// requirements, and the report is the verdict.
+    Verified {
+        completed: Workflow<Verify, Completed>,
+        report: String,
+    },
+    /// The verify agent gave up on the review: the deficiencies it
+    /// found, or why the change could not be reviewed at all.
+    Abandoned { reason: String },
+}
+
+impl<From> Verification<From> {
+    /// Moves the verification into the next phase, keeping the
+    /// session and everything the verification carries across its
+    /// phases.
+    fn into_phase<To>(self, phase: To) -> Verification<To> {
+        Verification {
+            client: self.client,
+            session: self.session,
+            id: self.id,
+            directory: self.directory,
+            verdict: self.verdict,
+            turn: self.turn,
+            verify_server: self.verify_server,
+            rust_server: self.rust_server,
+            phase,
+        }
+    }
+}
+
+impl Verification<Verifying> {
+    /// Observes a finished verify tool, transitioning the
+    /// verification when its workflow reaches its finite state.
+    fn observe(self, finished: &verify_tools::ToolFinished) -> VerifyObserved {
+        if finished.tool == verify_tools::ABORT_TOOL {
+            return self.observe_abort(finished);
+        }
+        self.observe_completion(finished)
+    }
+
+    /// Observes the abort tool: the verify agent's `verify_abort` is
+    /// the abort fact, and the workflow abandons the verification. An
+    /// abort tool call without a reason is not the fact; the
+    /// verification keeps running.
+    fn observe_abort(self, finished: &verify_tools::ToolFinished) -> VerifyObserved {
+        let Some(reason) = &finished.abort_reason else {
+            return VerifyObserved::Ongoing(self);
+        };
+        tracing::info!(reason, "the verify agent aborted the verify workflow");
+        VerifyObserved::Terminal(self.into_phase(VerifiedTerminal::Abandoned {
+            reason: reason.clone(),
+        }))
+    }
+
+    /// Observes a verify tool other than the abort tool: a successful
+    /// call to the completion tool ends the workflow with the report
+    /// it carried, every other result leaves it running.
+    fn observe_completion(self, finished: &verify_tools::ToolFinished) -> VerifyObserved {
+        tracing::debug!(
+            tool = %finished.tool,
+            success = finished.success,
+            "verify tool finished"
+        );
+        if !(finished.success && finished.tool == verify_tools::SUMMARY_TOOL) {
+            return VerifyObserved::Ongoing(self);
+        }
+        let Some(report) = finished.summary.clone() else {
+            // A report success without report text is not the fact;
+            // the verification keeps running.
+            return VerifyObserved::Ongoing(self);
+        };
+        let Verification {
+            client,
+            session,
+            id,
+            directory,
+            verdict,
+            turn,
+            verify_server,
+            rust_server,
+            phase: Verifying(running),
+        } = self;
+        let result = ToolResult::success(Tool::new(finished.tool.as_str()));
+        match running.try_complete(&result) {
+            Ok(completed) => {
+                tracing::info!("verify workflow completed");
+                VerifyObserved::Terminal(Verification {
+                    client,
+                    session,
+                    id,
+                    directory,
+                    verdict,
+                    turn,
+                    verify_server,
+                    rust_server,
+                    phase: VerifiedTerminal::Verified { completed, report },
+                })
+            }
+            Err(running) => VerifyObserved::Ongoing(Verification {
+                client,
+                session,
+                id,
+                directory,
+                verdict,
+                turn,
+                verify_server,
+                rust_server,
+                phase: Verifying(running),
+            }),
+        }
+    }
+}
+
+/// The outcome of observing a verify fact: the verification either
+/// keeps running or has reached its finite state.
+enum VerifyObserved {
+    /// The fact did not end the workflow.
+    Ongoing(Verification<Verifying>),
+    /// The workflow reached its finite state.
+    Terminal(Verification<VerifiedTerminal>),
+}
+
+impl Verification<VerifiedTerminal> {
+    /// Answers the entry request's verdict with the verification's
+    /// outcome: the report on completion, the verify agent's reason —
+    /// the deficiencies it found, or why the review was impossible —
+    /// on abandonment. The verdict has been pending since the entry
+    /// request.
+    fn answer(&mut self) {
+        let Some(verdict) = self.verdict.take() else {
+            return;
+        };
+        let response = match &self.phase {
+            VerifiedTerminal::Verified { completed, report } => {
+                let reason = completed.completion_reason();
+                tracing::info!(reason = ?reason, "verify workflow completed");
+                VerifyVerdict::Verified {
+                    summary: report.clone(),
+                }
+            }
+            VerifiedTerminal::Abandoned { reason } => {
+                tracing::info!(%reason, "verify workflow aborted");
+                VerifyVerdict::Aborted {
+                    reason: reason.clone(),
+                }
+            }
+        };
+        let _ = verdict.send(response);
+    }
+}
+
+/// Closes a finished verification's session and shuts its agent
+/// process down.
+///
+/// The turn has ended, so the runner's handles are the last ones. The
+/// session closes and is deleted best-effort; the process disconnects
+/// in the background, so a slow shutdown never holds up the resumed
+/// main conversation.
+async fn shutdown_verification<Phase>(verification: &Verification<Phase>) {
+    match Arc::try_unwrap(Arc::clone(&verification.session)) {
+        Ok(session) => match session.close().await {
+            Ok(closed) => {
+                if let Err(error) = closed.delete().await {
+                    tracing::warn!(%error, "could not delete the verify session");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not close the verify session");
+            }
+        },
+        Err(_session) => {
+            tracing::warn!("could not take the last handle to the verify session");
+        }
+    }
+    if let Ok(client) = Arc::try_unwrap(Arc::clone(&verification.client)) {
+        task::spawn(async move {
+            if let Err(error) = client.disconnect().await {
+                tracing::warn!(%error, "could not disconnect the verify client");
+            }
+        });
+    } else {
+        tracing::warn!("could not take the last handle to the verify client");
+    }
+}
+
 /// A select arm of the run loop: the channel it read and its value.
 enum Control {
     /// A commit-fix entry request, or the entry channel closed.
@@ -2562,6 +3301,10 @@ enum Control {
     /// A finished implement tool, or the implement tools channel
     /// closed.
     ImplementTool(Option<implement_tools::ToolFinished>),
+    /// A verify entry request, or the entry channel closed.
+    VerifyEntry(Option<OpenVerifyRequest>),
+    /// A finished verify tool, or the verify tools channel closed.
+    VerifyTool(Option<verify_tools::ToolFinished>),
     /// A tool event from the adapter, or the tool channel closed.
     Tool(Option<ToolEvent>),
     /// A session id whose running turn the user wants stopped, or the
@@ -2678,6 +3421,10 @@ pub struct RunChannels {
     pub implement_entry: mpsc::Receiver<OpenImplementRequest>,
     /// The finished tools of the implement sessions.
     pub implement_tools: mpsc::Receiver<implement_tools::ToolFinished>,
+    /// The verify entry requests.
+    pub verify_entry: mpsc::Receiver<OpenVerifyRequest>,
+    /// The finished tools of the verify sessions.
+    pub verify_tools: mpsc::Receiver<verify_tools::ToolFinished>,
     /// The session ids whose running turns the user wants stopped.
     pub interrupts: mpsc::Receiver<SessionId>,
     /// The turn reports for the presentation.

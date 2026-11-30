@@ -83,6 +83,11 @@ struct Cli {
     #[arg(long, value_name = "COMMAND")]
     command_implement: Option<String>,
 
+    /// The agent command for the verify workflow, overriding
+    /// `--command`.
+    #[arg(long, value_name = "COMMAND")]
+    command_verify: Option<String>,
+
     /// The model for every workflow without its own `--model-<workflow>`
     /// override, as the agent's model value id (e.g. "anthropic/claude-sonnet-4.5").
     #[arg(long)]
@@ -103,6 +108,10 @@ struct Cli {
     /// The model for the implement workflow, overriding `--model`.
     #[arg(long)]
     model_implement: Option<String>,
+
+    /// The model for the verify workflow, overriding `--model`.
+    #[arg(long)]
+    model_verify: Option<String>,
 
     /// A session configuration option to set on every workflow without
     /// its own `--option-<workflow>` override, as `key=value` — the
@@ -135,6 +144,12 @@ struct Cli {
     /// repeated.
     #[arg(long = "option-implement", value_name = "KEY=VALUE")]
     option_implement: Vec<String>,
+
+    /// A session configuration option for the verify workflow,
+    /// overriding the global `--option` with the same key. May be
+    /// repeated.
+    #[arg(long = "option-verify", value_name = "KEY=VALUE")]
+    option_verify: Vec<String>,
 
     /// Run without the terminal UI: prompts are read from standard
     /// input, one per line, and turn reports are printed to standard
@@ -176,6 +191,7 @@ impl Cli {
         let explore_options = merge_options(&parse_options(&self.option_explore)?, &global_options);
         let implement_options =
             merge_options(&parse_options(&self.option_implement)?, &global_options);
+        let verify_options = merge_options(&parse_options(&self.option_verify)?, &global_options);
         Ok(WorkflowAgents {
             programming: AgentOptions {
                 command: agent_command(&self.command_programming)?,
@@ -199,6 +215,11 @@ impl Cli {
                 command: agent_command(&self.command_implement)?,
                 model: self.model_implement.clone().or_else(|| self.model.clone()),
                 options: implement_options,
+            },
+            verify: AgentOptions {
+                command: agent_command(&self.command_verify)?,
+                model: self.model_verify.clone().or_else(|| self.model.clone()),
+                options: verify_options,
             },
         })
     }
@@ -254,6 +275,8 @@ struct WorkflowAgents {
     explore: AgentOptions,
     /// The delegated implement sessions' agent.
     implement: AgentOptions,
+    /// The delegated verify sessions' agent.
+    verify: AgentOptions,
 }
 
 #[tokio::main]
@@ -278,6 +301,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     validate_delegated_agent(&agents.commit_fix, &cwd, "commit-fix").await?;
     validate_delegated_agent(&agents.explore, &cwd, "explore").await?;
     validate_delegated_agent(&agents.implement, &cwd, "implement").await?;
+    validate_delegated_agent(&agents.verify, &cwd, "verify").await?;
 
     // The workflow entry tools attach to the main session: the agent
     // needs them to trigger the workflows. The delegated sessions' own
@@ -289,10 +313,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let explore_entry_server = explore_open::serve(explore_entry_tx).await?;
     let (implement_entry_tx, implement_entry_rx) = mpsc::channel(8);
     let implement_entry_server = implement_open::serve(implement_entry_tx).await?;
+    let (verify_entry_tx, verify_entry_rx) = mpsc::channel(8);
+    let verify_entry_server = verify_open::serve(verify_entry_tx).await?;
 
     let (git_tx, git_rx) = mpsc::channel(8);
     let (explore_tools_tx, explore_tools_rx) = mpsc::channel(8);
     let (implement_tools_tx, implement_tools_rx) = mpsc::channel(8);
+    let (verify_tools_tx, verify_tools_rx) = mpsc::channel(8);
 
     let (events_tx, events_rx) = mpsc::channel(32);
     let client = Arc::new(
@@ -336,6 +363,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             url: ServerUrl::new(implement_entry_server.url.clone())
                                 .expect("the bound entry server advertises a loopback http URL"),
                         },
+                        HttpServer {
+                            name: verify_open::SERVER_NAME.to_owned(),
+                            url: ServerUrl::new(verify_entry_server.url.clone())
+                                .expect("the bound entry server advertises a loopback http URL"),
+                        },
                     ],
                 },
                 supports_system_prompt.then(|| system_prompt.clone()),
@@ -366,9 +398,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         git_tx,
         explore_tools_tx,
         implement_tools_tx,
+        verify_tools_tx,
         agents.commit_fix,
         agents.explore,
         agents.implement,
+        agents.verify,
     );
     let workflow = runner.name().to_string();
     let (prompts_tx, prompts_rx) = mpsc::channel(1);
@@ -383,6 +417,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         explore_tools: explore_tools_rx,
         implement_entry: implement_entry_rx,
         implement_tools: implement_tools_rx,
+        verify_entry: verify_entry_rx,
+        verify_tools: verify_tools_rx,
         interrupts: interrupts_rx,
         reports: reports_tx,
         view: view_tx,
@@ -860,8 +896,10 @@ mod tests {
         let agents = args.agent_options().expect("the options resolve");
         assert_eq!(agents.programming.command.as_str(), "opencode acp");
         assert_eq!(agents.commit_fix.command.as_str(), "opencode acp");
+        assert_eq!(agents.verify.command.as_str(), "opencode acp");
         assert_eq!(agents.programming.model.as_deref(), Some("m"));
         assert_eq!(agents.commit_fix.model.as_deref(), Some("m"));
+        assert_eq!(agents.verify.model.as_deref(), Some("m"));
     }
 
     #[test]

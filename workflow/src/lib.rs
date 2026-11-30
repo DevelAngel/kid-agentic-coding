@@ -10,7 +10,7 @@
 //! [`ToolResult`]), the [`Workflow`] state machine and its states
 //! ([`Defined`], [`Started`], [`Running`], [`Completed`]), and the
 //! workflow kinds ([`Programming`], [`Planning`], [`CommitFix`],
-//! [`Explore`], [`Implement`]).
+//! [`Explore`], [`Implement`], [`Verify`]).
 
 mod tool;
 mod workflow;
@@ -19,7 +19,7 @@ pub use tool::{CompletionTool, Tool, ToolCall, ToolEvent, ToolResult, ToolSet};
 pub use workflow::{
     CommitFix, CommitFixRequest, Completed, Defined, EntryError, Explore, ExploreRequest,
     Implement, ImplementRequest, InitialWorkflow, ParameterError, Planning, Programming, Question,
-    RepoLocation, Running, SessionContract, Started, Task, Tldr, What, Why, Workflow,
-    WorkflowCompletionReason, WorkflowDefinition, WorkflowName, WorkflowPrompt,
+    RepoLocation, Running, SessionContract, Started, Task, Tldr, Verify, VerifyRequest, What, Why,
+    Workflow, WorkflowCompletionReason, WorkflowDefinition, WorkflowName, WorkflowPrompt,
     WorkflowPromptProvider,
 };
