@@ -16,8 +16,8 @@ mod workflow;
 
 pub use tool::{CompletionTool, Tool, ToolCall, ToolEvent, ToolResult, ToolSet};
 pub use workflow::{
-    CommitFix, CommitFixRequest, Completed, Defined, EntryError, InitialWorkflow, ParameterError,
-    Planning, Programming, RepoLocation, Running, SessionContract, Started, Tldr, What, Why,
-    Workflow, WorkflowCompletionReason, WorkflowDefinition, WorkflowName, WorkflowPrompt,
-    WorkflowPromptProvider,
+    CommitFix, CommitFixRequest, Completed, Defined, EntryError, Explore, ExploreRequest,
+    InitialWorkflow, ParameterError, Planning, Programming, Question, RepoLocation, Running,
+    SessionContract, Started, Tldr, What, Why, Workflow, WorkflowCompletionReason,
+    WorkflowDefinition, WorkflowName, WorkflowPrompt, WorkflowPromptProvider,
 };

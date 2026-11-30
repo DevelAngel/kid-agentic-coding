@@ -7,6 +7,17 @@ use std::fmt;
 
 const COMMIT_FIX_ENTRY_TOOL: &str = "git_commit_with_fix";
 
+/// The entry tool of the explore workflow.
+const EXPLORE_ENTRY_TOOL: &str = "explore_repo";
+
+/// The explore session's completion tool: its successful call with the
+/// summary ends the workflow.
+const EXPLORE_SUMMARY_TOOL: &str = "explore_summary";
+
+/// The explore session's abort tool, by which the explore agent ends
+/// the workflow with an error.
+const EXPLORE_ABORT_TOOL: &str = "explore_abort";
+
 /// The entry server the agent addresses for the commit-fix workflow's
 /// entry tool: MCP tool names are qualified with their server.
 ///
@@ -22,6 +33,20 @@ const COMMIT_FIX_ABORT_TOOL: &str = git_tools::ABORT_TOOL;
 /// The fix session's git tools server, as the agent addresses it: MCP
 /// tool names are qualified with their server.
 const COMMIT_FIX_GIT_TOOLS_SERVER: &str = git_tools::SERVER_NAME;
+
+/// The entry server the agent addresses for the explore workflow's
+/// entry tool: MCP tool names are qualified with their server.
+///
+/// It mirrors `explore_open::SERVER_NAME`; the workflow crate cannot
+/// depend on that crate, which depends back on it.
+const EXPLORE_OPEN_SERVER: &str = "explore-open-tools";
+
+/// The explore session's own tools server, as the agent addresses it:
+/// MCP tool names are qualified with their server.
+///
+/// It mirrors `explore_tools::SERVER_NAME`; the workflow crate cannot
+/// depend on that crate, which depends back on it.
+const EXPLORE_SESSION_SERVER: &str = "explore-session-tools";
 
 /// Why a parameter value is not acceptable.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -99,6 +124,11 @@ non_empty_parameter!(
     /// list.
     What
 );
+non_empty_parameter!(
+    /// The question an explore session answers about a directory: the
+    /// bounded thing to find out, not a task to perform.
+    Question
+);
 
 #[derive(Default)]
 #[cfg_attr(test, derive(Debug))]
@@ -106,6 +136,78 @@ pub struct Programming;
 
 #[derive(Default)]
 pub struct Planning;
+
+/// The explore workflow's kind: a read-only research session about one
+/// directory, ended by its summary.
+#[cfg_attr(test, derive(Debug))]
+pub struct Explore {
+    request: ExploreRequest,
+}
+
+/// The explore entry request, as the entry tool's input carries it
+/// and as the runner builds it.
+///
+/// The entry tool names the directory `cwd` — the agent passes the
+/// directory the way it names a working directory — and the field
+/// mirrors that wire name. The directory need not be a Git
+/// repository: exploring works on any folder.
+///
+/// Every parameter newtype validates itself; deserializing the wire
+/// format re-runs exactly that validation, so nothing else checks.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct ExploreRequest {
+    pub cwd: RepoLocation,
+    pub question: Question,
+}
+
+impl ExploreRequest {
+    /// Builds the request from the raw strings the entry tool carries.
+    ///
+    /// The parameter newtypes validate; an empty or blank string is a
+    /// [`ParameterError`].
+    pub fn new(cwd: &str, question: &str) -> Result<Self, ParameterError> {
+        Ok(Self {
+            cwd: RepoLocation::new(cwd)?,
+            question: Question::new(question)?,
+        })
+    }
+
+    /// The request the entry tool's input carries.
+    fn from_input(input: &Value) -> Result<Self, EntryError> {
+        serde_json::from_value(input.clone())
+            .map_err(|error| EntryError::InvalidParameters(error.to_string()))
+    }
+}
+
+impl Explore {
+    /// The entry tool call that starts an explore workflow for a
+    /// typed `request`.
+    ///
+    /// The call's input is the request, serialized; building the call
+    /// from the typed struct turns a missing or misspelled field into
+    /// a compile error instead of a runtime rejection.
+    #[must_use]
+    pub fn entry_call(request: &ExploreRequest) -> ToolCall {
+        ToolCall::new(
+            Tool::new(EXPLORE_ENTRY_TOOL),
+            serde_json::to_value(request)
+                .expect("the explore request serializes to its wire format"),
+        )
+    }
+
+    fn definition() -> WorkflowDefinition {
+        let summary = Tool::new(EXPLORE_SUMMARY_TOOL);
+        let tools = ToolSet::default()
+            .with(summary.clone())
+            .with(Tool::new(EXPLORE_ABORT_TOOL));
+
+        WorkflowDefinition::default()
+            .named("explore")
+            .entered_by(Tool::new(EXPLORE_ENTRY_TOOL))
+            .with_tools(tools)
+            .completes_on_successful_tool(summary)
+    }
+}
 
 #[cfg_attr(test, derive(Debug))]
 pub struct CommitFix {
@@ -242,7 +344,12 @@ impl Workflow<Programming, Defined> {
              the `{COMMIT_FIX_ENTRY_TOOL}` tool of the \
              `{COMMIT_FIX_OPEN_SERVER}` server enters a commit-fix \
              workflow, which commits in its own session; several \
-             commit-fix workflows can be in flight at once."
+             commit-fix workflows can be in flight at once.\n\n\
+             Calling the `{EXPLORE_ENTRY_TOOL}` tool of the \
+             `{EXPLORE_OPEN_SERVER}` server enters an explore workflow, \
+             which researches a question about a directory in its own \
+             read-only session and returns a summary; several explore \
+             workflows can be in flight at once."
         ))
         .expect("the workflow's contract is static and non-empty")
     }
@@ -277,6 +384,63 @@ impl Workflow<Programming, Running> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Enters an explore workflow for an entry tool `call`.
+    ///
+    /// The caller stays running: several explore workflows can be in
+    /// flight at once, even for the same directory, so the entry does
+    /// not hold the caller.
+    pub fn enter_explore(&self, call: &ToolCall) -> Result<Workflow<Explore, Started>, EntryError> {
+        if call.tool().name() != EXPLORE_ENTRY_TOOL {
+            return Err(EntryError::NotEntryTool);
+        }
+        match ExploreRequest::from_input(call.input()) {
+            Ok(request) => {
+                let kind = Explore { request };
+                Ok(Workflow::from_parts(kind, Explore::definition()).start())
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Workflow<Explore, Started> {
+    /// The system prompt the explore session opens with.
+    ///
+    /// The contract is static per session: the read-only rules, which
+    /// tool ends the session, and which aborts it. It travels as the
+    /// session's `systemPrompt` (append mode), so the per-request
+    /// prompt stays data only.
+    ///
+    /// The contract is born as a [`SessionContract`]: validated once,
+    /// here, and never re-checked by its consumers.
+    pub fn system_prompt(&self) -> SessionContract {
+        SessionContract::new(&format!(
+            "Handle tasks within the Explore workflow: answer the question about the \
+             directory by exploring it read-only.\n\n\
+             Do not change anything: do not create, modify, or delete files, do not \
+             stage or commit, do not run shell commands. Read, search, and inspect \
+             only.\n\n\
+             Finish by calling the `{EXPLORE_SUMMARY_TOOL}` tool of the \
+             `{EXPLORE_SESSION_SERVER}` server with your summary: prose that names \
+             the files and symbols the answer rests on, not raw file contents. Its \
+             success ends this session, and the summary is reported to the caller.\n\n\
+             If the question cannot be answered, call the `{EXPLORE_ABORT_TOOL}` \
+             tool of the same server with the reason: its call aborts this \
+             workflow, and the caller receives the reason as the error."
+        ))
+        .expect("the workflow's contract is static and non-empty")
+    }
+
+    /// The explore session's first prompt: the entry request's data.
+    ///
+    /// The workflow contract lives in the system prompt
+    /// ([`system_prompt`](Self::system_prompt)); the request varies per
+    /// exploration and is all that is left here.
+    pub fn initial_prompt(&self) -> WorkflowPrompt {
+        let ExploreRequest { cwd, question } = &self.kind.request;
+        WorkflowPrompt::new(format!("Explore {cwd}.\n\nQuestion: {question}"))
     }
 }
 
@@ -502,6 +666,129 @@ mod tests {
         assert!(matches!(
             programming.enter(&call),
             Err(EntryError::InvalidParameters(_))
+        ));
+    }
+
+    fn explore_request() -> ExploreRequest {
+        ExploreRequest::new("/repo", "Where is the parser parsed?").expect("valid parameters")
+    }
+
+    #[test]
+    fn the_explore_definition_declares_summary_and_abort() {
+        let definition = Explore::definition();
+
+        assert_eq!(definition.name().as_str(), "explore");
+        assert_eq!(
+            definition.entry_tool().map(Tool::name),
+            Some(EXPLORE_ENTRY_TOOL)
+        );
+        assert!(definition.tools().contains(EXPLORE_SUMMARY_TOOL));
+        assert!(definition.tools().contains(EXPLORE_ABORT_TOOL));
+        assert_eq!(
+            definition.exit_tool().map(CompletionTool::name),
+            Some(EXPLORE_SUMMARY_TOOL)
+        );
+    }
+
+    #[test]
+    fn the_explore_system_prompt_carries_the_read_only_contract() {
+        let started = Workflow::<Programming, Defined>::initial()
+            .start()
+            .run()
+            .enter_explore(&Explore::entry_call(&explore_request()))
+            .expect("valid entry parameters");
+
+        let system_prompt = started.system_prompt();
+        let system_prompt = system_prompt.as_str();
+        assert!(system_prompt.starts_with("Handle tasks within the Explore workflow"));
+        assert!(system_prompt.contains("read-only"));
+        assert!(system_prompt.contains("Do not change anything"));
+        assert!(system_prompt.contains("do not run shell commands"));
+        assert!(system_prompt.contains("the `explore_summary` tool"));
+        assert!(system_prompt.contains("not raw file contents"));
+        assert!(system_prompt.contains("call the `explore_abort` tool"));
+        // The contract is per session: no request data in it.
+        assert!(!system_prompt.contains("/repo"));
+        assert!(!system_prompt.contains("Where is the parser parsed?"));
+    }
+
+    #[test]
+    fn the_explore_initial_prompt_carries_the_request() {
+        let started = Workflow::<Programming, Defined>::initial()
+            .start()
+            .run()
+            .enter_explore(&Explore::entry_call(&explore_request()))
+            .expect("valid entry parameters");
+
+        assert_eq!(
+            started.initial_prompt().as_str(),
+            "Explore /repo.\n\nQuestion: Where is the parser parsed?"
+        );
+    }
+
+    #[test]
+    fn explore_entry_keeps_the_caller_running() {
+        let programming = Workflow::<Programming, Defined>::initial().start().run();
+
+        let first = programming.enter_explore(&Explore::entry_call(&explore_request()));
+        let second = programming.enter_explore(&Explore::entry_call(&explore_request()));
+
+        assert!(first.is_ok());
+        // Several explores can be in flight at once, even for the same
+        // directory.
+        assert!(second.is_ok());
+        assert_eq!(programming.prompt("next".to_owned()).as_str(), "next");
+    }
+
+    #[test]
+    fn explore_entry_call_round_trips_through_enter_explore() {
+        let call = Explore::entry_call(&explore_request());
+        let started = Workflow::<Programming, Defined>::initial()
+            .start()
+            .run()
+            .enter_explore(&call)
+            .expect("entry call is accepted");
+
+        assert!(
+            started
+                .initial_prompt()
+                .as_str()
+                .contains("Where is the parser parsed?")
+        );
+    }
+
+    #[test]
+    fn a_blank_question_rejects_the_explore_entry() {
+        let programming = Workflow::<Programming, Defined>::initial().start().run();
+        // The wire format is written by hand on purpose: a blank
+        // question is invalid, so the typed struct cannot carry it.
+        #[expect(
+            clippy::disallowed_macros,
+            reason = "the blank question is invalid, so the typed struct cannot carry it"
+        )]
+        let call = ToolCall::new(
+            Tool::new(EXPLORE_ENTRY_TOOL),
+            json!({ "cwd": "/repo", "question": "  " }),
+        );
+
+        assert!(matches!(
+            programming.enter_explore(&call),
+            Err(EntryError::InvalidParameters(_))
+        ));
+    }
+
+    #[test]
+    fn other_tools_do_not_enter_explore() {
+        let programming = Workflow::<Programming, Defined>::initial().start().run();
+        #[expect(
+            clippy::disallowed_macros,
+            reason = "the entry tool's input is never deserialized here; an empty object needs no typed struct"
+        )]
+        let call = ToolCall::new(Tool::new("git_status"), serde_json::json!({}));
+
+        assert!(matches!(
+            programming.enter_explore(&call),
+            Err(EntryError::NotEntryTool)
         ));
     }
 }

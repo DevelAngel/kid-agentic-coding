@@ -34,6 +34,7 @@ deny = [
         "kid-agentic-coding-acp",
         "kid-agentic-coding-git-tools-mcp",
         "kid-agentic-coding-rust-tools-mcp",
+        "kid-agentic-coding-explore-tools-mcp",
         "kid-agentic-coding-tui",
     ] },
     { crate = "kid-agentic-coding-log-buffer", reason = "only app and tui consume the log buffer", wrappers = [
@@ -54,11 +55,15 @@ deny = [
     ] },
 
     # Layer 2: domain modules.
-    { crate = "kid-agentic-coding-workflow", reason = "only app and the commit-fix workflow may drive workflows", wrappers = [
+    { crate = "kid-agentic-coding-workflow", reason = "only app and the workflow entry servers may drive workflows", wrappers = [
         "kid-agentic-coding-app",
         "kid-agentic-coding-commit-fix-open-mcp",
+        "kid-agentic-coding-explore-open-mcp",
     ] },
     { crate = "kid-agentic-coding-commit-fix-open-mcp", reason = "only app may wire the commit-fix entry tool", wrappers = [
+        "kid-agentic-coding-app",
+    ] },
+    { crate = "kid-agentic-coding-explore-open-mcp", reason = "only app may wire the explore entry tool", wrappers = [
         "kid-agentic-coding-app",
     ] },
     { crate = "kid-agentic-coding-acp", reason = "only app, info and tui may talk to the agent over ACP", wrappers = [

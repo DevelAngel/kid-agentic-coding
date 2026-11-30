@@ -1820,6 +1820,8 @@ dependencies = [
  "clap-verbosity-flag",
  "kid-agentic-coding-acp",
  "kid-agentic-coding-commit-fix-open-mcp",
+ "kid-agentic-coding-explore-open-mcp",
+ "kid-agentic-coding-explore-tools-mcp",
  "kid-agentic-coding-git-tools-mcp",
  "kid-agentic-coding-log-buffer",
  "kid-agentic-coding-paths",
@@ -1857,6 +1859,36 @@ dependencies = [
  "rmcp",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "kid-agentic-coding-explore-open-mcp"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "kid-agentic-coding-workflow",
+ "rmcp",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "kid-agentic-coding-explore-tools-mcp"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "kid-agentic-coding-paths",
+ "rmcp",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
