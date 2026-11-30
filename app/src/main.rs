@@ -27,6 +27,7 @@
 use std::cmp;
 use std::env;
 use std::error::Error;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -349,28 +350,152 @@ async fn main() -> Result<(), Box<dyn Error>> {
     result
 }
 
+/// Why a workflow's agent could not be configured as requested: a
+/// menu the agent reported did not include the requested selection,
+/// or the agent rejected it.
+#[derive(Debug)]
+enum ConfigError {
+    /// The commit-fix probe could not start the agent.
+    Start { error: String },
+    /// The commit-fix probe's throwaway session failed.
+    ProbeSession { error: String },
+    /// The agent reports no model selection to configure.
+    NoModelSelection {
+        workflow: &'static str,
+        model: String,
+    },
+    /// The agent's model menu does not offer the model.
+    ModelNotOffered {
+        workflow: &'static str,
+        model: String,
+        offered: Vec<String>,
+    },
+    /// The agent rejected the model selection.
+    ModelRejected {
+        workflow: &'static str,
+        model: String,
+        error: String,
+    },
+    /// The agent reports no option with the key.
+    UnknownOption {
+        workflow: &'static str,
+        key: String,
+        offered: Vec<String>,
+    },
+    /// The option's menu does not offer the value.
+    ValueNotOffered {
+        workflow: &'static str,
+        key: String,
+        value: String,
+        offered: Vec<String>,
+    },
+    /// The agent rejected the selection.
+    Rejected {
+        workflow: &'static str,
+        key: String,
+        value: String,
+        error: String,
+    },
+}
+
+/// Joins the offered values, or names their absence.
+fn offered_list(offered: &[String], none: &str) -> String {
+    if offered.is_empty() {
+        none.to_owned()
+    } else {
+        offered.join(", ")
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Start { error } => write!(
+                formatter,
+                "the commit-fix agent could not be started: {error}"
+            ),
+            Self::ProbeSession { error } => {
+                write!(formatter, "the commit-fix probe session failed: {error}")
+            }
+            Self::NoModelSelection { workflow, model } => write!(
+                formatter,
+                "the {workflow} agent does not offer a model selection, \
+                 so the model `{model}` cannot be selected"
+            ),
+            Self::ModelNotOffered {
+                workflow,
+                model,
+                offered,
+            } => write!(
+                formatter,
+                "the {workflow} agent offers the models [{}], not `{model}`",
+                offered_list(offered, "no known values")
+            ),
+            Self::ModelRejected {
+                workflow,
+                model,
+                error,
+            } => write!(
+                formatter,
+                "the {workflow} agent rejected the model `{model}`: {error}"
+            ),
+            Self::UnknownOption {
+                workflow,
+                key,
+                offered,
+            } => write!(
+                formatter,
+                "the {workflow} agent reports the options [{}], not `{key}`",
+                offered_list(offered, "none")
+            ),
+            Self::ValueNotOffered {
+                workflow,
+                key,
+                value,
+                offered,
+            } => write!(
+                formatter,
+                "the {workflow} option `{key}` offers the values [{}], not `{value}`",
+                offered.join(", ")
+            ),
+            Self::Rejected {
+                workflow,
+                key,
+                value,
+                error,
+            } => write!(
+                formatter,
+                "the {workflow} agent rejected `{key}={value}`: {error}"
+            ),
+        }
+    }
+}
+
+impl Error for ConfigError {}
+
 /// Applies `model` to the session, failing with the agent's model menu
 /// when the agent does not offer it.
 ///
 /// A session without a model selection — the agent reported no model
 /// config option — is an error, too: the requested model cannot be
 /// honored.
-fn apply_model(session: &Session<Active>, model: &str, workflow: &str) -> Result<(), String> {
+fn apply_model(
+    session: &Session<Active>,
+    model: &str,
+    workflow: &'static str,
+) -> Result<(), ConfigError> {
     let Some(selection) = session.model_selection() else {
-        return Err(format!(
-            "the {workflow} agent does not offer a model selection, so the model `{model}` cannot be selected"
-        ));
+        return Err(ConfigError::NoModelSelection {
+            workflow,
+            model: model.to_owned(),
+        });
     };
     if !selection.contains(model) {
-        let offered = selection.values().collect::<Vec<_>>().join(", ");
-        let offered = if offered.is_empty() {
-            "no known values".to_owned()
-        } else {
-            offered
-        };
-        return Err(format!(
-            "the {workflow} agent offers the models [{offered}], not `{model}`"
-        ));
+        return Err(ConfigError::ModelNotOffered {
+            workflow,
+            model: model.to_owned(),
+            offered: selection.values().map(str::to_owned).collect(),
+        });
     }
     Ok(())
 }
@@ -384,47 +509,48 @@ fn apply_model(session: &Session<Active>, model: &str, workflow: &str) -> Result
 async fn apply_options(
     session: &Session<Active>,
     options: &[(String, String)],
-    workflow: &str,
-) -> Result<(), String> {
+    workflow: &'static str,
+) -> Result<(), ConfigError> {
     for (key, value) in options {
         let reported = session.config_options();
         let Some(option) = reported
             .iter()
             .find(|option| option.id == *key || option.name == *key)
         else {
-            let names = reported
-                .iter()
-                .map(|option| option.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let names = if names.is_empty() {
-                "none".to_owned()
-            } else {
-                names
-            };
-            return Err(format!(
-                "the {workflow} agent reports the options [{names}], not `{key}`"
-            ));
+            return Err(ConfigError::UnknownOption {
+                workflow,
+                key: key.clone(),
+                offered: reported
+                    .iter()
+                    .map(|option| option.name.as_str().to_owned())
+                    .collect(),
+            });
         };
         if !option
             .values
             .iter()
             .any(|(candidate, _)| candidate == value)
         {
-            let offered = option
-                .values
-                .iter()
-                .map(|(candidate, _)| candidate.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(format!(
-                "the {workflow} option `{key}` offers the values [{offered}], not `{value}`"
-            ));
+            return Err(ConfigError::ValueNotOffered {
+                workflow,
+                key: key.clone(),
+                value: value.clone(),
+                offered: option
+                    .values
+                    .iter()
+                    .map(|(candidate, _)| candidate.as_str().to_owned())
+                    .collect(),
+            });
         }
         session
             .set_config_option(key, value)
             .await
-            .map_err(|error| format!("the {workflow} agent rejected `{key}={value}`: {error}"))?;
+            .map_err(|error| ConfigError::Rejected {
+                workflow,
+                key: key.clone(),
+                value: value.clone(),
+                error: error.to_string(),
+            })?;
     }
     Ok(())
 }
@@ -439,7 +565,10 @@ async fn apply_options(
 /// A fix session's model problem then remains a warning: it cannot
 /// happen after this validation short of an agent that changes its menu
 /// between sessions.
-async fn validate_commit_fix_agent(agent: &AgentOptions, cwd: &Directory) -> Result<(), String> {
+async fn validate_commit_fix_agent(
+    agent: &AgentOptions,
+    cwd: &Directory,
+) -> Result<(), ConfigError> {
     let (events_tx, events_rx) = mpsc::channel(32);
     // The events are drained by dropping the receiver: the probe never
     // presents anything.
@@ -447,7 +576,9 @@ async fn validate_commit_fix_agent(agent: &AgentOptions, cwd: &Directory) -> Res
     let client = Client::new(agent.command.as_str())
         .connect(events_tx)
         .await
-        .map_err(|error| format!("the commit-fix agent could not be started: {error}"))?;
+        .map_err(|error| ConfigError::Start {
+            error: error.to_string(),
+        })?;
     let probe = async {
         if agent.model.is_none() && agent.options.is_empty() {
             // Nothing to check: the connect above already proved the
@@ -457,14 +588,21 @@ async fn validate_commit_fix_agent(agent: &AgentOptions, cwd: &Directory) -> Res
         let session = client
             .new_session(cwd.as_path().to_owned(), McpServers::default(), None)
             .await
-            .map_err(|error| format!("the commit-fix probe session failed: {error}"))?;
+            .map_err(|error| ConfigError::ProbeSession {
+                error: error.to_string(),
+            })?;
         if let Some(model) = &agent.model {
             apply_model(&session, model, "commit-fix")?;
             // The model is selectable: select it once, so an agent that
             // advertises the value but rejects the set fails here, too.
-            session.set_model(model).await.map_err(|error| {
-                format!("the commit-fix agent rejected the model `{model}`: {error}")
-            })?;
+            session
+                .set_model(model)
+                .await
+                .map_err(|error| ConfigError::ModelRejected {
+                    workflow: "commit-fix",
+                    model: model.clone(),
+                    error: error.to_string(),
+                })?;
         }
         apply_options(&session, &agent.options, "commit-fix").await?;
         let _ = session.close().await;

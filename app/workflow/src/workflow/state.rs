@@ -1,6 +1,5 @@
 use super::{Workflow, WorkflowCompletionReason, WorkflowDefinition};
 use crate::{CompletionTool, ToolResult};
-use std::any;
 
 pub struct Defined;
 
@@ -25,7 +24,7 @@ impl<K> Workflow<K, Defined> {
     }
 
     pub fn start(self) -> Workflow<K, Started> {
-        tracing::warn!(workflow = any::type_name::<K>(), "Starting workflow");
+        tracing::info!(workflow = %self.definition.name(), "Starting workflow");
         Workflow {
             definition: self.definition,
             state: Started,
