@@ -24,6 +24,7 @@ The architecture aims to:
 - The implementation language is Rust.
 - ACP is the boundary to the external agent process.
 - MCP tool-server integration is an intended capability. Its configuration and lifecycle belong to the responsible integration module, wired at startup.
+- Tools that initiate a workflow switch are MCP tasks (SEP-2663). A workflow-entry tool returns a task handle to the calling agent immediately and settles through `tasks/get`; the calling session must not block while the workflow runner decides on the transition.
 - Type-state APIs should make invalid lifecycle transitions difficult to express,
   without replacing runtime error handling.
 - Source code, comments, and technical documentation use American English.
@@ -134,6 +135,8 @@ the workflow subsystem.
 ### Workflow transition and handoff
 
 A running workflow can invoke a workflow-entry tool to delegate a bounded task to a transient workflow. The workflow subsystem defines the destination identity, entry and exit tool names, typed parameters, available tools and completion condition. It validates invocations and coordinates transitions through module channels; the application module is not involved. ACP transports agent interaction and owns session lifecycle.
+
+Workflow-entry tools are MCP tasks (SEP-2663): a client that declares the tasks extension capability receives a task handle as soon as it invokes the entry tool and observes the runner's verdict (`opening`, `rejected`, `ignored`) by polling `tasks/get`, while the caller session keeps running. Clients without task support fall back to a blocking call with the same verdict semantics. The entry tool validates the invocation before materializing the task, so contract violations fail synchronously.
 
 ~~~mermaid
 sequenceDiagram

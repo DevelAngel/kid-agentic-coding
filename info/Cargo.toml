@@ -1,0 +1,16 @@
+[package]
+name = "kid-agentic-coding-info"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "kid-agentic-coding-info"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+kid-agentic-coding-acp.workspace = true
+tokio.workspace = true

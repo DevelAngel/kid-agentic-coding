@@ -3,8 +3,10 @@ name = "kid-agentic-coding-log-buffer"
 version.workspace = true
 edition.workspace = true
 
-[lib]
-name = "log_buffer"
+[lints]
+workspace = true
 
 [dependencies]
 tracing-subscriber.workspace = true
+
+[dev-dependencies]

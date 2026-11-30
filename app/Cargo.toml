@@ -1,0 +1,27 @@
+[package]
+name = "kid-agentic-coding-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "kid-agentic-coding"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+agent-client-protocol.workspace = true
+clap.workspace = true
+clap-verbosity-flag.workspace = true
+kid-agentic-coding-acp.workspace = true
+kid-agentic-coding-commit-fix-open-mcp.workspace = true
+kid-agentic-coding-paths.workspace = true
+kid-agentic-coding-git-tools-mcp.workspace = true
+kid-agentic-coding-log-buffer.workspace = true
+kid-agentic-coding-rust-tools-mcp.workspace = true
+kid-agentic-coding-tui.workspace = true
+kid-agentic-coding-workflow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,13 @@
+[profile.default]
+# Integration tests are cucumber binaries (`harness = false`) and run via `cargo test`.
+default-filter = "not kind(test)"
+
+[profile.default.slow-timeout]
+period = "1s"
+terminate-after = 5
+
+[profile.ci]
+fail-fast = false
+
+[profile.ci.junit]
+path = "junit.xml"
