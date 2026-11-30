@@ -103,3 +103,7 @@ Per-workflow overrides (`--command-commit-fix`, `--model-commit-fix`, and the li
 
 The interplay: use `info` first to learn which models your agent exposes and under which ids; feed those ids into the app's model flags.
 Without it, a wrong model id fails only once the workflow is already running.
+
+## License
+
+[AGPL-3.0](LICENSE)
