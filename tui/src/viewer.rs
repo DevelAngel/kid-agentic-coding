@@ -1264,6 +1264,8 @@ mod tests {
     use super::*;
     use acp::Observation;
     use ratatui::crossterm::event::MouseButton;
+    use std::collections::BTreeMap;
+    use tokio::sync::oneshot;
 
     /// A mouse event at `column`/`row`, for the tab-click tests.
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
@@ -2415,7 +2417,7 @@ mod tests {
                 parameters: None,
             },
         });
-        let (reply, mut reply_rx) = tokio::sync::oneshot::channel();
+        let (reply, mut reply_rx) = oneshot::channel();
 
         state.apply_event(AgentEvent::QuestionRequested {
             session: SessionId::from("main"),
@@ -2475,7 +2477,7 @@ mod tests {
         state
             .transcript
             .open(&SessionId::from("main"), "programming");
-        let (reply, mut reply_rx) = tokio::sync::oneshot::channel();
+        let (reply, mut reply_rx) = oneshot::channel();
 
         state.apply_event(AgentEvent::QuestionRequested {
             session: SessionId::from("main"),
@@ -2495,7 +2497,7 @@ mod tests {
         state
             .transcript
             .open(&SessionId::from("main"), "programming");
-        let (reply, mut reply_rx) = tokio::sync::oneshot::channel();
+        let (reply, mut reply_rx) = oneshot::channel();
 
         state.apply_event(AgentEvent::QuestionRequested {
             session: SessionId::from("main"),
@@ -2530,7 +2532,7 @@ mod tests {
         );
         let request =
             CreateElicitationRequest::new(ElicitationFormMode::new(scope, schema), "Questions");
-        let (reply, mut reply_rx) = tokio::sync::oneshot::channel();
+        let (reply, mut reply_rx) = oneshot::channel();
 
         state.apply_event(AgentEvent::QuestionRequested {
             session: SessionId::from("main"),
@@ -2563,13 +2565,13 @@ mod tests {
             "custom",
             ElicitationPropertySchema::Other(OtherElicitationPropertySchema::new(
                 "_custom",
-                std::collections::BTreeMap::new(),
+                BTreeMap::new(),
             )),
             true,
         );
         let request =
             CreateElicitationRequest::new(ElicitationFormMode::new(scope, schema), "Fill the form");
-        let (reply, mut reply_rx) = tokio::sync::oneshot::channel();
+        let (reply, mut reply_rx) = oneshot::channel();
 
         state.apply_event(AgentEvent::QuestionRequested {
             session: SessionId::from("main"),

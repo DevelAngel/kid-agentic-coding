@@ -777,6 +777,7 @@ fn client_capabilities() -> ClientCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Map, Value};
     use tokio::sync::mpsc;
 
     #[tokio::test]
@@ -799,12 +800,12 @@ mod tests {
 
         assert_eq!(
             elicitation["form"],
-            serde_json::Value::Object(serde_json::Map::new()),
+            Value::Object(Map::new()),
             "form mode is advertised so the agent may ask"
         );
         assert_eq!(
             elicitation["url"],
-            serde_json::Value::Object(serde_json::Map::new()),
+            Value::Object(Map::new()),
             "url mode is advertised so the agent may ask"
         );
     }

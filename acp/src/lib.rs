@@ -63,6 +63,8 @@ pub use agent_client_protocol::v1::schema::{
     StringMultiSelectItems, StringPropertySchema, TitledMultiSelectItems, ToolCallId,
 };
 use agent_client_protocol::v1::schema::{RequestPermissionOutcome, RequestPermissionRequest};
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
 use tokio::sync::oneshot;
 
 /// The MCP servers a new session is attached to.
@@ -121,8 +123,8 @@ impl ServerUrl {
     }
 }
 
-impl std::fmt::Display for ServerUrl {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for ServerUrl {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
     }
 }
@@ -131,13 +133,13 @@ impl std::fmt::Display for ServerUrl {
 #[derive(Debug)]
 pub struct ServerUrlError(String);
 
-impl std::fmt::Display for ServerUrlError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for ServerUrlError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         write!(formatter, "`{}` is not a usable `http://` URL", self.0)
     }
 }
 
-impl std::error::Error for ServerUrlError {}
+impl Error for ServerUrlError {}
 
 /// A system prompt a session is opened with.
 ///
@@ -166,8 +168,8 @@ impl SystemPrompt {
     }
 }
 
-impl std::fmt::Display for SystemPrompt {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for SystemPrompt {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
     }
 }
@@ -176,13 +178,13 @@ impl std::fmt::Display for SystemPrompt {
 #[derive(Debug)]
 pub struct SystemPromptError;
 
-impl std::fmt::Display for SystemPromptError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for SystemPromptError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         write!(formatter, "the system prompt must be a non-empty string")
     }
 }
 
-impl std::error::Error for SystemPromptError {}
+impl Error for SystemPromptError {}
 
 /// The command that starts the agent process, e.g. `opencode acp`.
 ///
@@ -208,8 +210,8 @@ impl AgentCommand {
     }
 }
 
-impl std::fmt::Display for AgentCommand {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for AgentCommand {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
     }
 }
@@ -218,13 +220,13 @@ impl std::fmt::Display for AgentCommand {
 #[derive(Debug)]
 pub struct AgentCommandError;
 
-impl std::fmt::Display for AgentCommandError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for AgentCommandError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         write!(formatter, "the agent command must be a non-empty string")
     }
 }
 
-impl std::error::Error for AgentCommandError {}
+impl Error for AgentCommandError {}
 
 /// A runtime observation from the agent during a session.
 ///

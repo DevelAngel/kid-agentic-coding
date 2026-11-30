@@ -34,7 +34,7 @@ impl<K, S> Workflow<K, S> {
 mod tests {
     use super::*;
     use crate::{Tool, ToolCall, ToolResult};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::assert_matches;
 
     fn commit_tool() -> Tool {
@@ -46,7 +46,7 @@ mod tests {
             .expect("valid parameters")
     }
 
-    fn entry_call(input: serde_json::Value) -> ToolCall {
+    fn entry_call(input: Value) -> ToolCall {
         ToolCall::new(Tool::new("git_commit_with_fix"), input)
     }
 

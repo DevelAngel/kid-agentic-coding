@@ -10,6 +10,7 @@
 //! with a decline, so the agent's turn never hangs.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::{self, Debug, Formatter};
 
 use acp::{
     CreateElicitationRequest, CreateElicitationResponse, ElicitationAcceptAction,
@@ -1435,8 +1436,8 @@ impl Unsupported {
     }
 }
 
-impl std::fmt::Debug for Unsupported {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for Unsupported {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Unsupported")
             .field("message", &self.message)
