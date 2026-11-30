@@ -132,13 +132,17 @@ impl Runner {
             .supports_system_prompt()
             .then(|| workflow.system_prompt());
         let mut state = State {
-            drive: Some(Drive::First(workflow.start())),
             system_prompt,
             main_turn: None,
             running_fixes: HashMap::new(),
             finished_fixes: HashMap::new(),
             fix_sessions: HashMap::new(),
         };
+        // The drive lives outside the state, as a loop-local binding:
+        // its type state transitions consume it, and rebinding keeps it
+        // present at every point of the run — an absent drive is
+        // unrepresentable, so a tool result is never silently skipped.
+        let mut drive = Drive::First(workflow.start());
         // The turns' results arrive tagged with their session: the
         // main session's and every fix session's turns report through
         // one channel. A sender stays with the loop, so the channel
@@ -186,7 +190,7 @@ impl Runner {
                     if let Some(fix) = open_fix(
                         &cwd,
                         &commit_fix,
-                        state.drive.as_ref(),
+                        &drive,
                         &Fixes {
                             running: &state.running_fixes,
                             finished: &state.finished_fixes,
@@ -215,19 +219,19 @@ impl Runner {
                 Control::Tool(Some(event)) => {
                     if let ToolEvent::Result(result) = &event {
                         tracing::debug!(?result, "tool result");
-                        if let Some(drive) = state.drive.take() {
-                            let (completed, drive) = drive.observe(result);
-                            let completion_text = drive.completion_text();
-                            state.drive = Some(drive);
-                            // The run ends once the workflow completed
-                            // and nothing is in flight.
-                            if completed && state.main_turn.is_none() && state.fixes_settled() {
-                                let text = completion_text.expect("the workflow just completed");
-                                if reports.send(TurnReport::Ended(text)).await.is_err() {
-                                    break 'run;
-                                }
+                        // The transition consumes the drive; rebinding
+                        // keeps it present for the next iteration.
+                        let (completed, updated) = drive.observe(result);
+                        let completion_text = updated.completion_text();
+                        drive = updated;
+                        // The run ends once the workflow completed
+                        // and nothing is in flight.
+                        if completed && state.main_turn.is_none() && state.fixes_settled() {
+                            let text = completion_text.expect("the workflow just completed");
+                            if reports.send(TurnReport::Ended(text)).await.is_err() {
                                 break 'run;
                             }
+                            break 'run;
                         }
                     }
                 }
@@ -245,9 +249,7 @@ impl Runner {
                         {
                             break 'run;
                         }
-                        if let Some(drive) = state.drive.as_ref()
-                            && drive.is_completed()
-                        {
+                        if drive.is_completed() {
                             let text = drive
                                 .completion_text()
                                 .expect("the workflow just completed");
@@ -260,9 +262,10 @@ impl Runner {
                         // out now, unless fixes are still active.
                         if let Ok((target, prompt)) = pending_rx.try_recv() {
                             if state.fixes_settled() {
-                                if let Some(text) =
-                                    start_main_turn(&mut state, &session, prompt, &turns_tx)
-                                {
+                                let (updated, notice) =
+                                    start_main_turn(&mut state, drive, &session, prompt, &turns_tx);
+                                drive = updated;
+                                if let Some(text) = notice {
                                     let _ = reports.send(TurnReport::Ended(text)).await;
                                     break 'run;
                                 }
@@ -318,12 +321,14 @@ impl Runner {
                             // A prompt that arrived while a fix ran goes
                             // out now; the fix session is closed, unless
                             // the workflow has completed.
-                            if let Ok((_, prompt)) = pending_rx.try_recv()
-                                && let Some(text) =
-                                    start_main_turn(&mut state, &session, prompt, &turns_tx)
-                            {
-                                let _ = reports.send(TurnReport::Ended(text)).await;
-                                break 'run;
+                            if let Ok((_, prompt)) = pending_rx.try_recv() {
+                                let (updated, notice) =
+                                    start_main_turn(&mut state, drive, &session, prompt, &turns_tx);
+                                drive = updated;
+                                if let Some(text) = notice {
+                                    let _ = reports.send(TurnReport::Ended(text)).await;
+                                    break 'run;
+                                }
                             }
                         } else if let Some(fix) = state.running_fixes.get_mut(&repo) {
                             // The turn ended without the completion tool:
@@ -373,12 +378,15 @@ impl Runner {
                                 mpsc::error::TrySendError::Closed(_) => break 'run,
                             }
                         }
-                    } else if let Some(text) =
-                        start_main_turn(&mut state, &session, prompt, &turns_tx)
-                    {
-                        // The workflow has completed; no further prompts.
-                        let _ = reports.send(TurnReport::Ended(text)).await;
-                        break 'run;
+                    } else {
+                        let (updated, notice) =
+                            start_main_turn(&mut state, drive, &session, prompt, &turns_tx);
+                        drive = updated;
+                        if let Some(text) = notice {
+                            // The workflow has completed; no further prompts.
+                            let _ = reports.send(TurnReport::Ended(text)).await;
+                            break 'run;
+                        }
                     }
                 }
             }
@@ -392,7 +400,7 @@ impl Runner {
 /// resolves against `cwd`, and the directory must be a Git repository.
 /// Only then the fix session's MCP servers start, bound to the
 /// repository root, and the session opens with that root as its
-/// directory. On failure the verdict is `Ignored` (the drive was not
+/// directory. On failure the verdict is `Ignored` (the drive is not
 /// running) or `Rejected` (the request is invalid, the directory is
 /// not a Git repository, a fix is already active for the repository,
 /// or the session failed), and `None` is returned so the main
@@ -411,14 +419,14 @@ struct Fixes<'a> {
 async fn open_fix(
     cwd: &Directory,
     commit_fix: &AgentOptions,
-    drive: Option<&Drive<Programming>>,
+    drive: &Drive<Programming>,
     fixes: &Fixes<'_>,
     git_events: &mpsc::Sender<ToolFinished>,
     presentation: &Presentation<'_>,
     request: CommitFixRequest,
 ) -> Option<Fix<Ongoing>> {
     let running = match drive {
-        Some(Drive::Running(running)) => running,
+        Drive::Running(running) => running,
         _ => {
             let _ = request.verdict.send(CommitFixVerdict::Ignored {
                 reason: "the programming workflow is not running".to_owned(),
@@ -716,20 +724,20 @@ async fn git_repo_root(directory: &Path) -> Result<PathBuf, String> {
 }
 
 /// Composes `prompt` through the drive and starts the main session's
-/// turn. Returns the completion notice when the workflow has completed
-/// and the prompt cannot be composed.
+/// turn. Takes the drive by value — its type state transition consumes
+/// it — and returns the updated drive, plus the completion notice when
+/// the workflow has completed and the prompt cannot be composed.
 fn start_main_turn(
     state: &mut State,
+    drive: Drive<Programming>,
     session: &Arc<Session<Active>>,
     prompt: String,
     turns: &mpsc::Sender<(SessionId, TurnJoin)>,
-) -> Option<String> {
-    let drive = state.drive.take()?;
+) -> (Drive<Programming>, Option<String>) {
     let first = matches!(drive, Drive::First(_));
     let (text, drive) = drive.compose(prompt);
     let completion_text = drive.completion_text();
-    state.drive = Some(drive);
-    match text {
+    let notice = match text {
         Some(text) => {
             // Without the capability the contract travels with the
             // data: the system prompt opens the first prompt.
@@ -743,7 +751,8 @@ fn start_main_turn(
             None
         }
         None => completion_text,
-    }
+    };
+    (drive, notice)
 }
 
 /// Prepends the main session's system prompt to the first prompt when
@@ -790,15 +799,15 @@ fn settle(joined: TurnJoin) -> Result<TurnOutcome, String> {
         .and_then(|turn| turn.map_err(|error| error.to_string()))
 }
 
-/// The run's state: the main drive, the main session's turn in flight,
-/// and the commit-fix sessions, one per repository at most.
+/// The run's state: the main session's turn in flight, and the
+/// commit-fix sessions, one per repository at most.
 ///
-/// The drive stays with the state while fixes run: a fix no longer
-/// holds the workflow that entered it, so fixes for different
+/// The drive is not part of the state: it lives as a loop-local
+/// binding in [`Runner::run`], whose type state transitions consume
+/// and rebind it, so an absent drive is unrepresentable. A fix no
+/// longer holds the workflow that entered it, so fixes for different
 /// repositories can be in flight at once.
 struct State {
-    /// The main drive.
-    drive: Option<Drive<Programming>>,
     /// The main session's system prompt, prepended to the first
     /// prompt when the agent lacks the `systemPrompt` capability.
     system_prompt: Option<SessionContract>,
