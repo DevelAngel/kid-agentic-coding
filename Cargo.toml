@@ -17,34 +17,19 @@ version = "0.2.0"
 license = "AGPL-3.0-or-later"
 edition = "2024"
 
-[workspace.dependencies.kid-agentic-coding-acp]
-path = "acp"
-
-[workspace.dependencies.kid-agentic-coding-commit-fix-open-mcp]
-path = "mcp/commit-fix-open"
-
-[workspace.dependencies.kid-agentic-coding-confetti-mcp]
-path = "mcp/confetti"
-
-[workspace.dependencies.kid-agentic-coding-paths]
-path = "paths"
-
-[workspace.dependencies.kid-agentic-coding-git-tools-mcp]
-path = "mcp/git-tools"
-
-[workspace.dependencies.kid-agentic-coding-log-buffer]
-path = "log-buffer"
-
-[workspace.dependencies.kid-agentic-coding-rust-tools-mcp]
-path = "mcp/rust-tools"
-
-[workspace.dependencies.kid-agentic-coding-tui]
-path = "tui"
-
-[workspace.dependencies.kid-agentic-coding-workflow]
-path = "workflow"
-
 [workspace.dependencies]
+# The internal crates are renamed to short names on import: the fully
+# qualified names are redundant in code that already sits in this
+# workspace. The packages keep their long names.
+acp = { path = "acp", package = "kid-agentic-coding-acp" }
+paths = { path = "paths", package = "kid-agentic-coding-paths" }
+log-buffer = { path = "log-buffer", package = "kid-agentic-coding-log-buffer" }
+tui = { path = "tui", package = "kid-agentic-coding-tui" }
+workflow = { path = "workflow", package = "kid-agentic-coding-workflow" }
+git-tools = { path = "mcp/git-tools", package = "kid-agentic-coding-git-tools-mcp" }
+rust-tools = { path = "mcp/rust-tools", package = "kid-agentic-coding-rust-tools-mcp" }
+confetti = { path = "mcp/confetti", package = "kid-agentic-coding-confetti-mcp" }
+commit-fix-open = { path = "mcp/commit-fix-open", package = "kid-agentic-coding-commit-fix-open-mcp" }
 agent-client-protocol = { version = "5.6.1", features = ["process", "unstable_mcp_over_acp", "unstable_protocol_v2"] }
 agent-client-protocol-rmcp = { version = "5.6.1", features = ["rmcp_3", "unstable_mcp_over_acp"] }
 ansi-to-tui = "8"

@@ -8,9 +8,9 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
-kid-agentic-coding-acp.workspace = true
-kid-agentic-coding-log-buffer.workspace = true
-kid-agentic-coding-paths.workspace = true
+acp.workspace = true
+log-buffer.workspace = true
+paths.workspace = true
 nerdicons_rs.workspace = true
 rand.workspace = true
 ratatui.workspace = true

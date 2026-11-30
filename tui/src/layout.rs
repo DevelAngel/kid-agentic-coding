@@ -200,7 +200,7 @@ fn line_count(text: &Text<'_>, width: u16) -> u16 {
 mod tests {
     use super::*;
     use crate::transcript::Transcript;
-    use kid_agentic_coding_acp::{Observation, SessionId};
+    use acp::{Observation, SessionId};
 
     fn session() -> SessionId {
         SessionId::from("main")
@@ -281,8 +281,8 @@ mod tests {
             Observation::ToolCall {
                 id: "call-1".into(),
                 title: "read".into(),
-                kind: kid_agentic_coding_acp::ToolKind::Read,
-                status: kid_agentic_coding_acp::ToolStatus::Done,
+                kind: acp::ToolKind::Read,
+                status: acp::ToolStatus::Done,
                 parameters: None,
             },
         );
@@ -311,8 +311,8 @@ mod tests {
             Observation::ToolCall {
                 id: "call-1".into(),
                 title: "read".into(),
-                kind: kid_agentic_coding_acp::ToolKind::Read,
-                status: kid_agentic_coding_acp::ToolStatus::Done,
+                kind: acp::ToolKind::Read,
+                status: acp::ToolStatus::Done,
                 parameters: Some(r#"{"filePath": "a.txt", "offset": 1, "limit": 10}"#.into()),
             },
         );

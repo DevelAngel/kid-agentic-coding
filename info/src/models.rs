@@ -10,8 +10,8 @@
 
 use std::path::PathBuf;
 
-use kid_agentic_coding_acp::session::{Active, Session};
-use kid_agentic_coding_acp::{Client, Connected, McpServers};
+use acp::session::{Active, Session};
+use acp::{Client, Connected, McpServers};
 
 /// The `models` command's flags.
 ///

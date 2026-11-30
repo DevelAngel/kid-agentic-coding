@@ -1,7 +1,7 @@
 //! The rust tools server over Streamable HTTP: served in-process and
 //! driven by an MCP client, the way an agent would.
 
-use kid_agentic_coding_paths::Directory;
+use paths::Directory;
 use rmcp::ServiceExt;
 use rmcp::transport::StreamableHttpClientTransport;
 use std::env;
@@ -28,11 +28,10 @@ fn temp_dir(name: &str) -> PathBuf {
 #[tokio::test]
 async fn the_rust_server_exposes_the_rust_tools_over_http() {
     let directory = temp_dir("rust-tools");
-    let server = kid_agentic_coding_rust_tools_mcp::serve(
-        Directory::new(directory.clone()).expect("the temp directory exists"),
-    )
-    .await
-    .expect("server starts");
+    let server =
+        rust_tools::serve(Directory::new(directory.clone()).expect("the temp directory exists"))
+            .await
+            .expect("server starts");
 
     let client = connect(&server.url).await;
     let tools = client.list_tools(None).await.expect("tools list");

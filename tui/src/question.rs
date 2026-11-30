@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use kid_agentic_coding_acp::{
+use acp::{
     CreateElicitationRequest, CreateElicitationResponse, ElicitationAcceptAction,
     ElicitationAction, ElicitationContentValue, ElicitationMode, ElicitationPropertySchema,
 };
@@ -876,7 +876,7 @@ impl PendingQuestion {
         // The scope ties the question to a tool call; the transcript
         // highlights that call while the question waits.
         let tool_call_id = match request.mode.scope() {
-            kid_agentic_coding_acp::ElicitationScope::Session(scope) => {
+            acp::ElicitationScope::Session(scope) => {
                 scope.tool_call_id.as_ref().map(|id| id.to_string())
             }
             _ => None,
@@ -969,7 +969,7 @@ impl PendingQuestion {
                         }
                         ElicitationPropertySchema::Array(multi) => {
                             let (options, unsupported_items) = match multi.items {
-                                kid_agentic_coding_acp::MultiSelectItems::String(items) => (
+                                acp::MultiSelectItems::String(items) => (
                                     items
                                         .values
                                         .iter()
@@ -977,7 +977,7 @@ impl PendingQuestion {
                                         .collect(),
                                     None,
                                 ),
-                                kid_agentic_coding_acp::MultiSelectItems::Titled(items) => (
+                                acp::MultiSelectItems::Titled(items) => (
                                     items
                                         .options
                                         .iter()
@@ -1453,7 +1453,7 @@ impl std::fmt::Debug for Unsupported {
 )]
 mod tests {
     use super::*;
-    use kid_agentic_coding_acp::{
+    use acp::{
         ElicitationFormMode, ElicitationSchema, ElicitationSessionScope, ElicitationUrlMode,
         EnumOption, SessionId, StringPropertySchema, ToolCallId,
     };
@@ -1704,7 +1704,7 @@ mod tests {
         let (reply, _rx) = oneshot::channel();
         let request = form(
             "count",
-            ElicitationPropertySchema::Integer(kid_agentic_coding_acp::IntegerPropertySchema::new()),
+            ElicitationPropertySchema::Integer(acp::IntegerPropertySchema::new()),
         );
         let mut question = PendingQuestion::from_request(request, reply).expect("supported");
         let mut textarea = TextArea::default();
@@ -1732,12 +1732,10 @@ mod tests {
         let (reply, rx) = oneshot::channel();
         let request = form(
             "picks",
-            ElicitationPropertySchema::Array(
-                kid_agentic_coding_acp::MultiSelectPropertySchema::new(vec![
-                    "alpha".to_owned(),
-                    "beta".to_owned(),
-                ]),
-            ),
+            ElicitationPropertySchema::Array(acp::MultiSelectPropertySchema::new(vec![
+                "alpha".to_owned(),
+                "beta".to_owned(),
+            ])),
         );
         let mut question = PendingQuestion::from_request(request, reply).expect("supported");
         let mut textarea = TextArea::default();
@@ -1758,8 +1756,7 @@ mod tests {
     #[test]
     fn a_multi_select_respects_its_minimum() {
         let (reply, _rx) = oneshot::channel();
-        let mut multi =
-            kid_agentic_coding_acp::MultiSelectPropertySchema::new(vec!["alpha".to_owned()]);
+        let mut multi = acp::MultiSelectPropertySchema::new(vec!["alpha".to_owned()]);
         multi.min_items = Some(1);
         let request = form("picks", ElicitationPropertySchema::Array(multi));
         let mut question = PendingQuestion::from_request(request, reply).expect("supported");
@@ -1910,7 +1907,7 @@ mod tests {
         let (reply, rx) = oneshot::channel();
         let request = form(
             "confirm",
-            ElicitationPropertySchema::Boolean(kid_agentic_coding_acp::BooleanPropertySchema::new()),
+            ElicitationPropertySchema::Boolean(acp::BooleanPropertySchema::new()),
         );
         let mut question = PendingQuestion::from_request(request, reply).expect("supported");
         let (rows, _, _) = question.bar_view(80);
@@ -2105,12 +2102,10 @@ mod tests {
         let schema = ElicitationSchema::new()
             .property(
                 "picks",
-                ElicitationPropertySchema::Array(
-                    kid_agentic_coding_acp::MultiSelectPropertySchema::new(vec![
-                        "alpha".to_owned(),
-                        "beta".to_owned(),
-                    ]),
-                ),
+                ElicitationPropertySchema::Array(acp::MultiSelectPropertySchema::new(vec![
+                    "alpha".to_owned(),
+                    "beta".to_owned(),
+                ])),
                 false,
             )
             .property(
@@ -2233,12 +2228,10 @@ mod tests {
         let (reply, _rx) = oneshot::channel();
         let request = form(
             "picks",
-            ElicitationPropertySchema::Array(
-                kid_agentic_coding_acp::MultiSelectPropertySchema::new(vec![
-                    "alpha".to_owned(),
-                    "beta".to_owned(),
-                ]),
-            ),
+            ElicitationPropertySchema::Array(acp::MultiSelectPropertySchema::new(vec![
+                "alpha".to_owned(),
+                "beta".to_owned(),
+            ])),
         );
         let mut question = PendingQuestion::from_request(request, reply).expect("supported");
         let mut textarea = TextArea::default();

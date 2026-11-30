@@ -1,12 +1,12 @@
 //! The commit-fix entry server over Streamable HTTP, driven by an MCP
 //! client the way an agent would.
 
-use kid_agentic_coding_commit_fix_open_mcp::{CommitFixRequest, CommitFixVerdict};
-use kid_agentic_coding_workflow::CommitFixRequest as TypedEntryRequest;
+use commit_fix_open::{CommitFixRequest, CommitFixVerdict};
 use rmcp::ServiceExt;
 use rmcp::model::CallToolRequestParams;
 use rmcp::transport::StreamableHttpClientTransport;
 use tokio::sync::mpsc;
+use workflow::CommitFixRequest as TypedEntryRequest;
 
 async fn connect(url: &str) -> rmcp::service::RunningService<rmcp::service::RoleClient, ()> {
     ().serve(StreamableHttpClientTransport::from_uri(url.to_owned()))
@@ -21,9 +21,7 @@ fn arguments(value: serde_json::Value) -> serde_json::Map<String, serde_json::Va
 #[tokio::test]
 async fn the_open_server_exposes_the_entry_tool_over_http() {
     let (events, _receiver) = mpsc::channel::<CommitFixRequest>(8);
-    let server = kid_agentic_coding_commit_fix_open_mcp::serve(events)
-        .await
-        .expect("server starts");
+    let server = commit_fix_open::serve(events).await.expect("server starts");
 
     let client = connect(&server.url).await;
     let tools = client.list_tools(None).await.expect("tools list");
@@ -35,9 +33,7 @@ async fn the_open_server_exposes_the_entry_tool_over_http() {
 #[tokio::test]
 async fn the_open_server_holds_the_call_until_the_verdict_arrives() {
     let (events, mut receiver) = mpsc::channel::<CommitFixRequest>(8);
-    let server = kid_agentic_coding_commit_fix_open_mcp::serve(events)
-        .await
-        .expect("server starts");
+    let server = commit_fix_open::serve(events).await.expect("server starts");
 
     let client = connect(&server.url).await;
     let call = tokio::spawn({

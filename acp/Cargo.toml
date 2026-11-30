@@ -9,8 +9,8 @@ workspace = true
 
 [dependencies]
 agent-client-protocol.workspace = true
-kid-agentic-coding-confetti-mcp.workspace = true
-kid-agentic-coding-paths.workspace = true
+confetti.workspace = true
+paths.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true

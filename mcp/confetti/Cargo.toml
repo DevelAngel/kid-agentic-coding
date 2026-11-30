@@ -5,7 +5,7 @@ license.workspace = true
 edition.workspace = true
 
 [lib]
-name = "kid_agentic_coding_confetti_mcp"
+name = "confetti"
 path = "src/lib.rs"
 
 [lints]

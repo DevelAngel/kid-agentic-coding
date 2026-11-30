@@ -45,11 +45,9 @@ use std::error::Error;
 use std::io::{self, Stdout};
 use std::time::Duration;
 
-use kid_agentic_coding_acp::{
-    AgentEvent, SessionId, StopKind, ToolKind, TurnOutcome, yolo_permission,
-};
-use kid_agentic_coding_log_buffer::LogBuffer;
-use kid_agentic_coding_paths::Directory;
+use acp::{AgentEvent, SessionId, StopKind, ToolKind, TurnOutcome, yolo_permission};
+use log_buffer::LogBuffer;
+use paths::Directory;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{
@@ -1264,7 +1262,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kid_agentic_coding_acp::Observation;
+    use acp::Observation;
     use ratatui::crossterm::event::MouseButton;
 
     /// A mouse event at `column`/`row`, for the tab-click tests.
@@ -1356,7 +1354,7 @@ mod tests {
         state.apply_report(TurnReport::Finished {
             session: SessionId::from("main"),
             result: Ok(TurnOutcome {
-                stop_reason: kid_agentic_coding_acp::StopKind::EndTurn,
+                stop_reason: acp::StopKind::EndTurn,
             }),
         });
 
@@ -1496,7 +1494,7 @@ mod tests {
         state.apply_report(TurnReport::Finished {
             session: SessionId::from("fix"),
             result: Ok(TurnOutcome {
-                stop_reason: kid_agentic_coding_acp::StopKind::EndTurn,
+                stop_reason: acp::StopKind::EndTurn,
             }),
         });
 
@@ -1525,7 +1523,7 @@ mod tests {
         state.apply_report(TurnReport::Finished {
             session: SessionId::from("fix"),
             result: Ok(TurnOutcome {
-                stop_reason: kid_agentic_coding_acp::StopKind::EndTurn,
+                stop_reason: acp::StopKind::EndTurn,
             }),
         });
 
@@ -2118,8 +2116,8 @@ mod tests {
             observation: Observation::ToolCall {
                 id: "call-1".into(),
                 title: "read".into(),
-                kind: kid_agentic_coding_acp::ToolKind::Read,
-                status: kid_agentic_coding_acp::ToolStatus::Done,
+                kind: acp::ToolKind::Read,
+                status: acp::ToolStatus::Done,
                 parameters: Some(r#"{"filePath": "a.txt"}"#.into()),
             },
         });
@@ -2168,8 +2166,8 @@ mod tests {
             observation: Observation::ToolCall {
                 id: "call-1".into(),
                 title: "read".into(),
-                kind: kid_agentic_coding_acp::ToolKind::Read,
-                status: kid_agentic_coding_acp::ToolStatus::Running,
+                kind: acp::ToolKind::Read,
+                status: acp::ToolStatus::Running,
                 parameters: None,
             },
         });
@@ -2271,8 +2269,8 @@ mod tests {
             observation: Observation::ToolCall {
                 id: "call-1".into(),
                 title: "read".into(),
-                kind: kid_agentic_coding_acp::ToolKind::Read,
-                status: kid_agentic_coding_acp::ToolStatus::Done,
+                kind: acp::ToolKind::Read,
+                status: acp::ToolStatus::Done,
                 parameters: Some(r#"{"filePath": "a.txt"}"#.into()),
             },
         });
@@ -2291,7 +2289,7 @@ mod tests {
         // The tool entry hangs at content row 2, its header carries the
         // status icon on the last column.
         let column = status_icon_column(
-            kid_agentic_coding_acp::ToolKind::Read,
+            acp::ToolKind::Read,
             "read",
             r#"{"filePath": "a.txt"}"#,
             Some("a\nb"),
@@ -2322,8 +2320,8 @@ mod tests {
             observation: Observation::ToolCall {
                 id: "call-1".into(),
                 title: "read".into(),
-                kind: kid_agentic_coding_acp::ToolKind::Read,
-                status: kid_agentic_coding_acp::ToolStatus::Done,
+                kind: acp::ToolKind::Read,
+                status: acp::ToolStatus::Done,
                 parameters: Some(r#"{"filePath": "a.txt"}"#.into()),
             },
         });
@@ -2340,7 +2338,7 @@ mod tests {
         note_hit(&mut state);
 
         let icon_column = status_icon_column(
-            kid_agentic_coding_acp::ToolKind::Read,
+            acp::ToolKind::Read,
             "read",
             r#"{"filePath": "a.txt"}"#,
             Some("a\nb"),
@@ -2382,8 +2380,8 @@ mod tests {
     /// A one-property form question with two titled options, tied to
     /// the tool call that asked it: the shape an agent's "which one?"
     /// question takes.
-    fn option_request() -> kid_agentic_coding_acp::CreateElicitationRequest {
-        use kid_agentic_coding_acp::{
+    fn option_request() -> acp::CreateElicitationRequest {
+        use acp::{
             CreateElicitationRequest, ElicitationFormMode, ElicitationSchema,
             ElicitationSessionScope, EnumOption, StringPropertySchema, ToolCallId,
         };
@@ -2412,8 +2410,8 @@ mod tests {
             observation: Observation::ToolCall {
                 id: "call-1".into(),
                 title: "question".into(),
-                kind: kid_agentic_coding_acp::ToolKind::Other,
-                status: kid_agentic_coding_acp::ToolStatus::Running,
+                kind: acp::ToolKind::Other,
+                status: acp::ToolStatus::Running,
                 parameters: None,
             },
         });
@@ -2466,10 +2464,7 @@ mod tests {
         );
         let response = reply_rx.try_recv().expect("the answer was sent");
         assert!(
-            matches!(
-                response.action,
-                kid_agentic_coding_acp::ElicitationAction::Accept(_)
-            ),
+            matches!(response.action, acp::ElicitationAction::Accept(_)),
             "the answer accepts"
         );
     }
@@ -2491,10 +2486,7 @@ mod tests {
 
         assert!(state.questions.is_empty(), "the question was declined");
         let response = reply_rx.try_recv().expect("the answer was sent");
-        assert!(matches!(
-            response.action,
-            kid_agentic_coding_acp::ElicitationAction::Decline
-        ));
+        assert!(matches!(response.action, acp::ElicitationAction::Decline));
     }
 
     #[test]
@@ -2526,7 +2518,7 @@ mod tests {
         state
             .transcript
             .open(&SessionId::from("main"), "programming");
-        use kid_agentic_coding_acp::{
+        use acp::{
             CreateElicitationRequest, ElicitationFormMode, ElicitationPropertySchema,
             ElicitationSchema, ElicitationSessionScope, StringPropertySchema,
         };
@@ -2562,7 +2554,7 @@ mod tests {
         state
             .transcript
             .open(&SessionId::from("main"), "programming");
-        use kid_agentic_coding_acp::{
+        use acp::{
             CreateElicitationRequest, ElicitationFormMode, ElicitationPropertySchema,
             ElicitationSchema, ElicitationSessionScope, OtherElicitationPropertySchema,
         };
@@ -2594,9 +2586,6 @@ mod tests {
             "the notice names the unsupported property: {notice}"
         );
         let response = reply_rx.try_recv().expect("the decline was sent");
-        assert!(matches!(
-            response.action,
-            kid_agentic_coding_acp::ElicitationAction::Decline
-        ));
+        assert!(matches!(response.action, acp::ElicitationAction::Decline));
     }
 }

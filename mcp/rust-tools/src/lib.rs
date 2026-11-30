@@ -12,7 +12,7 @@ mod http;
 
 pub use http::RunningServer;
 
-use kid_agentic_coding_paths::Directory;
+use paths::Directory;
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};

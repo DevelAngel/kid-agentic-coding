@@ -13,5 +13,5 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
-kid-agentic-coding-acp.workspace = true
+acp.workspace = true
 tokio.workspace = true
