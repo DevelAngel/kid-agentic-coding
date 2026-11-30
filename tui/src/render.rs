@@ -9,7 +9,7 @@
 //! they are pre-wrapped here; markdown entries wrap later in the
 //! paragraph.
 
-use kid_agentic_coding_acp::ToolKind;
+use acp::ToolKind;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use serde_json::Value;

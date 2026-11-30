@@ -23,7 +23,7 @@ mod http;
 pub use commit::{CommitMessageError, CommitParams, CommitType, build_commit_message};
 pub use http::RunningServer;
 
-use kid_agentic_coding_paths::Directory;
+use paths::Directory;
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};

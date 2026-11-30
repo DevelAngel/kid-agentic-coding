@@ -5,7 +5,7 @@ license.workspace = true
 edition.workspace = true
 
 [lib]
-name = "kid_agentic_coding_commit_fix_open_mcp"
+name = "commit_fix_open"
 path = "src/lib.rs"
 
 [lints]
@@ -22,7 +22,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-kid-agentic-coding-workflow.workspace = true
+workflow.workspace = true
 rmcp = { workspace = true, features = [
     "client",
     "transport-streamable-http-client-reqwest",

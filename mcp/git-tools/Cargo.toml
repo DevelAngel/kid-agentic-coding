@@ -5,7 +5,7 @@ license.workspace = true
 edition.workspace = true
 
 [lib]
-name = "kid_agentic_coding_git_tools_mcp"
+name = "git_tools"
 path = "src/lib.rs"
 
 [lints]
@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
-kid-agentic-coding-paths.workspace = true
+paths.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -25,7 +25,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 indoc.workspace = true
-kid-agentic-coding-paths.workspace = true
+paths.workspace = true
 rmcp = { workspace = true, features = [
     "client",
     "transport-streamable-http-client-reqwest",

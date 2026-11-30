@@ -9,8 +9,8 @@
 
 use std::path::PathBuf;
 
-use kid_agentic_coding_acp::session::{Active, Session};
-use kid_agentic_coding_acp::{Client, ConfigOption, Connected, McpServers};
+use acp::session::{Active, Session};
+use acp::{Client, ConfigOption, Connected, McpServers};
 
 /// The `options` command's flags.
 ///

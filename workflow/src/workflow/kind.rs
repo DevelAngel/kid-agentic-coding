@@ -9,18 +9,18 @@ const COMMIT_FIX_ENTRY_TOOL: &str = "git_commit_with_fix";
 /// The entry server the agent addresses for the commit-fix workflow's
 /// entry tool: MCP tool names are qualified with their server.
 ///
-/// It mirrors `kid_agentic_coding_commit_fix_open_mcp::SERVER_NAME`;
+/// It mirrors `commit_fix_open::SERVER_NAME`;
 /// the workflow crate cannot depend on that crate, which depends back
 /// on it.
 const COMMIT_FIX_OPEN_SERVER: &str = "git-commit-fix-open-tools";
 
 /// The fix session's abort tool, by which the fix agent ends the
 /// workflow with an error.
-const COMMIT_FIX_ABORT_TOOL: &str = kid_agentic_coding_git_tools_mcp::ABORT_TOOL;
+const COMMIT_FIX_ABORT_TOOL: &str = git_tools::ABORT_TOOL;
 
 /// The fix session's git tools server, as the agent addresses it: MCP
 /// tool names are qualified with their server.
-const COMMIT_FIX_GIT_TOOLS_SERVER: &str = kid_agentic_coding_git_tools_mcp::SERVER_NAME;
+const COMMIT_FIX_GIT_TOOLS_SERVER: &str = git_tools::SERVER_NAME;
 
 /// Why a parameter value is not acceptable.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -71,7 +71,7 @@ non_empty_parameter!(
     /// The Git repository the fix runs in, as the agent named it:
     /// absolute, or relative to the session directory.
     ///
-    /// A lexical name only — unlike `kid_agentic_coding_paths::Directory`,
+    /// A lexical name only — unlike `paths::Directory`,
     /// it is not checked against the file system. The runner resolves
     /// and validates the path when the fix session opens.
     RepoLocation
@@ -132,7 +132,7 @@ impl CommitFix {
             .with(Tool::new("git_status"))
             .with(Tool::new("git_diff"))
             .with(commit.clone())
-            .with(Tool::new(kid_agentic_coding_git_tools_mcp::ABORT_TOOL));
+            .with(Tool::new(git_tools::ABORT_TOOL));
 
         WorkflowDefinition::default()
             .named("commit-fix")

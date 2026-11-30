@@ -22,8 +22,8 @@
 use std::error::Error;
 use std::path::PathBuf;
 
+use acp::{AgentCommand, Client};
 use clap::Parser;
-use kid_agentic_coding_acp::{AgentCommand, Client};
 
 mod models;
 

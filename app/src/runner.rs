@@ -28,23 +28,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use agent_client_protocol::Error as AcpError;
-use kid_agentic_coding_acp::{
+use acp::{
     AgentEvent, Client, Connected, HttpServer, McpServers, Observation, ServerUrl, SessionId,
     ToolOutcome, TurnOutcome,
     session::{Active, Session},
 };
-use kid_agentic_coding_commit_fix_open_mcp::{CommitFixRequest, CommitFixVerdict};
-use kid_agentic_coding_git_tools_mcp::ToolFinished;
-use kid_agentic_coding_paths::Directory;
-use kid_agentic_coding_rust_tools_mcp as rust_tools;
-use kid_agentic_coding_tui::{RepoPath, TurnReport};
-use kid_agentic_coding_workflow::{
+use agent_client_protocol::Error as AcpError;
+use commit_fix_open::{CommitFixRequest, CommitFixVerdict};
+use git_tools::ToolFinished;
+use paths::Directory;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{self, JoinError, JoinHandle};
+use tui::{RepoPath, TurnReport};
+use workflow::{
     CommitFix, Completed, Defined, Programming, Running, SessionContract, Started, Tool, ToolEvent,
     ToolResult, Workflow, WorkflowCompletionReason, WorkflowName, WorkflowPromptProvider,
 };
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::{self, JoinError, JoinHandle};
 
 use crate::AgentOptions;
 
@@ -434,7 +433,7 @@ async fn open_fix(
             return None;
         }
     };
-    let entry = match kid_agentic_coding_workflow::CommitFixRequest::new(
+    let entry = match workflow::CommitFixRequest::new(
         &request.directory,
         &request.tldr,
         &request.why,
@@ -517,18 +516,17 @@ async fn open_fix(
     };
     // The fix session's servers start now, bound to the chosen
     // repository, and are dropped when the fix ends.
-    let git_server =
-        match kid_agentic_coding_git_tools_mcp::serve(git_events.clone(), repo.clone()).await {
-            Ok(server) => server,
-            Err(error) => {
-                let _ = request.verdict.send(CommitFixVerdict::Rejected {
-                    reason: format!("the fix session's git tools could not be started: {error}"),
-                });
-                return None;
-            }
-        };
+    let git_server = match git_tools::serve(git_events.clone(), repo.clone()).await {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = request.verdict.send(CommitFixVerdict::Rejected {
+                reason: format!("the fix session's git tools could not be started: {error}"),
+            });
+            return None;
+        }
+    };
     let mut fix_servers = vec![HttpServer {
-        name: kid_agentic_coding_git_tools_mcp::SERVER_NAME.to_owned(),
+        name: git_tools::SERVER_NAME.to_owned(),
         url: ServerUrl::new(git_server.url.clone())
             .expect("the bound git tools server advertises a loopback http URL"),
     }];
@@ -588,16 +586,15 @@ async fn open_fix(
     // the boundary to the agent protocol re-checks it, and a failure
     // rejects the entry request instead of panicking.
     let supports_system_prompt = fix_client.supports_system_prompt();
-    let system_prompt =
-        match kid_agentic_coding_acp::SystemPrompt::new(started.system_prompt().as_str()) {
-            Ok(system_prompt) => system_prompt,
-            Err(_) => {
-                let _ = request.verdict.send(CommitFixVerdict::Rejected {
-                    reason: "the commit-fix workflow's contract is empty".to_owned(),
-                });
-                return None;
-            }
-        };
+    let system_prompt = match acp::SystemPrompt::new(started.system_prompt().as_str()) {
+        Ok(system_prompt) => system_prompt,
+        Err(_) => {
+            let _ = request.verdict.send(CommitFixVerdict::Rejected {
+                reason: "the commit-fix workflow's contract is empty".to_owned(),
+            });
+            return None;
+        }
+    };
     let session = match fix_client
         .new_session(
             repo.as_path().to_owned(),
@@ -944,7 +941,7 @@ struct Fix<Phase> {
         dead_code,
         reason = "the running server must outlive the turn to keep serving the fix session"
     )]
-    git_server: kid_agentic_coding_git_tools_mcp::RunningServer,
+    git_server: git_tools::RunningServer,
     #[allow(
         dead_code,
         reason = "the rust tools server lives as long as the fix session"
@@ -987,7 +984,7 @@ impl Fix<Ongoing> {
     /// Observes a finished git tool, transitioning the fix when its
     /// workflow reaches its finite state.
     fn observe(self, finished: &ToolFinished) -> Observed {
-        if finished.tool.as_str() == kid_agentic_coding_git_tools_mcp::ABORT_TOOL {
+        if finished.tool.as_str() == git_tools::ABORT_TOOL {
             return self.observe_abort(finished);
         }
         self.observe_completion(finished)
@@ -1295,7 +1292,7 @@ pub fn spawn_event_fanout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kid_agentic_coding_workflow::{InitialWorkflow, Programming, WorkflowDefinition};
+    use workflow::{InitialWorkflow, Programming, WorkflowDefinition};
 
     fn initial_drive() -> Drive<Programming> {
         Drive::First(Workflow::<Programming, Defined>::initial().start())

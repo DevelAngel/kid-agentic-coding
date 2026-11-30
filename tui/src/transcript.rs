@@ -29,8 +29,8 @@ use std::collections::HashMap;
 
 use std::path::PathBuf;
 
-use kid_agentic_coding_acp::{Observation, SessionId, StopKind, ToolKind, ToolStatus};
-use kid_agentic_coding_paths::Directory;
+use acp::{Observation, SessionId, StopKind, ToolKind, ToolStatus};
+use paths::Directory;
 
 use crate::repo::RepoPath;
 

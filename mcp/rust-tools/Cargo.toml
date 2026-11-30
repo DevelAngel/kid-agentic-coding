@@ -5,7 +5,7 @@ license.workspace = true
 edition.workspace = true
 
 [lib]
-name = "kid_agentic_coding_rust_tools_mcp"
+name = "rust_tools"
 path = "src/lib.rs"
 
 [lints]
@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
-kid-agentic-coding-paths.workspace = true
+paths.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -23,7 +23,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-kid-agentic-coding-paths.workspace = true
+paths.workspace = true
 rmcp = { workspace = true, features = [
     "client",
     "transport-streamable-http-client-reqwest",

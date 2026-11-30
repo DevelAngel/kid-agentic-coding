@@ -33,17 +33,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use acp::session::{Active, Session};
+use acp::{AgentCommand, AgentEvent, Client, HttpServer, McpServers, ServerUrl, SessionId};
 use clap::Parser;
 use clap_verbosity_flag::{InfoLevel, Verbosity};
-use kid_agentic_coding_acp::session::{Active, Session};
-use kid_agentic_coding_acp::{
-    AgentCommand, AgentEvent, Client, HttpServer, McpServers, ServerUrl, SessionId,
-};
-use kid_agentic_coding_commit_fix_open_mcp as commit_fix_open;
-use kid_agentic_coding_log_buffer::LogBuffer;
-use kid_agentic_coding_paths::Directory;
-use kid_agentic_coding_tui::{TurnReport, run};
-use kid_agentic_coding_workflow::{Defined, InitialWorkflow, Programming, Workflow};
+use log_buffer::LogBuffer;
+use paths::Directory;
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 use tracing::level_filters::LevelFilter;
@@ -52,6 +47,8 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+use tui::{TurnReport, run};
+use workflow::{Defined, InitialWorkflow, Programming, Workflow};
 
 mod runner;
 
@@ -260,9 +257,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // The contract is born validated in the workflow crate; the
     // boundary to the agent protocol re-checks it, and a failure is a
     // startup error, not a panic.
-    let system_prompt =
-        kid_agentic_coding_acp::SystemPrompt::new(programming.system_prompt().as_str())
-            .map_err(|_| "the programming workflow's system prompt is empty")?;
+    let system_prompt = acp::SystemPrompt::new(programming.system_prompt().as_str())
+        .map_err(|_| "the programming workflow's system prompt is empty")?;
     let session = Arc::new(
         client
             .new_session(
@@ -331,7 +327,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             main_model,
             system_prompt.as_str(),
             cli.prompt.unwrap_or_default(),
-            kid_agentic_coding_tui::ViewerChannels {
+            tui::ViewerChannels {
                 prompts: prompts_tx,
                 reports: reports_rx,
                 events: view_rx,

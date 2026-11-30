@@ -4,12 +4,16 @@ version.workspace = true
 license.workspace = true
 edition.workspace = true
 
+[lib]
+name = "workflow"
+path = "src/lib.rs"
+
 [lints]
 workspace = true
 
 [dependencies]
 derive_more.workspace = true
-kid-agentic-coding-git-tools-mcp.workspace = true
+git-tools.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tracing.workspace = true

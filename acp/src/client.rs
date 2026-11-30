@@ -38,8 +38,6 @@ use super::observation::{
     ConfigOption, ModelSelection, Observator, config_options_from, model_from_config_options,
     model_selection_from_config_options,
 };
-use kid_agentic_coding_confetti_mcp as confetti_mcp;
-
 /// The command that creates a session. Valid while the client is
 /// [`Connected`]; every request adds one more session to the connection.
 pub(crate) struct NewSessionCommand {
@@ -362,7 +360,7 @@ async fn serve_session(
     events: mpsc::Sender<AgentEvent>,
     can_delete: bool,
     model_config_id: Option<SessionConfigId>,
-    confetti_server: Option<confetti_mcp::http::RunningServer>,
+    confetti_server: Option<confetti::http::RunningServer>,
 ) -> Result<(), Error> {
     let id = session.session_id().clone();
     // Cloned once: during a turn the session handle is borrowed by the
@@ -535,7 +533,7 @@ async fn start_session(
 ) -> Result<
     (
         SessionSetup<'static, Agent, NewSessionResponse>,
-        Option<confetti_mcp::http::RunningServer>,
+        Option<confetti::http::RunningServer>,
     ),
     Error,
 > {
@@ -568,7 +566,7 @@ async fn start_session(
             tracing::debug!("starting session with MCP-over-ACP confetti server");
             let builder = connection
                 .build_session_from(request)
-                .with_mcp_server(confetti_mcp::acp::server(confetti_hook(events)))?;
+                .with_mcp_server(confetti::acp::server(confetti_hook(events)))?;
             Ok((builder.block_task().start_session().await?, None))
         } else {
             let setup = connection
@@ -582,7 +580,7 @@ async fn start_session(
         let mut http: Vec<McpServerConfig> = Vec::new();
         let mut confetti_server = None;
         if servers.confetti {
-            let server = confetti_mcp::http::serve(confetti_hook(events))
+            let server = confetti::http::serve(confetti_hook(events))
                 .await
                 .map_err(|error| {
                     Error::internal_error()
@@ -591,7 +589,7 @@ async fn start_session(
             tracing::debug!(url = %server.url, "started in-process confetti HTTP server");
             let url = server.url.clone();
             http.push(McpServerConfig::Http(McpServerHttp::new(
-                confetti_mcp::SERVER_NAME,
+                confetti::SERVER_NAME,
                 url,
             )));
             confetti_server = Some(server);

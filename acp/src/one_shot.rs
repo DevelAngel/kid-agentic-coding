@@ -7,7 +7,7 @@
 //! [`crate::Client`] and [`crate::session::Session`] directly.
 
 use agent_client_protocol::Error;
-use kid_agentic_coding_paths::Directory;
+use paths::Directory;
 use tokio::sync::mpsc;
 
 use super::{AgentCommand, AgentEvent, Client, McpServers, TurnOutcome};
