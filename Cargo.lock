@@ -1823,6 +1823,8 @@ dependencies = [
  "kid-agentic-coding-explore-open-mcp",
  "kid-agentic-coding-explore-tools-mcp",
  "kid-agentic-coding-git-tools-mcp",
+ "kid-agentic-coding-implement-open-mcp",
+ "kid-agentic-coding-implement-tools-mcp",
  "kid-agentic-coding-log-buffer",
  "kid-agentic-coding-paths",
  "kid-agentic-coding-rust-tools-mcp",
@@ -1906,6 +1908,36 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "kid-agentic-coding-implement-open-mcp"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "kid-agentic-coding-workflow",
+ "rmcp",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "kid-agentic-coding-implement-tools-mcp"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "kid-agentic-coding-paths",
+ "rmcp",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

@@ -78,6 +78,11 @@ struct Cli {
     #[arg(long, value_name = "COMMAND")]
     command_explore: Option<String>,
 
+    /// The agent command for the implement workflow, overriding
+    /// `--command`.
+    #[arg(long, value_name = "COMMAND")]
+    command_implement: Option<String>,
+
     /// The model for every workflow without its own `--model-<workflow>`
     /// override, as the agent's model value id (e.g. "anthropic/claude-sonnet-4.5").
     #[arg(long)]
@@ -94,6 +99,10 @@ struct Cli {
     /// The model for the explore workflow, overriding `--model`.
     #[arg(long)]
     model_explore: Option<String>,
+
+    /// The model for the implement workflow, overriding `--model`.
+    #[arg(long)]
+    model_implement: Option<String>,
 
     /// A session configuration option to set on every workflow without
     /// its own `--option-<workflow>` override, as `key=value` — the
@@ -120,6 +129,12 @@ struct Cli {
     /// repeated.
     #[arg(long = "option-explore", value_name = "KEY=VALUE")]
     option_explore: Vec<String>,
+
+    /// A session configuration option for the implement workflow,
+    /// overriding the global `--option` with the same key. May be
+    /// repeated.
+    #[arg(long = "option-implement", value_name = "KEY=VALUE")]
+    option_implement: Vec<String>,
 
     /// Run without the terminal UI: prompts are read from standard
     /// input, one per line, and turn reports are printed to standard
@@ -159,6 +174,8 @@ impl Cli {
         let commit_fix_options =
             merge_options(&parse_options(&self.option_commit_fix)?, &global_options);
         let explore_options = merge_options(&parse_options(&self.option_explore)?, &global_options);
+        let implement_options =
+            merge_options(&parse_options(&self.option_implement)?, &global_options);
         Ok(WorkflowAgents {
             programming: AgentOptions {
                 command: agent_command(&self.command_programming)?,
@@ -177,6 +194,11 @@ impl Cli {
                 command: agent_command(&self.command_explore)?,
                 model: self.model_explore.clone().or_else(|| self.model.clone()),
                 options: explore_options,
+            },
+            implement: AgentOptions {
+                command: agent_command(&self.command_implement)?,
+                model: self.model_implement.clone().or_else(|| self.model.clone()),
+                options: implement_options,
             },
         })
     }
@@ -230,6 +252,8 @@ struct WorkflowAgents {
     commit_fix: AgentOptions,
     /// The delegated explore sessions' agent.
     explore: AgentOptions,
+    /// The delegated implement sessions' agent.
+    implement: AgentOptions,
 }
 
 #[tokio::main]
@@ -253,6 +277,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // mid-run.
     validate_delegated_agent(&agents.commit_fix, &cwd, "commit-fix").await?;
     validate_delegated_agent(&agents.explore, &cwd, "explore").await?;
+    validate_delegated_agent(&agents.implement, &cwd, "implement").await?;
 
     // The workflow entry tools attach to the main session: the agent
     // needs them to trigger the workflows. The delegated sessions' own
@@ -262,9 +287,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let entry_server = commit_fix_open::serve(entry_tx).await?;
     let (explore_entry_tx, explore_entry_rx) = mpsc::channel(8);
     let explore_entry_server = explore_open::serve(explore_entry_tx).await?;
+    let (implement_entry_tx, implement_entry_rx) = mpsc::channel(8);
+    let implement_entry_server = implement_open::serve(implement_entry_tx).await?;
 
     let (git_tx, git_rx) = mpsc::channel(8);
     let (explore_tools_tx, explore_tools_rx) = mpsc::channel(8);
+    let (implement_tools_tx, implement_tools_rx) = mpsc::channel(8);
 
     let (events_tx, events_rx) = mpsc::channel(32);
     let client = Arc::new(
@@ -303,6 +331,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             url: ServerUrl::new(explore_entry_server.url.clone())
                                 .expect("the bound entry server advertises a loopback http URL"),
                         },
+                        HttpServer {
+                            name: implement_open::SERVER_NAME.to_owned(),
+                            url: ServerUrl::new(implement_entry_server.url.clone())
+                                .expect("the bound entry server advertises a loopback http URL"),
+                        },
                     ],
                 },
                 supports_system_prompt.then(|| system_prompt.clone()),
@@ -332,8 +365,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         cwd.clone(),
         git_tx,
         explore_tools_tx,
+        implement_tools_tx,
         agents.commit_fix,
         agents.explore,
+        agents.implement,
     );
     let workflow = runner.name().to_string();
     let (prompts_tx, prompts_rx) = mpsc::channel(1);
@@ -346,6 +381,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         git: git_rx,
         explore_entry: explore_entry_rx,
         explore_tools: explore_tools_rx,
+        implement_entry: implement_entry_rx,
+        implement_tools: implement_tools_rx,
         interrupts: interrupts_rx,
         reports: reports_tx,
         view: view_tx,

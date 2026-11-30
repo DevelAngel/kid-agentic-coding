@@ -9,7 +9,8 @@
 //! The root exposes the vocabulary ([`Tool`], [`ToolSet`], [`ToolCall`],
 //! [`ToolResult`]), the [`Workflow`] state machine and its states
 //! ([`Defined`], [`Started`], [`Running`], [`Completed`]), and the
-//! workflow kinds ([`Programming`], [`Planning`], [`CommitFix`]).
+//! workflow kinds ([`Programming`], [`Planning`], [`CommitFix`],
+//! [`Explore`], [`Implement`]).
 
 mod tool;
 mod workflow;
@@ -17,7 +18,8 @@ mod workflow;
 pub use tool::{CompletionTool, Tool, ToolCall, ToolEvent, ToolResult, ToolSet};
 pub use workflow::{
     CommitFix, CommitFixRequest, Completed, Defined, EntryError, Explore, ExploreRequest,
-    InitialWorkflow, ParameterError, Planning, Programming, Question, RepoLocation, Running,
-    SessionContract, Started, Tldr, What, Why, Workflow, WorkflowCompletionReason,
-    WorkflowDefinition, WorkflowName, WorkflowPrompt, WorkflowPromptProvider,
+    Implement, ImplementRequest, InitialWorkflow, ParameterError, Planning, Programming, Question,
+    RepoLocation, Running, SessionContract, Started, Task, Tldr, What, Why, Workflow,
+    WorkflowCompletionReason, WorkflowDefinition, WorkflowName, WorkflowPrompt,
+    WorkflowPromptProvider,
 };

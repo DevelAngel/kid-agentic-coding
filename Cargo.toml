@@ -32,6 +32,8 @@ confetti = { path = "mcp/confetti", package = "kid-agentic-coding-confetti-mcp" 
 commit-fix-open = { path = "mcp/commit-fix-open", package = "kid-agentic-coding-commit-fix-open-mcp" }
 explore-open = { path = "mcp/explore-open", package = "kid-agentic-coding-explore-open-mcp" }
 explore-tools = { path = "mcp/explore-tools", package = "kid-agentic-coding-explore-tools-mcp" }
+implement-open = { path = "mcp/implement-open", package = "kid-agentic-coding-implement-open-mcp" }
+implement-tools = { path = "mcp/implement-tools", package = "kid-agentic-coding-implement-tools-mcp" }
 agent-client-protocol = { version = "5.6.1", features = ["process", "unstable_mcp_over_acp", "unstable_protocol_v2"] }
 agent-client-protocol-rmcp = { version = "5.6.1", features = ["rmcp_3", "unstable_mcp_over_acp"] }
 ansi-to-tui = "8"
