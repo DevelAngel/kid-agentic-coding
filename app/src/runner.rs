@@ -1267,6 +1267,18 @@ async fn open_fix(
             }
         }
     }
+    // The fix session's question tool starts with it: the agent can
+    // ask the user questions whatever workflow runs.
+    let question = match QuestionTools::start().await {
+        Ok(question) => question,
+        Err(error) => {
+            let _ = request.verdict.send(CommitFixVerdict::Rejected {
+                reason: format!("the fix session's question tool could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    fix_servers.push(question.http());
     // The fix runs in its own agent process: OpenCode registers the MCP
     // servers of a session for the whole instance, so a session on the
     // main process would also see the entry tool — and the fix agent
@@ -1381,14 +1393,16 @@ async fn open_fix(
     // The entry tool stays pending until the workflow's finite state:
     // the verdict is answered when the fix completes, in the fix-turn
     // handler.
+    let question_server = question.forward(session.id().clone(), presentation.view.clone());
     Some(Fix {
         client: fix_client,
-        session,
+        session: session.clone(),
         repo,
         verdict: Some(request.verdict),
         turn: Some(turn),
         git_server,
         rust_server,
+        question_server,
         phase: Ongoing(started.run()),
     })
 }
@@ -1477,6 +1491,19 @@ async fn open_explore(
                 return None;
             }
         };
+    // The exploration session's question tool starts with it: the
+    // agent can ask the user questions whatever workflow runs.
+    let question = match QuestionTools::start().await {
+        Ok(question) => question,
+        Err(error) => {
+            let _ = request.verdict.send(ExploreVerdict::Rejected {
+                reason: format!(
+                    "the explore session's question tool could not be started: {error}"
+                ),
+            });
+            return None;
+        }
+    };
     // The exploration runs in its own agent process: OpenCode registers
     // the MCP servers of a session for the whole instance, so a session
     // on the main process would also see the entry tools — and the
@@ -1527,11 +1554,15 @@ async fn open_explore(
             directory.as_path().to_owned(),
             McpServers {
                 confetti: false,
-                http: vec![HttpServer {
-                    name: explore_tools::SERVER_NAME.to_owned(),
-                    url: ServerUrl::new(explore_server.url.clone())
-                        .expect("the bound explore tools server advertises a loopback http URL"),
-                }],
+                http: vec![
+                    HttpServer {
+                        name: explore_tools::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(explore_server.url.clone()).expect(
+                            "the bound explore tools server advertises a loopback http URL",
+                        ),
+                    },
+                    question.http(),
+                ],
             },
             supports_system_prompt.then(|| system_prompt.clone()),
         )
@@ -1593,6 +1624,10 @@ async fn open_explore(
         session.id().clone(),
         presentation.turns,
     );
+    // The question tool forwards its questions as this session's own
+    // elicitation request; the server lives as long as the
+    // exploration.
+    let question_server = question.forward(session.id().clone(), presentation.view.clone());
     // The entry tool stays pending until the workflow's finite state:
     // the verdict is answered when the exploration completes, in the
     // explore-turn handler.
@@ -1604,6 +1639,7 @@ async fn open_explore(
         verdict: Some(request.verdict),
         turn: Some(turn),
         explore_server,
+        question_server,
         phase: Exploring(started.run()),
     })
 }
@@ -1700,6 +1736,20 @@ async fn open_implement(
         url: ServerUrl::new(implement_server.url.clone())
             .expect("the bound implement tools server advertises a loopback http URL"),
     }];
+    // The implement session's question tool starts with it: the agent
+    // can ask the user questions whatever workflow runs.
+    let question = match QuestionTools::start().await {
+        Ok(question) => question,
+        Err(error) => {
+            let _ = request.verdict.send(ImplementVerdict::Rejected {
+                reason: format!(
+                    "the implement session's question tool could not be started: {error}"
+                ),
+            });
+            return None;
+        }
+    };
+    servers.push(question.http());
     // The rust tools attach to an implement session only when the
     // directory holds a Rust project.
     let mut rust_server = None;
@@ -1838,6 +1888,7 @@ async fn open_implement(
     // The entry tool stays pending until the workflow's finite state:
     // the verdict is answered when the task completes, in the
     // implement-turn handler.
+    let question_server = question.forward(session.id().clone(), presentation.view.clone());
     Some(Implementation {
         client: implement_client,
         session,
@@ -1847,6 +1898,7 @@ async fn open_implement(
         turn: Some(turn),
         implement_server,
         rust_server,
+        question_server,
         phase: Implementing(started.run()),
     })
 }
@@ -1948,6 +2000,18 @@ async fn open_verify(
         url: ServerUrl::new(verify_server.url.clone())
             .expect("the bound verify tools server advertises a loopback http URL"),
     }];
+    // The verify session's question tool starts with it: the agent can
+    // ask the user questions whatever workflow runs.
+    let question = match QuestionTools::start().await {
+        Ok(question) => question,
+        Err(error) => {
+            let _ = request.verdict.send(VerifyVerdict::Rejected {
+                reason: format!("the verify session's question tool could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    servers.push(question.http());
     // The rust tools attach to a verify session only when the
     // directory holds a Rust project: they inform the review with
     // builds and tests, the review itself stays read-only.
@@ -2087,6 +2151,7 @@ async fn open_verify(
     // The entry tool stays pending until the workflow's finite state:
     // the verdict is answered when the review completes, in the
     // verify-turn handler.
+    let question_server = question.forward(session.id().clone(), presentation.view.clone());
     Some(Verification {
         client: verify_client,
         session,
@@ -2096,6 +2161,7 @@ async fn open_verify(
         turn: Some(turn),
         verify_server,
         rust_server,
+        question_server,
         phase: Verifying(started.run()),
     })
 }
@@ -2185,6 +2251,17 @@ async fn open_review(
         };
     // The spec check reads and judges; it builds and runs nothing,
     // so no rust tools attach here — the review stays purely read-only.
+    // The review session's question tool starts with it: the agent can
+    // ask the user questions whatever workflow runs.
+    let question = match QuestionTools::start().await {
+        Ok(question) => question,
+        Err(error) => {
+            let _ = request.verdict.send(ReviewVerdict::Rejected {
+                reason: format!("the review session's question tool could not be started: {error}"),
+            });
+            return None;
+        }
+    };
     // The review runs in its own agent process: OpenCode registers
     // the MCP servers of a session for the whole instance, so a session
     // on the main process would also see the entry tools — and the
@@ -2236,11 +2313,14 @@ async fn open_review(
             directory.as_path().to_owned(),
             McpServers {
                 confetti: false,
-                http: vec![HttpServer {
-                    name: review_tools::SERVER_NAME.to_owned(),
-                    url: ServerUrl::new(review_server.url.clone())
-                        .expect("the bound review tools server advertises a loopback http URL"),
-                }],
+                http: vec![
+                    HttpServer {
+                        name: review_tools::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(review_server.url.clone())
+                            .expect("the bound review tools server advertises a loopback http URL"),
+                    },
+                    question.http(),
+                ],
             },
             supports_system_prompt.then(|| system_prompt.clone()),
         )
@@ -2305,6 +2385,7 @@ async fn open_review(
     // The entry tool stays pending until the workflow's finite state:
     // the verdict is answered when the review completes, in the
     // review-turn handler.
+    let question_server = question.forward(session.id().clone(), presentation.view.clone());
     Some(SpecReview {
         client: review_client,
         session,
@@ -2313,6 +2394,7 @@ async fn open_review(
         verdict: Some(request.verdict),
         turn: Some(turn),
         review_server,
+        question_server,
         phase: Reviewing(started.run()),
     })
 }
@@ -2404,7 +2486,20 @@ async fn open_specify(
         };
     // The interview reads and asks; it builds and runs nothing,
     // so no rust tools attach here — the specification stays purely
-    // read-only. The specification runs in its own agent process:
+    // read-only. The specification session's question tool starts with
+    // it: the agent can ask the user questions whatever workflow runs.
+    let question = match QuestionTools::start().await {
+        Ok(question) => question,
+        Err(error) => {
+            let _ = request.verdict.send(SpecifyVerdict::Rejected {
+                reason: format!(
+                    "the specify session's question tool could not be started: {error}"
+                ),
+            });
+            return None;
+        }
+    };
+    // The specification runs in its own agent process:
     // OpenCode registers the MCP servers of a session for the whole
     // instance, so a session on the main process would also see the
     // entry tools — and the specify agent might call one instead of
@@ -2456,11 +2551,15 @@ async fn open_specify(
             directory.as_path().to_owned(),
             McpServers {
                 confetti: false,
-                http: vec![HttpServer {
-                    name: specify_tools::SERVER_NAME.to_owned(),
-                    url: ServerUrl::new(specify_server.url.clone())
-                        .expect("the bound specify tools server advertises a loopback http URL"),
-                }],
+                http: vec![
+                    HttpServer {
+                        name: specify_tools::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(specify_server.url.clone()).expect(
+                            "the bound specify tools server advertises a loopback http URL",
+                        ),
+                    },
+                    question.http(),
+                ],
             },
             supports_system_prompt.then(|| system_prompt.clone()),
         )
@@ -2525,6 +2624,7 @@ async fn open_specify(
     // The entry tool stays pending until the workflow's finite state:
     // the verdict is answered when the specification completes, in the
     // specify-turn handler.
+    let question_server = question.forward(session.id().clone(), presentation.view.clone());
     Some(Specification {
         client: specify_client,
         session,
@@ -2533,6 +2633,7 @@ async fn open_specify(
         verdict: Some(request.verdict),
         turn: Some(turn),
         specify_server,
+        question_server,
         phase: Specifying(started.run()),
     })
 }
@@ -3343,6 +3444,13 @@ struct Fix<Phase> {
         reason = "the rust tools server lives as long as the fix session"
     )]
     rust_server: Option<rust_tools::RunningServer>,
+    /// Keeps the fix session's question tool alive; dropped with the
+    /// fix.
+    #[allow(
+        dead_code,
+        reason = "the running server must outlive the turn to keep serving the fix session"
+    )]
+    question_server: question_tools::RunningServer,
     /// The fix's phase; carries the workflow while it runs.
     phase: Phase,
 }
@@ -3371,6 +3479,7 @@ impl<From> Fix<From> {
             turn: self.turn,
             git_server: self.git_server,
             rust_server: self.rust_server,
+            question_server: self.question_server,
             phase,
         }
     }
@@ -3422,6 +3531,7 @@ impl Fix<Ongoing> {
             turn,
             git_server,
             rust_server,
+            question_server,
             phase: Ongoing(running),
         } = self;
         match running.try_complete(&result) {
@@ -3435,6 +3545,7 @@ impl Fix<Ongoing> {
                     turn,
                     git_server,
                     rust_server,
+                    question_server,
                     phase: Terminal::Committed(completed),
                 })
             }
@@ -3446,6 +3557,7 @@ impl Fix<Ongoing> {
                 turn,
                 git_server,
                 rust_server,
+                question_server,
                 phase: Ongoing(running),
             }),
         }
@@ -3528,6 +3640,13 @@ struct Exploration<Phase> {
         reason = "the running server must outlive the turn to keep serving the explore session"
     )]
     explore_server: explore_tools::RunningServer,
+    /// Keeps the explore session's question tool alive; dropped with
+    /// the exploration.
+    #[allow(
+        dead_code,
+        reason = "the running server must outlive the turn to keep serving the explore session"
+    )]
+    question_server: question_tools::RunningServer,
     /// The exploration's phase; carries the workflow while it runs.
     phase: Phase,
 }
@@ -3559,6 +3678,7 @@ impl<From> Exploration<From> {
             verdict: self.verdict,
             turn: self.turn,
             explore_server: self.explore_server,
+            question_server: self.question_server,
             phase,
         }
     }
@@ -3613,6 +3733,7 @@ impl Exploration<Exploring> {
             verdict,
             turn,
             explore_server,
+            question_server,
             phase: Exploring(running),
         } = self;
         let result = ToolResult::success(Tool::new(finished.tool.as_str()));
@@ -3627,6 +3748,7 @@ impl Exploration<Exploring> {
                     verdict,
                     turn,
                     explore_server,
+                    question_server,
                     phase: ExploredTerminal::Answered { completed, summary },
                 })
             }
@@ -3638,6 +3760,7 @@ impl Exploration<Exploring> {
                 verdict,
                 turn,
                 explore_server,
+                question_server,
                 phase: Exploring(running),
             }),
         }
@@ -3791,6 +3914,13 @@ struct Implementation<Phase> {
         reason = "the rust tools server lives as long as the implement session"
     )]
     rust_server: Option<rust_tools::RunningServer>,
+    /// Keeps the implement session's question tool alive; dropped with
+    /// the implementation.
+    #[allow(
+        dead_code,
+        reason = "the running server must outlive the turn to keep serving the implement session"
+    )]
+    question_server: question_tools::RunningServer,
     /// The implementation's phase; carries the workflow while it runs.
     phase: Phase,
 }
@@ -3823,6 +3953,7 @@ impl<From> Implementation<From> {
             verdict: self.verdict,
             turn: self.turn,
             implement_server: self.implement_server,
+            question_server: self.question_server,
             rust_server: self.rust_server,
             phase,
         }
@@ -3879,6 +4010,7 @@ impl Implementation<Implementing> {
             turn,
             implement_server,
             rust_server,
+            question_server,
             phase: Implementing(running),
         } = self;
         let result = ToolResult::success(Tool::new(finished.tool.as_str()));
@@ -3894,6 +4026,7 @@ impl Implementation<Implementing> {
                     turn,
                     implement_server,
                     rust_server,
+                    question_server,
                     phase: ImplementedTerminal::Implemented { completed, summary },
                 })
             }
@@ -3906,6 +4039,7 @@ impl Implementation<Implementing> {
                 turn,
                 implement_server,
                 rust_server,
+                question_server,
                 phase: Implementing(running),
             }),
         }
@@ -4025,6 +4159,13 @@ struct Verification<Phase> {
         reason = "the rust tools server lives as long as the verify session"
     )]
     rust_server: Option<rust_tools::RunningServer>,
+    /// Keeps the verify session's question tool alive; dropped with
+    /// the verification.
+    #[allow(
+        dead_code,
+        reason = "the running server must outlive the turn to keep serving the verify session"
+    )]
+    question_server: question_tools::RunningServer,
     /// The verification's phase; carries the workflow while it runs.
     phase: Phase,
 }
@@ -4066,6 +4207,7 @@ impl<From> Verification<From> {
             verdict: self.verdict,
             turn: self.turn,
             verify_server: self.verify_server,
+            question_server: self.question_server,
             rust_server: self.rust_server,
             phase,
         }
@@ -4122,6 +4264,7 @@ impl Verification<Verifying> {
             turn,
             verify_server,
             rust_server,
+            question_server,
             phase: Verifying(running),
         } = self;
         let result = ToolResult::success(Tool::new(finished.tool.as_str()));
@@ -4137,6 +4280,7 @@ impl Verification<Verifying> {
                     turn,
                     verify_server,
                     rust_server,
+                    question_server,
                     phase: VerifiedTerminal::Verified { completed, report },
                 })
             }
@@ -4149,6 +4293,7 @@ impl Verification<Verifying> {
                 turn,
                 verify_server,
                 rust_server,
+                question_server,
                 phase: Verifying(running),
             }),
         }
@@ -4261,6 +4406,13 @@ struct SpecReview<Phase> {
         reason = "the running server must outlive the turn to keep serving the review session"
     )]
     review_server: review_tools::RunningServer,
+    /// Keeps the review session's question tool alive; dropped with
+    /// the review.
+    #[allow(
+        dead_code,
+        reason = "the running server must outlive the turn to keep serving the review session"
+    )]
+    question_server: question_tools::RunningServer,
     /// The review's phase; carries the workflow while it runs.
     phase: Phase,
 }
@@ -4294,6 +4446,7 @@ impl<From> SpecReview<From> {
             verdict: self.verdict,
             turn: self.turn,
             review_server: self.review_server,
+            question_server: self.question_server,
             phase,
         }
     }
@@ -4348,6 +4501,7 @@ impl SpecReview<Reviewing> {
             verdict,
             turn,
             review_server,
+            question_server,
             phase: Reviewing(running),
         } = self;
         let result = ToolResult::success(Tool::new(finished.tool.as_str()));
@@ -4362,6 +4516,7 @@ impl SpecReview<Reviewing> {
                     verdict,
                     turn,
                     review_server,
+                    question_server,
                     phase: ReviewedTerminal::Reviewed { completed, report },
                 })
             }
@@ -4373,6 +4528,7 @@ impl SpecReview<Reviewing> {
                 verdict,
                 turn,
                 review_server,
+                question_server,
                 phase: Reviewing(running),
             }),
         }
@@ -4488,6 +4644,13 @@ struct Specification<Phase> {
         reason = "the running server must outlive the turn to keep serving the specify session"
     )]
     specify_server: specify_tools::RunningServer,
+    /// Keeps the specify session's question tool alive; dropped with
+    /// the specification.
+    #[allow(
+        dead_code,
+        reason = "the running server must outlive the turn to keep serving the specify session"
+    )]
+    question_server: question_tools::RunningServer,
     /// The specification's phase; carries the workflow while it runs.
     phase: Phase,
 }
@@ -4521,6 +4684,7 @@ impl<From> Specification<From> {
             verdict: self.verdict,
             turn: self.turn,
             specify_server: self.specify_server,
+            question_server: self.question_server,
             phase,
         }
     }
@@ -4575,6 +4739,7 @@ impl Specification<Specifying> {
             verdict,
             turn,
             specify_server,
+            question_server,
             phase: Specifying(running),
         } = self;
         let result = ToolResult::success(Tool::new(finished.tool.as_str()));
@@ -4589,6 +4754,7 @@ impl Specification<Specifying> {
                     verdict,
                     turn,
                     specify_server,
+                    question_server,
                     phase: SpecifiedTerminal::Specified { completed, spec },
                 })
             }
@@ -4600,6 +4766,7 @@ impl Specification<Specifying> {
                 verdict,
                 turn,
                 specify_server,
+                question_server,
                 phase: Specifying(running),
             }),
         }
@@ -4796,6 +4963,78 @@ impl<K> Drive<K> {
             }
         };
         Some(format!("Workflow '{}' completed: {detail}", self.name()))
+    }
+}
+
+/// A session's question tool: the running server and the channel its
+/// questions arrive on.
+///
+/// Every session — the main session and each delegated session —
+/// serves its own `ask_question` tool, so the agent can ask the user
+/// questions whatever workflow runs: not every agent offers a
+/// question tool of its own. The server lives as long as the session;
+/// the runner forwards the questions as the session's own elicitation
+/// request once the session exists.
+pub(crate) struct QuestionTools {
+    server: question_tools::RunningServer,
+    questions: mpsc::Receiver<question_tools::Asked>,
+}
+
+/// Why a session's question tool could not start.
+#[derive(Debug)]
+pub(crate) struct QuestionToolsError(String);
+
+impl std::fmt::Display for QuestionToolsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl QuestionTools {
+    /// Starts the server on an ephemeral loopback port.
+    pub(crate) async fn start() -> Result<Self, QuestionToolsError> {
+        let (questions_tx, questions) = mpsc::channel(8);
+        Ok(Self {
+            server: question_tools::serve(questions_tx)
+                .await
+                .map_err(|error| QuestionToolsError(error.to_string()))?,
+            questions,
+        })
+    }
+
+    /// The MCP server entry the session attaches.
+    pub(crate) fn http(&self) -> HttpServer {
+        HttpServer {
+            name: question_tools::SERVER_NAME.to_owned(),
+            url: ServerUrl::new(self.server.url.clone())
+                .expect("the bound question tools server advertises a loopback http URL"),
+        }
+    }
+
+    /// Forwards the questions to `view` as `session`'s own elicitation
+    /// request, and returns the server the session holds for its
+    /// lifetime: the task ends when the server is dropped, because the
+    /// dropped server drops the channel's last sender.
+    pub(crate) fn forward(
+        self,
+        session: SessionId,
+        view: mpsc::Sender<AgentEvent>,
+    ) -> question_tools::RunningServer {
+        let Self { server, questions } = self;
+        task::spawn(async move {
+            let mut questions = questions;
+            while let Some(asked) = questions.recv().await {
+                let event = AgentEvent::QuestionRequested {
+                    session: session.clone(),
+                    request: asked.request,
+                    reply: asked.reply,
+                };
+                if view.send(event).await.is_err() {
+                    break;
+                }
+            }
+        });
+        server
     }
 }
 

@@ -52,7 +52,7 @@ use workflow::{Defined, InitialWorkflow, Programming, Workflow};
 
 mod runner;
 
-use runner::{RunChannels, Runner, spawn_event_fanout};
+use runner::{QuestionTools, RunChannels, Runner, spawn_event_fanout};
 
 #[derive(Parser)]
 #[command(name = "app3")]
@@ -367,6 +367,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let review_entry_server = review_open::serve(review_entry_tx).await?;
     let (specify_entry_tx, specify_entry_rx) = mpsc::channel(8);
     let specify_entry_server = specify_open::serve(specify_entry_tx).await?;
+    // The main session's question tool starts with it: the agent can
+    // ask the user questions whatever workflow runs.
+    let question = QuestionTools::start()
+        .await
+        .map_err(|error| format!("the question tool could not be started: {error}"))?;
 
     let (git_tx, git_rx) = mpsc::channel(8);
     let (explore_tools_tx, explore_tools_rx) = mpsc::channel(8);
@@ -432,6 +437,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             url: ServerUrl::new(specify_entry_server.url.clone())
                                 .expect("the bound entry server advertises a loopback http URL"),
                         },
+                        question.http(),
                     ],
                 },
                 supports_system_prompt.then(|| system_prompt.clone()),
@@ -454,6 +460,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let (view_tx, view_rx) = mpsc::channel(32);
     let (tools_tx, tools_rx) = mpsc::channel(32);
     spawn_event_fanout(events_rx, view_tx.clone(), tools_tx.clone());
+    // The question tool forwards its questions as the main session's
+    // own elicitation request; the server lives for the whole run.
+    let _question_server = question.forward(session.id().clone(), view_tx.clone());
 
     let runner = Runner::new(
         programming,
