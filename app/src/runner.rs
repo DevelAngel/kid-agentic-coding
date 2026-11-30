@@ -2024,7 +2024,7 @@ async fn open_review(
                 return None;
             }
         };
-    // The spec abgleich reads and judges; it builds and runs nothing,
+    // The spec check reads and judges; it builds and runs nothing,
     // so no rust tools attach here — the review stays purely read-only.
     // The review runs in its own agent process: OpenCode registers
     // the MCP servers of a session for the whole instance, so a session
@@ -2053,7 +2053,8 @@ async fn open_review(
         },
     );
     // The review session opens with the workflow's contract as its
-    // system prompt: the read-only rules, what a spec abgleich judges,
+    // system prompt: the read-only rules, what a check against the
+    // spec judges,
     // which tool ends the session, and which aborts it. The entry
     // request's data stays in the first prompt. An agent without the
     // `systemPrompt` capability gets the contract prepended to its
