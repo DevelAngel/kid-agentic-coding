@@ -22,6 +22,15 @@
 //! can be in flight at once, even for the same directory; the runner
 //! keys them by an id it assigns, not by the directory.
 //!
+//! An `implement_task` entry request works the same way, write-capable:
+//! the runner opens a delegated implement session bound to the
+//! requested directory, the session's `implement_summary` is its
+//! completion fact — its summary of what changed travels back to the
+//! caller — and its `implement_abort` the abort fact. Like
+//! explorations, several implementations can be in flight at once,
+//! even for the same directory; the runner keys them by an id it
+//! assigns, not by the directory.
+//!
 //! The agent chooses the Git repository the fix runs in via the entry
 //! request's directory. The fix session's MCP servers start only when
 //! the workflow begins, bound to that repository, and are dropped when
@@ -45,13 +54,14 @@ use agent_client_protocol::Error as AcpError;
 use commit_fix_open::{CommitFixRequest, CommitFixVerdict};
 use explore_open::{ExploreRequest as OpenExploreRequest, ExploreVerdict};
 use git_tools::ToolFinished;
+use implement_open::{ImplementRequest as OpenImplementRequest, ImplementVerdict};
 use paths::Directory;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{self, JoinError, JoinHandle};
 use tui::{RepoPath, TurnReport};
 use workflow::{
-    CommitFix, Completed, Defined, Explore, Programming, Running, SessionContract, Started, Tool,
-    ToolEvent, ToolResult, Workflow, WorkflowCompletionReason, WorkflowName,
+    CommitFix, Completed, Defined, Explore, Implement, Programming, Running, SessionContract,
+    Started, Tool, ToolEvent, ToolResult, Workflow, WorkflowCompletionReason, WorkflowName,
     WorkflowPromptProvider,
 };
 
@@ -76,12 +86,17 @@ pub struct Runner {
     git_events: mpsc::Sender<ToolFinished>,
     /// The channel the lazily started explore-session tools report to.
     explore_events: mpsc::Sender<explore_tools::ToolFinished>,
+    /// The channel the lazily started implement-session tools report to.
+    implement_events: mpsc::Sender<implement_tools::ToolFinished>,
     /// The agent the commit-fix sessions run on: its own command and
     /// model, distinct from the main session's.
     commit_fix: AgentOptions,
     /// The agent the explore sessions run on: its own command and
     /// model, distinct from the main session's.
     explore: AgentOptions,
+    /// The agent the implement sessions run on: its own command and
+    /// model, distinct from the main session's.
+    implement: AgentOptions,
 }
 
 impl Runner {
@@ -91,14 +106,20 @@ impl Runner {
     /// start per entry, bound to the directory the agent chose, when
     /// the workflow begins.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a distinct dependency the composition root wires once at startup; a parameter struct would only move the list"
+    )]
     pub fn new(
         workflow: Workflow<Programming, Defined>,
         client: Arc<Client<Connected>>,
         cwd: Directory,
         git_events: mpsc::Sender<ToolFinished>,
         explore_events: mpsc::Sender<explore_tools::ToolFinished>,
+        implement_events: mpsc::Sender<implement_tools::ToolFinished>,
         commit_fix: AgentOptions,
         explore: AgentOptions,
+        implement: AgentOptions,
     ) -> Self {
         Self {
             workflow,
@@ -106,8 +127,10 @@ impl Runner {
             cwd,
             git_events,
             explore_events,
+            implement_events,
             commit_fix,
             explore,
+            implement,
         }
     }
 
@@ -124,7 +147,9 @@ impl Runner {
     /// `entry` carries the commit-fix entry requests; `git` carries the
     /// finished git tools of the fix sessions; `explore_entry` carries
     /// the explore entry requests; `explore_tools` carries the finished
-    /// tools of the explore sessions; `interrupts` carries the session
+    /// tools of the explore sessions; `implement_entry` carries the
+    /// implement entry requests; `implement_tools` carries the finished
+    /// tools of the implement sessions; `interrupts` carries the session
     /// ids whose running turns the user wants stopped.
     pub async fn run(self, session: Arc<Session<Active>>, channels: RunChannels) {
         let RunChannels {
@@ -134,6 +159,8 @@ impl Runner {
             mut git,
             mut explore_entry,
             mut explore_tools,
+            mut implement_entry,
+            mut implement_tools,
             mut interrupts,
             reports,
             view,
@@ -145,8 +172,10 @@ impl Runner {
             cwd,
             git_events,
             explore_events,
+            implement_events,
             commit_fix,
             explore,
+            implement,
         } = self;
         // The main session's system prompt, prepended to the first
         // prompt when the agent lacks the `systemPrompt` capability:
@@ -164,7 +193,11 @@ impl Runner {
             running_explores: HashMap::new(),
             finished_explores: HashMap::new(),
             explore_sessions: HashMap::new(),
+            running_implements: HashMap::new(),
+            finished_implements: HashMap::new(),
+            implement_sessions: HashMap::new(),
             next_exploration_id: 0,
+            next_implementation_id: 0,
         };
         // The drive lives outside the state, as a loop-local binding:
         // its type state transitions consume it, and rebinding keeps it
@@ -190,6 +223,8 @@ impl Runner {
                 finished = git.recv() => Control::Git(finished),
                 request = explore_entry.recv() => Control::ExploreEntry(request),
                 finished = explore_tools.recv() => Control::ExploreTool(finished),
+                request = implement_entry.recv() => Control::ImplementEntry(request),
+                finished = implement_tools.recv() => Control::ImplementTool(finished),
                 event = tools.recv() => Control::Tool(event),
                 interrupt = interrupts.recv() => Control::Interrupt(interrupt),
                 settled = turns.recv() => Control::Turn(settled),
@@ -206,6 +241,8 @@ impl Runner {
                         let _ = fix_session.cancel().await;
                     } else if let Some(explore_session) = explore_session(&state, &id) {
                         let _ = explore_session.cancel().await;
+                    } else if let Some(implement_session) = implement_session(&state, &id) {
+                        let _ = implement_session.cancel().await;
                     }
                 }
                 Control::Interrupt(None) => {
@@ -257,10 +294,33 @@ impl Runner {
                         state.hold_explore_running(exploration);
                     }
                 }
+                Control::ImplementEntry(Some(request)) => {
+                    let presentation = Presentation {
+                        reports: &reports,
+                        view: &view,
+                        tool_facts: &tool_facts,
+                        turns: &turns_tx,
+                    };
+                    if let Some(implementation) = open_implement(
+                        &cwd,
+                        &implement,
+                        &drive,
+                        &mut state.next_implementation_id,
+                        &implement_events,
+                        &presentation,
+                        request,
+                    )
+                    .await
+                    {
+                        state.hold_implement_running(implementation);
+                    }
+                }
                 Control::Entry(None)
                 | Control::Git(None)
                 | Control::ExploreEntry(None)
                 | Control::ExploreTool(None)
+                | Control::ImplementEntry(None)
+                | Control::ImplementTool(None)
                 | Control::Tool(None)
                 | Control::Prompt(None)
                 | Control::Turn(None) => {
@@ -270,6 +330,9 @@ impl Runner {
                 }
                 Control::ExploreTool(Some(finished)) => {
                     apply_explore_fact(&mut state, &finished);
+                }
+                Control::ImplementTool(Some(finished)) => {
+                    apply_implement_fact(&mut state, &finished);
                 }
                 Control::Git(Some(finished)) => {
                     apply_git_fact(&mut state, &finished);
@@ -288,6 +351,7 @@ impl Runner {
                             && state.main_turn.is_none()
                             && state.fixes_settled()
                             && state.explores_settled()
+                            && state.implements_settled()
                         {
                             let text = completion_text.expect("the workflow just completed");
                             if reports.send(TurnReport::Ended(text)).await.is_err() {
@@ -475,6 +539,83 @@ impl Runner {
                             );
                             exploration.turn = None;
                         }
+                    } else if let Some(implementation_id) =
+                        state.implement_sessions.get(&id).copied()
+                    {
+                        // The implementation's last tool results may
+                        // still be in flight; drain them before
+                        // settling, so a final successful summary
+                        // completes the workflow. The other
+                        // implementations' facts are observed as they
+                        // arrive.
+                        while let Ok(finished) = implement_tools.try_recv() {
+                            apply_implement_fact(&mut state, &finished);
+                        }
+                        let outcome = settle(joined);
+                        // Report the turn's end before any teardown: the
+                        // viewer releases the implement tab right away,
+                        // whatever happens next.
+                        if reports
+                            .send(TurnReport::Finished {
+                                session: id.clone(),
+                                result: outcome,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break 'run;
+                        }
+                        // The implementation is either terminal — its
+                        // workflow reached a finite state, in the
+                        // finished map — or still running, awaiting
+                        // intervention.
+                        if let Some(mut implementation) =
+                            state.take_implement_finished(&implementation_id)
+                        {
+                            // The workflow reached its finite state. The
+                            // turn has ended, so the runner's handle is
+                            // now the last one: close the session, then
+                            // delete it best-effort.
+                            shutdown_implementation(&implementation).await;
+                            implementation.answer();
+                            // The session is closed; the viewer strikes
+                            // the tab through and stops prompting it.
+                            if reports
+                                .send(TurnReport::Closed {
+                                    session: id.clone(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break 'run;
+                            }
+                            // A prompt that arrived while an
+                            // implementation ran goes out now; the
+                            // implement session is closed, unless the
+                            // workflow has completed.
+                            if let Ok((_, prompt)) = pending_rx.try_recv() {
+                                let (updated, notice) =
+                                    start_main_turn(&mut state, drive, &session, prompt, &turns_tx);
+                                drive = updated;
+                                if let Some(text) = notice {
+                                    let _ = reports.send(TurnReport::Ended(text)).await;
+                                    break 'run;
+                                }
+                            }
+                        } else if let Some(implementation) =
+                            state.running_implements.get_mut(&implementation_id)
+                        {
+                            // The turn ended without the completion tool:
+                            // cancelled, refused, or out of limits. That
+                            // is an intervention point, not the workflow's
+                            // end: the implement session stays alive, and
+                            // the next prompt typed into its tab
+                            // continues it.
+                            tracing::info!(
+                                "implement turn ended without completion; awaiting intervention"
+                            );
+                            implementation.turn = None;
+                        }
                     }
                 }
                 Control::Prompt(Some((target, prompt))) => {
@@ -491,6 +632,11 @@ impl Runner {
                     }
                     if let Some(id) = &target
                         && park_explore_turn(&mut state, id, &prompt, &turns_tx)
+                    {
+                        continue 'run;
+                    }
+                    if let Some(id) = &target
+                        && park_implement_turn(&mut state, id, &prompt, &turns_tx)
                     {
                         continue 'run;
                     }
@@ -1032,6 +1178,249 @@ async fn open_explore(
     })
 }
 
+/// Opens an implement session for `request`, returning it on success.
+///
+/// The agent's directory decides where the task runs: a relative path
+/// resolves against `cwd`. The directory need not be a Git repository,
+/// and several implementations can run at once, even for the same
+/// directory — each carries the unique `id` the runner assigned, by
+/// which its tools' facts are routed. On failure the verdict is
+/// `Ignored` (the drive is not running) or `Rejected` (the request is
+/// invalid, the directory is not usable, or the session failed), and
+/// `None` is returned so the main conversation can continue.
+///
+/// The presentation ends an implement session reports to and streams
+/// through: the implementation's turn reports, and the fanout targets
+/// its events reuse.
+async fn open_implement(
+    cwd: &Directory,
+    implement: &AgentOptions,
+    drive: &Drive<Programming>,
+    next_implementation_id: &mut u64,
+    implement_events: &mpsc::Sender<implement_tools::ToolFinished>,
+    presentation: &Presentation<'_>,
+    request: OpenImplementRequest,
+) -> Option<Implementation<Implementing>> {
+    let running = match drive {
+        Drive::Running(running) => running,
+        _ => {
+            let _ = request.verdict.send(ImplementVerdict::Ignored {
+                reason: "the programming workflow is not running".to_owned(),
+            });
+            return None;
+        }
+    };
+    let entry = match workflow::ImplementRequest::new(&request.directory, &request.task) {
+        Ok(entry) => entry,
+        Err(error) => {
+            let _ = request.verdict.send(ImplementVerdict::Rejected {
+                reason: format!("the implement request was invalid: {error}"),
+            });
+            return None;
+        }
+    };
+    let directory = match Directory::new(cwd.as_path().join(&request.directory)) {
+        Ok(directory) => directory,
+        Err(error) => {
+            let _ = request.verdict.send(ImplementVerdict::Rejected {
+                reason: format!(
+                    "the implement directory `{}` is not a usable directory: {error}",
+                    request.directory
+                ),
+            });
+            return None;
+        }
+    };
+    // The implementation's unique id: two implementations in the same
+    // directory can be in flight, so the directory alone cannot route
+    // their tools' facts.
+    let implementation_id = *next_implementation_id;
+    // The id space is the session's lifetime: the ids wrap long after
+    // any session has ended.
+    *next_implementation_id = next_implementation_id.wrapping_add(1);
+    let call = Implement::entry_call(&entry);
+    let started = match running.enter_implement(&call) {
+        Ok(started) => started,
+        Err(error) => {
+            let _ = request.verdict.send(ImplementVerdict::Rejected {
+                reason: format!("the implement request was rejected: {error:?}"),
+            });
+            return None;
+        }
+    };
+    // The implementation session's tools server starts now, bound to
+    // the chosen directory, and is dropped when the task ends.
+    let implement_server = match implement_tools::serve(
+        implement_events.clone(),
+        implementation_id,
+        directory.clone(),
+    )
+    .await
+    {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = request.verdict.send(ImplementVerdict::Rejected {
+                reason: format!("the implement session's tools could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    let mut servers = vec![HttpServer {
+        name: implement_tools::SERVER_NAME.to_owned(),
+        url: ServerUrl::new(implement_server.url.clone())
+            .expect("the bound implement tools server advertises a loopback http URL"),
+    }];
+    // The rust tools attach to an implement session only when the
+    // directory holds a Rust project.
+    let mut rust_server = None;
+    if rust_tools::is_rust_workspace(directory.as_path()) {
+        match rust_tools::serve(directory.clone()).await {
+            Ok(server) => {
+                servers.push(HttpServer {
+                    name: rust_tools::SERVER_NAME.to_owned(),
+                    url: ServerUrl::new(server.url.clone())
+                        .expect("the bound rust tools server advertises a loopback http URL"),
+                });
+                rust_server = Some(server);
+            }
+            Err(error) => {
+                let _ = request.verdict.send(ImplementVerdict::Rejected {
+                    reason: format!(
+                        "the implement session's rust tools could not be started: {error}"
+                    ),
+                });
+                return None;
+            }
+        }
+    }
+    // The task runs in its own agent process: OpenCode registers the
+    // MCP servers of a session for the whole instance, so a session on
+    // the main process would also see the entry tools — and the
+    // implement agent might call one instead of implementing. The
+    // process comes from the implement workflow's own agent options, so
+    // the task can run on a different binary than the main
+    // conversation.
+    let (implement_event_tx, implement_event_rx) = mpsc::channel(32);
+    spawn_event_fanout(
+        implement_event_rx,
+        presentation.view.clone(),
+        presentation.tool_facts.clone(),
+    );
+    let implement_client = Arc::new(
+        match Client::new(implement.command.as_str())
+            .connect(implement_event_tx)
+            .await
+        {
+            Ok(client) => client,
+            Err(error) => {
+                let _ = request.verdict.send(ImplementVerdict::Rejected {
+                    reason: format!("the implement session's agent could not be started: {error}"),
+                });
+                return None;
+            }
+        },
+    );
+    // The implement session opens with the workflow's contract as its
+    // system prompt: the write rules, which tool ends the session,
+    // which aborts it. The entry request's data stays in the first
+    // prompt. An agent without the `systemPrompt` capability gets the
+    // contract prepended to its first prompt instead; the TUI shows it
+    // as the system prompt either way. The contract was validated in
+    // the workflow crate; the boundary to the agent protocol re-checks
+    // it, and a failure rejects the entry request instead of panicking.
+    let supports_system_prompt = implement_client.supports_system_prompt();
+    let system_prompt = match acp::SystemPrompt::new(started.system_prompt().as_str()) {
+        Ok(system_prompt) => system_prompt,
+        Err(_) => {
+            let _ = request.verdict.send(ImplementVerdict::Rejected {
+                reason: "the implement workflow's contract is empty".to_owned(),
+            });
+            return None;
+        }
+    };
+    let session = match implement_client
+        .new_session(
+            directory.as_path().to_owned(),
+            McpServers {
+                confetti: false,
+                http: servers,
+            },
+            supports_system_prompt.then(|| system_prompt.clone()),
+        )
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            if let Ok(client) = Arc::try_unwrap(implement_client) {
+                let _ = client.disconnect().await;
+            }
+            let _ = request.verdict.send(ImplementVerdict::Rejected {
+                reason: format!("the implement session could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    // The implementation's model was validated at startup; a failure
+    // here is the agent drifting from its menu, so the task runs on the
+    // agent's default instead of failing the entry request.
+    if let Some(model) = &implement.model
+        && let Err(error) = session.set_model(model).await
+    {
+        tracing::warn!(%model, %error, "could not select the implement model; running on the agent's default");
+    }
+    for (key, value) in &implement.options {
+        if let Err(error) = session.set_config_option(key, value).await {
+            tracing::warn!(key = %key, value = %value, %error, "could not select the implement option; running on the agent's default");
+        }
+    }
+    let text = started.initial_prompt().into_inner();
+    let session = Arc::new(session);
+    // The tab exists before the first event of the new session: the
+    // viewer switches to it and sees the turn from the start. The
+    // system prompt is reported with the start, so the tab shows it
+    // above the initial prompt — also when the agent lacked the
+    // `systemPrompt` capability and the contract traveled inside the
+    // prompt instead.
+    let _ = presentation
+        .reports
+        .send(TurnReport::Started {
+            session: session.id().clone(),
+            workflow: started.definition().name().to_string(),
+            repo: Some(RepoPath::relative_to(directory.as_path(), cwd.as_path())),
+            model: session.model(),
+            prompt: text.clone(),
+            system_prompt: Some(started.system_prompt().as_str().to_owned()),
+        })
+        .await;
+    // Without the capability the contract travels with the data: the
+    // system prompt opens the first prompt.
+    let text = if supports_system_prompt {
+        text
+    } else {
+        format!("{}\n\n{text}", system_prompt.as_str())
+    };
+    let turn = spawn_turn(
+        &session,
+        Prompt(text.clone()),
+        session.id().clone(),
+        presentation.turns,
+    );
+    // The entry tool stays pending until the workflow's finite state:
+    // the verdict is answered when the task completes, in the
+    // implement-turn handler.
+    Some(Implementation {
+        client: implement_client,
+        session,
+        id: implementation_id,
+        directory,
+        verdict: Some(request.verdict),
+        turn: Some(turn),
+        implement_server,
+        rust_server,
+        phase: Implementing(started.run()),
+    })
+}
+
 /// The presentation ends a fix session reports to and streams through.
 struct Presentation<'a> {
     /// The turn reports for the presentation.
@@ -1186,8 +1575,21 @@ struct State {
     /// the runner routes by session id with, kept in step with the two
     /// maps of explorations.
     explore_sessions: HashMap<SessionId, u64>,
+    /// The implementations whose workflow is still running, keyed by
+    /// the unique id the runner assigned to each: several can be in
+    /// flight at once, even for the same directory.
+    running_implements: HashMap<u64, Implementation<Implementing>>,
+    /// The implementations whose workflow reached its finite state,
+    /// waiting for their turn to end.
+    finished_implements: HashMap<u64, Implementation<ImplementedTerminal>>,
+    /// The implement sessions' ids and their implementation ids: the
+    /// index the runner routes by session id with, kept in step with
+    /// the two maps of implementations.
+    implement_sessions: HashMap<SessionId, u64>,
     /// The id the next exploration receives.
     next_exploration_id: u64,
+    /// The id the next implementation receives.
+    next_implementation_id: u64,
 }
 
 impl State {
@@ -1243,6 +1645,37 @@ impl State {
         self.explore_sessions.remove(exploration.session.id());
         Some(exploration)
     }
+
+    /// Whether no implement session is in flight.
+    fn implements_settled(&self) -> bool {
+        self.running_implements.is_empty() && self.finished_implements.is_empty()
+    }
+
+    /// Holds the implementation in the running map, indexing its
+    /// session.
+    fn hold_implement_running(&mut self, implementation: Implementation<Implementing>) {
+        self.implement_sessions
+            .insert(implementation.session.id().clone(), implementation.id);
+        self.running_implements
+            .insert(implementation.id, implementation);
+    }
+
+    /// Holds the implementation in the finished map, indexing its
+    /// session.
+    fn hold_implement_finished(&mut self, implementation: Implementation<ImplementedTerminal>) {
+        self.implement_sessions
+            .insert(implementation.session.id().clone(), implementation.id);
+        self.finished_implements
+            .insert(implementation.id, implementation);
+    }
+
+    /// Takes the finished implementation for `id`, dropping its
+    /// session's index.
+    fn take_implement_finished(&mut self, id: &u64) -> Option<Implementation<ImplementedTerminal>> {
+        let implementation = self.finished_implements.remove(id)?;
+        self.implement_sessions.remove(implementation.session.id());
+        Some(implementation)
+    }
 }
 
 /// Applies a finished git tool to the running fix it belongs to,
@@ -1289,6 +1722,29 @@ fn apply_explore_fact(state: &mut State, finished: &explore_tools::ToolFinished)
     }
 }
 
+/// Applies a finished implement tool to the running implementation it
+/// belongs to, parking the implementation in the finished map when its
+/// workflow reaches a finite state. A fact whose implementation is not
+/// running — an unknown id, or an implementation that already finished —
+/// is stale and dropped.
+fn apply_implement_fact(state: &mut State, finished: &implement_tools::ToolFinished) {
+    let Some(implementation) = state.running_implements.remove(&finished.id) else {
+        return;
+    };
+    match implementation.observe(finished) {
+        // The workflow reached its finite state: the implementation
+        // waits in the finished map for its turn to end.
+        ImplementObserved::Terminal(implementation) => {
+            state.hold_implement_finished(implementation);
+        }
+        // The fact did not end the workflow: the implementation keeps
+        // running.
+        ImplementObserved::Ongoing(implementation) => {
+            state.hold_implement_running(implementation);
+        }
+    }
+}
+
 /// The session of the fix whose session is `id`, in either phase.
 fn fix_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
     let repo = state.fix_sessions.get(id)?;
@@ -1312,6 +1768,19 @@ fn explore_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>
         .finished_explores
         .get(exploration_id)
         .map(|exploration| exploration.session.clone())
+}
+
+/// The session of the implementation whose session is `id`, in either
+/// phase.
+fn implement_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
+    let implementation_id = state.implement_sessions.get(id)?;
+    if let Some(implementation) = state.running_implements.get(implementation_id) {
+        return Some(implementation.session.clone());
+    }
+    state
+        .finished_implements
+        .get(implementation_id)
+        .map(|implementation| implementation.session.clone())
 }
 
 /// Parks a follow-up turn on the fix whose session is `id`, whether
@@ -1369,6 +1838,36 @@ fn park_explore_turn(
         true
     } else if let Some(exploration) = state.finished_explores.get_mut(&exploration_id) {
         exploration.turn = Some(turn);
+        true
+    } else {
+        false
+    }
+}
+
+/// Parks a follow-up turn on the implementation whose session is `id`,
+/// whether the implementation is still running or already finished: the
+/// session lives across turns in both phases. Returns whether the
+/// implementation was found.
+fn park_implement_turn(
+    state: &mut State,
+    id: &SessionId,
+    text: &str,
+    turns: &mpsc::Sender<(SessionId, TurnJoin)>,
+) -> bool {
+    let Some(implementation_id) = state.implement_sessions.get(id).copied() else {
+        return false;
+    };
+    let Some(session) = implement_session(state, id) else {
+        return false;
+    };
+    let turn = spawn_turn(&session, Prompt(text.to_owned()), id.clone(), turns);
+    // The session's index and the maps are kept in step, so the
+    // implementation sits in exactly one of them.
+    if let Some(implementation) = state.running_implements.get_mut(&implementation_id) {
+        implementation.turn = Some(turn);
+        true
+    } else if let Some(implementation) = state.finished_implements.get_mut(&implementation_id) {
+        implementation.turn = Some(turn);
         true
     } else {
         false
@@ -1813,6 +2312,241 @@ async fn shutdown_exploration<Phase>(exploration: &Exploration<Phase>) {
     }
 }
 
+/// An implement session in flight, in one of two phases.
+///
+/// The phases are type states: an [`Implementing`] implementation
+/// observes the implement tools' facts and transitions to an
+/// [`ImplementedTerminal`] implementation when its workflow reaches
+/// its finite state — a successful `implement_summary` completes it
+/// with the summary, the implement agent's `implement_abort` abandons
+/// it. A terminal implementation has no transitions left, so a fact
+/// arriving after the end is unrepresentable and dropped by the
+/// routing in [`apply_implement_fact`].
+struct Implementation<Phase> {
+    /// The implementation's own agent process; shut down when the
+    /// implementation ends.
+    client: Arc<Client<Connected>>,
+    session: Arc<Session<Active>>,
+    /// The id the runner assigned to the implementation: its identity
+    /// among the implementations in flight, and the routing key of its
+    /// tools' facts.
+    id: u64,
+    /// The directory the task runs in, for logs and presentation.
+    directory: Directory,
+    /// The entry request's verdict channel, answered once the workflow
+    /// reaches its finite state. `None` once answered.
+    verdict: Option<oneshot::Sender<ImplementVerdict>>,
+    /// The implement session's turn, while one is in flight. The
+    /// session lives across turns until the completion tool ends it,
+    /// so the slot parks between turns.
+    turn: Option<Turn>,
+    /// Keeps the implement session's MCP tools server alive; dropped
+    /// with the implementation.
+    #[allow(
+        dead_code,
+        reason = "the running server must outlive the turn to keep serving the implement session"
+    )]
+    implement_server: implement_tools::RunningServer,
+    /// Keeps the implement session's rust tools alive, when the
+    /// directory holds a Rust project; dropped with the
+    /// implementation.
+    #[allow(
+        dead_code,
+        reason = "the rust tools server lives as long as the implement session"
+    )]
+    rust_server: Option<rust_tools::RunningServer>,
+    /// The implementation's phase; carries the workflow while it runs.
+    phase: Phase,
+}
+
+/// Phase of an implementation whose workflow is still running.
+struct Implementing(Workflow<Implement, Running>);
+
+/// Phase of an implementation whose workflow reached a finite state.
+/// Terminal: no transition leaves this phase.
+enum ImplementedTerminal {
+    /// The completion tool succeeded; the summary is what changed.
+    Implemented {
+        completed: Workflow<Implement, Completed>,
+        summary: String,
+    },
+    /// The implement agent gave up on the task.
+    Abandoned { reason: String },
+}
+
+impl<From> Implementation<From> {
+    /// Moves the implementation into the next phase, keeping the
+    /// session and everything the implementation carries across its
+    /// phases.
+    fn into_phase<To>(self, phase: To) -> Implementation<To> {
+        Implementation {
+            client: self.client,
+            session: self.session,
+            id: self.id,
+            directory: self.directory,
+            verdict: self.verdict,
+            turn: self.turn,
+            implement_server: self.implement_server,
+            rust_server: self.rust_server,
+            phase,
+        }
+    }
+}
+
+impl Implementation<Implementing> {
+    /// Observes a finished implement tool, transitioning the
+    /// implementation when its workflow reaches its finite state.
+    fn observe(self, finished: &implement_tools::ToolFinished) -> ImplementObserved {
+        if finished.tool == implement_tools::ABORT_TOOL {
+            return self.observe_abort(finished);
+        }
+        self.observe_completion(finished)
+    }
+
+    /// Observes the abort tool: the implement agent's
+    /// `implement_abort` is the abort fact, and the workflow abandons
+    /// the implementation. An abort tool call without a reason is not
+    /// the fact; the implementation keeps running.
+    fn observe_abort(self, finished: &implement_tools::ToolFinished) -> ImplementObserved {
+        let Some(reason) = &finished.abort_reason else {
+            return ImplementObserved::Ongoing(self);
+        };
+        tracing::info!(reason, "the implement agent aborted the implement workflow");
+        ImplementObserved::Terminal(self.into_phase(ImplementedTerminal::Abandoned {
+            reason: reason.clone(),
+        }))
+    }
+
+    /// Observes an implement tool other than the abort tool: a
+    /// successful call to the completion tool ends the workflow with
+    /// the summary it carried, every other result leaves it running.
+    fn observe_completion(self, finished: &implement_tools::ToolFinished) -> ImplementObserved {
+        tracing::debug!(
+            tool = %finished.tool,
+            success = finished.success,
+            "implement tool finished"
+        );
+        if !(finished.success && finished.tool == implement_tools::SUMMARY_TOOL) {
+            return ImplementObserved::Ongoing(self);
+        }
+        let Some(summary) = finished.summary.clone() else {
+            // A summary success without summary text is not the fact;
+            // the implementation keeps running.
+            return ImplementObserved::Ongoing(self);
+        };
+        let Implementation {
+            client,
+            session,
+            id,
+            directory,
+            verdict,
+            turn,
+            implement_server,
+            rust_server,
+            phase: Implementing(running),
+        } = self;
+        let result = ToolResult::success(Tool::new(finished.tool.as_str()));
+        match running.try_complete(&result) {
+            Ok(completed) => {
+                tracing::info!("implement workflow completed");
+                ImplementObserved::Terminal(Implementation {
+                    client,
+                    session,
+                    id,
+                    directory,
+                    verdict,
+                    turn,
+                    implement_server,
+                    rust_server,
+                    phase: ImplementedTerminal::Implemented { completed, summary },
+                })
+            }
+            Err(running) => ImplementObserved::Ongoing(Implementation {
+                client,
+                session,
+                id,
+                directory,
+                verdict,
+                turn,
+                implement_server,
+                rust_server,
+                phase: Implementing(running),
+            }),
+        }
+    }
+}
+
+/// The outcome of observing an implement fact: the implementation
+/// either keeps running or has reached its finite state.
+enum ImplementObserved {
+    /// The fact did not end the workflow.
+    Ongoing(Implementation<Implementing>),
+    /// The workflow reached its finite state.
+    Terminal(Implementation<ImplementedTerminal>),
+}
+
+impl Implementation<ImplementedTerminal> {
+    /// Answers the entry request's verdict with the implementation's
+    /// outcome: the summary on completion, the implement agent's
+    /// reason on abandonment. The verdict has been pending since the
+    /// entry request.
+    fn answer(&mut self) {
+        let Some(verdict) = self.verdict.take() else {
+            return;
+        };
+        let response = match &self.phase {
+            ImplementedTerminal::Implemented { completed, summary } => {
+                let reason = completed.completion_reason();
+                tracing::info!(reason = ?reason, "implement workflow completed");
+                ImplementVerdict::Implemented {
+                    summary: summary.clone(),
+                }
+            }
+            ImplementedTerminal::Abandoned { reason } => {
+                tracing::info!(%reason, "implement workflow aborted");
+                ImplementVerdict::Aborted {
+                    reason: reason.clone(),
+                }
+            }
+        };
+        let _ = verdict.send(response);
+    }
+}
+
+/// Closes a finished implementation's session and shuts its agent
+/// process down.
+///
+/// The turn has ended, so the runner's handles are the last ones. The
+/// session closes and is deleted best-effort; the process disconnects
+/// in the background, so a slow shutdown never holds up the resumed
+/// main conversation.
+async fn shutdown_implementation<Phase>(implementation: &Implementation<Phase>) {
+    match Arc::try_unwrap(Arc::clone(&implementation.session)) {
+        Ok(session) => match session.close().await {
+            Ok(closed) => {
+                if let Err(error) = closed.delete().await {
+                    tracing::warn!(%error, "could not delete the implement session");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not close the implement session");
+            }
+        },
+        Err(_session) => {
+            tracing::warn!("could not take the last handle to the implement session");
+        }
+    }
+    if let Ok(client) = Arc::try_unwrap(Arc::clone(&implementation.client)) {
+        task::spawn(async move {
+            if let Err(error) = client.disconnect().await {
+                tracing::warn!(%error, "could not disconnect the implement client");
+            }
+        });
+    } else {
+        tracing::warn!("could not take the last handle to the implement client");
+    }
+}
+
 /// A select arm of the run loop: the channel it read and its value.
 enum Control {
     /// A commit-fix entry request, or the entry channel closed.
@@ -1823,6 +2557,11 @@ enum Control {
     ExploreEntry(Option<OpenExploreRequest>),
     /// A finished explore tool, or the explore tools channel closed.
     ExploreTool(Option<explore_tools::ToolFinished>),
+    /// An implement entry request, or the entry channel closed.
+    ImplementEntry(Option<OpenImplementRequest>),
+    /// A finished implement tool, or the implement tools channel
+    /// closed.
+    ImplementTool(Option<implement_tools::ToolFinished>),
     /// A tool event from the adapter, or the tool channel closed.
     Tool(Option<ToolEvent>),
     /// A session id whose running turn the user wants stopped, or the
@@ -1935,6 +2674,10 @@ pub struct RunChannels {
     pub explore_entry: mpsc::Receiver<OpenExploreRequest>,
     /// The finished tools of the explore sessions.
     pub explore_tools: mpsc::Receiver<explore_tools::ToolFinished>,
+    /// The implement entry requests.
+    pub implement_entry: mpsc::Receiver<OpenImplementRequest>,
+    /// The finished tools of the implement sessions.
+    pub implement_tools: mpsc::Receiver<implement_tools::ToolFinished>,
     /// The session ids whose running turns the user wants stopped.
     pub interrupts: mpsc::Receiver<SessionId>,
     /// The turn reports for the presentation.

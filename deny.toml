@@ -8,13 +8,17 @@
 #
 # Allowed dependency directions (wrapper lists below mirror this table):
 #
-#   paths            <- app, acp, git-tools-mcp, rust-tools-mcp
+#   paths            <- app, acp, git-tools-mcp, rust-tools-mcp,
+#                       explore-tools-mcp, implement-tools-mcp
 #   log-buffer       <- app, tui
 #   confetti-mcp     <- acp
 #   git-tools-mcp    <- app, workflow
 #   rust-tools-mcp   <- app
-#   workflow         <- app, commit-fix-open-mcp
+#   workflow         <- app, commit-fix-open-mcp, explore-open-mcp,
+#                       implement-open-mcp
 #   commit-fix-open-mcp <- app
+#   explore-open-mcp <- app
+#   implement-open-mcp <- app
 #   acp              <- app, tui
 #   tui              <- app
 
@@ -35,6 +39,7 @@ deny = [
         "kid-agentic-coding-git-tools-mcp",
         "kid-agentic-coding-rust-tools-mcp",
         "kid-agentic-coding-explore-tools-mcp",
+        "kid-agentic-coding-implement-tools-mcp",
         "kid-agentic-coding-tui",
     ] },
     { crate = "kid-agentic-coding-log-buffer", reason = "only app and tui consume the log buffer", wrappers = [
@@ -59,11 +64,15 @@ deny = [
         "kid-agentic-coding-app",
         "kid-agentic-coding-commit-fix-open-mcp",
         "kid-agentic-coding-explore-open-mcp",
+        "kid-agentic-coding-implement-open-mcp",
     ] },
     { crate = "kid-agentic-coding-commit-fix-open-mcp", reason = "only app may wire the commit-fix entry tool", wrappers = [
         "kid-agentic-coding-app",
     ] },
     { crate = "kid-agentic-coding-explore-open-mcp", reason = "only app may wire the explore entry tool", wrappers = [
+        "kid-agentic-coding-app",
+    ] },
+    { crate = "kid-agentic-coding-implement-open-mcp", reason = "only app may wire the implement entry tool", wrappers = [
         "kid-agentic-coding-app",
     ] },
     { crate = "kid-agentic-coding-acp", reason = "only app, info and tui may talk to the agent over ACP", wrappers = [

@@ -10,6 +10,9 @@ const COMMIT_FIX_ENTRY_TOOL: &str = "git_commit_with_fix";
 /// The entry tool of the explore workflow.
 const EXPLORE_ENTRY_TOOL: &str = "explore_repo";
 
+/// The entry tool of the implement workflow.
+const IMPLEMENT_ENTRY_TOOL: &str = "implement_task";
+
 /// The explore session's completion tool: its successful call with the
 /// summary ends the workflow.
 const EXPLORE_SUMMARY_TOOL: &str = "explore_summary";
@@ -17,6 +20,14 @@ const EXPLORE_SUMMARY_TOOL: &str = "explore_summary";
 /// The explore session's abort tool, by which the explore agent ends
 /// the workflow with an error.
 const EXPLORE_ABORT_TOOL: &str = "explore_abort";
+
+/// The implement session's completion tool: its successful call with
+/// the summary ends the workflow.
+const IMPLEMENT_SUMMARY_TOOL: &str = "implement_summary";
+
+/// The implement session's abort tool, by which the implement agent
+/// ends the workflow with an error.
+const IMPLEMENT_ABORT_TOOL: &str = "implement_abort";
 
 /// The entry server the agent addresses for the commit-fix workflow's
 /// entry tool: MCP tool names are qualified with their server.
@@ -47,6 +58,20 @@ const EXPLORE_OPEN_SERVER: &str = "explore-open-tools";
 /// It mirrors `explore_tools::SERVER_NAME`; the workflow crate cannot
 /// depend on that crate, which depends back on it.
 const EXPLORE_SESSION_SERVER: &str = "explore-session-tools";
+
+/// The entry server the agent addresses for the implement workflow's
+/// entry tool: MCP tool names are qualified with their server.
+///
+/// It mirrors `implement_open::SERVER_NAME`; the workflow crate cannot
+/// depend on that crate, which depends back on it.
+const IMPLEMENT_OPEN_SERVER: &str = "implement-open-tools";
+
+/// The implement session's own tools server, as the agent addresses
+/// it: MCP tool names are qualified with their server.
+///
+/// It mirrors `implement_tools::SERVER_NAME`; the workflow crate
+/// cannot depend on that crate, which depends back on it.
+const IMPLEMENT_SESSION_SERVER: &str = "implement-session-tools";
 
 /// Why a parameter value is not acceptable.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -129,6 +154,11 @@ non_empty_parameter!(
     /// bounded thing to find out, not a task to perform.
     Question
 );
+non_empty_parameter!(
+    /// The task an implement session carries out: the change to make
+    /// in the directory, in prose — not a diff or file list.
+    Task
+);
 
 #[derive(Default)]
 #[cfg_attr(test, derive(Debug))]
@@ -142,6 +172,13 @@ pub struct Planning;
 #[cfg_attr(test, derive(Debug))]
 pub struct Explore {
     request: ExploreRequest,
+}
+
+/// The implement workflow's kind: a write session that carries out one
+/// task in one directory, ended by its summary.
+#[cfg_attr(test, derive(Debug))]
+pub struct Implement {
+    request: ImplementRequest,
 }
 
 /// The explore entry request, as the entry tool's input carries it
@@ -179,6 +216,41 @@ impl ExploreRequest {
     }
 }
 
+/// The implement entry request, as the entry tool's input carries it
+/// and as the runner builds it.
+///
+/// The entry tool names the directory `cwd` — the agent passes the
+/// directory the way it names a working directory — and the field
+/// mirrors that wire name. The directory need not be a Git
+/// repository: implementing works in any folder the agent can write.
+///
+/// Every parameter newtype validates itself; deserializing the wire
+/// format re-runs exactly that validation, so nothing else checks.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct ImplementRequest {
+    pub cwd: RepoLocation,
+    pub task: Task,
+}
+
+impl ImplementRequest {
+    /// Builds the request from the raw strings the entry tool carries.
+    ///
+    /// The parameter newtypes validate; an empty or blank string is a
+    /// [`ParameterError`].
+    pub fn new(cwd: &str, task: &str) -> Result<Self, ParameterError> {
+        Ok(Self {
+            cwd: RepoLocation::new(cwd)?,
+            task: Task::new(task)?,
+        })
+    }
+
+    /// The request the entry tool's input carries.
+    fn from_input(input: &Value) -> Result<Self, EntryError> {
+        serde_json::from_value(input.clone())
+            .map_err(|error| EntryError::InvalidParameters(error.to_string()))
+    }
+}
+
 impl Explore {
     /// The entry tool call that starts an explore workflow for a
     /// typed `request`.
@@ -204,6 +276,36 @@ impl Explore {
         WorkflowDefinition::default()
             .named("explore")
             .entered_by(Tool::new(EXPLORE_ENTRY_TOOL))
+            .with_tools(tools)
+            .completes_on_successful_tool(summary)
+    }
+}
+
+impl Implement {
+    /// The entry tool call that starts an implement workflow for a
+    /// typed `request`.
+    ///
+    /// The call's input is the request, serialized; building the call
+    /// from the typed struct turns a missing or misspelled field into
+    /// a compile error instead of a runtime rejection.
+    #[must_use]
+    pub fn entry_call(request: &ImplementRequest) -> ToolCall {
+        ToolCall::new(
+            Tool::new(IMPLEMENT_ENTRY_TOOL),
+            serde_json::to_value(request)
+                .expect("the implement request serializes to its wire format"),
+        )
+    }
+
+    fn definition() -> WorkflowDefinition {
+        let summary = Tool::new(IMPLEMENT_SUMMARY_TOOL);
+        let tools = ToolSet::default()
+            .with(summary.clone())
+            .with(Tool::new(IMPLEMENT_ABORT_TOOL));
+
+        WorkflowDefinition::default()
+            .named("implement")
+            .entered_by(Tool::new(IMPLEMENT_ENTRY_TOOL))
             .with_tools(tools)
             .completes_on_successful_tool(summary)
     }
@@ -349,7 +451,12 @@ impl Workflow<Programming, Defined> {
              `{EXPLORE_OPEN_SERVER}` server enters an explore workflow, \
              which researches a question about a directory in its own \
              read-only session and returns a summary; several explore \
-             workflows can be in flight at once."
+             workflows can be in flight at once.\n\n\
+             Calling the `{IMPLEMENT_ENTRY_TOOL}` tool of the \
+             `{IMPLEMENT_OPEN_SERVER}` server enters an implement \
+             workflow, which carries out a task in a directory in its \
+             own write session and returns a summary of what changed; \
+             several implement workflows can be in flight at once."
         ))
         .expect("the workflow's contract is static and non-empty")
     }
@@ -405,6 +512,29 @@ impl Workflow<Programming, Running> {
     }
 }
 
+impl Workflow<Programming, Running> {
+    /// Enters an implement workflow for an entry tool `call`.
+    ///
+    /// The caller stays running: several implement workflows can be in
+    /// flight at once, even for the same directory, so the entry does
+    /// not hold the caller.
+    pub fn enter_implement(
+        &self,
+        call: &ToolCall,
+    ) -> Result<Workflow<Implement, Started>, EntryError> {
+        if call.tool().name() != IMPLEMENT_ENTRY_TOOL {
+            return Err(EntryError::NotEntryTool);
+        }
+        match ImplementRequest::from_input(call.input()) {
+            Ok(request) => {
+                let kind = Implement { request };
+                Ok(Workflow::from_parts(kind, Implement::definition()).start())
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 impl Workflow<Explore, Started> {
     /// The system prompt the explore session opens with.
     ///
@@ -441,6 +571,49 @@ impl Workflow<Explore, Started> {
     pub fn initial_prompt(&self) -> WorkflowPrompt {
         let ExploreRequest { cwd, question } = &self.kind.request;
         WorkflowPrompt::new(format!("Explore {cwd}.\n\nQuestion: {question}"))
+    }
+}
+
+impl Workflow<Implement, Started> {
+    /// The system prompt the implement session opens with.
+    ///
+    /// The contract is static per session: the write rules, which tool
+    /// ends the session, and which aborts it. It travels as the
+    /// session's `systemPrompt` (append mode), so the per-request
+    /// prompt stays data only.
+    ///
+    /// The contract is born as a [`SessionContract`]: validated once,
+    /// here, and never re-checked by its consumers.
+    pub fn system_prompt(&self) -> SessionContract {
+        SessionContract::new(&format!(
+            "Handle tasks within the Implement workflow: carry out the \
+             task by changing the files in the directory.\n\n\
+             Write code: create, modify, and delete files as the task \
+             needs. Do not stage or commit: committing is the \
+             commit-fix workflow's job. Do not use the shell tool; when \
+             the directory holds a Rust project, use the rust tools \
+             server's tools to build and test.\n\n\
+             Finish by calling the `{IMPLEMENT_SUMMARY_TOOL}` tool of \
+             the `{IMPLEMENT_SESSION_SERVER}` server with your summary: \
+             prose that names the files and symbols you changed, not \
+             diffs or file contents. Its success ends this session, and \
+             the summary is reported to the caller.\n\n\
+             If the task cannot be carried out, call the \
+             `{IMPLEMENT_ABORT_TOOL}` tool of the same server with the \
+             reason: its call aborts this workflow, and the caller \
+             receives the reason as the error."
+        ))
+        .expect("the workflow's contract is static and non-empty")
+    }
+
+    /// The implement session's first prompt: the entry request's data.
+    ///
+    /// The workflow contract lives in the system prompt
+    /// ([`system_prompt`](Self::system_prompt)); the request varies per
+    /// task and is all that is left here.
+    pub fn initial_prompt(&self) -> WorkflowPrompt {
+        let ImplementRequest { cwd, task } = &self.kind.request;
+        WorkflowPrompt::new(format!("Implement in {cwd}.\n\nTask: {task}"))
     }
 }
 
@@ -788,6 +961,130 @@ mod tests {
 
         assert!(matches!(
             programming.enter_explore(&call),
+            Err(EntryError::NotEntryTool)
+        ));
+    }
+
+    fn implement_request() -> ImplementRequest {
+        ImplementRequest::new("/repo", "Rename the parser module to parse.")
+            .expect("valid parameters")
+    }
+
+    #[test]
+    fn the_implement_definition_declares_summary_and_abort() {
+        let definition = Implement::definition();
+
+        assert_eq!(definition.name().as_str(), "implement");
+        assert_eq!(
+            definition.entry_tool().map(Tool::name),
+            Some(IMPLEMENT_ENTRY_TOOL)
+        );
+        assert!(definition.tools().contains(IMPLEMENT_SUMMARY_TOOL));
+        assert!(definition.tools().contains(IMPLEMENT_ABORT_TOOL));
+        assert_eq!(
+            definition.exit_tool().map(CompletionTool::name),
+            Some(IMPLEMENT_SUMMARY_TOOL)
+        );
+    }
+
+    #[test]
+    fn the_implement_system_prompt_carries_the_write_contract() {
+        let started = Workflow::<Programming, Defined>::initial()
+            .start()
+            .run()
+            .enter_implement(&Implement::entry_call(&implement_request()))
+            .expect("valid entry parameters");
+
+        let system_prompt = started.system_prompt();
+        let system_prompt = system_prompt.as_str();
+        assert!(system_prompt.starts_with("Handle tasks within the Implement workflow"));
+        assert!(system_prompt.contains("Write code"));
+        assert!(system_prompt.contains("Do not stage or commit"));
+        assert!(system_prompt.contains("Do not use the shell tool"));
+        assert!(system_prompt.contains("the `implement_summary` tool"));
+        assert!(system_prompt.contains("not diffs or file contents"));
+        assert!(system_prompt.contains("call the `implement_abort` tool"));
+        // The contract is per session: no request data in it.
+        assert!(!system_prompt.contains("/repo"));
+        assert!(!system_prompt.contains("Rename the parser module"));
+    }
+
+    #[test]
+    fn the_implement_initial_prompt_carries_the_request() {
+        let started = Workflow::<Programming, Defined>::initial()
+            .start()
+            .run()
+            .enter_implement(&Implement::entry_call(&implement_request()))
+            .expect("valid entry parameters");
+
+        assert_eq!(
+            started.initial_prompt().as_str(),
+            "Implement in /repo.\n\nTask: Rename the parser module to parse."
+        );
+    }
+
+    #[test]
+    fn implement_entry_keeps_the_caller_running() {
+        let programming = Workflow::<Programming, Defined>::initial().start().run();
+
+        let first = programming.enter_implement(&Implement::entry_call(&implement_request()));
+        let second = programming.enter_implement(&Implement::entry_call(&implement_request()));
+
+        assert!(first.is_ok());
+        // Several implements can be in flight at once, even for the
+        // same directory.
+        assert!(second.is_ok());
+        assert_eq!(programming.prompt("next".to_owned()).as_str(), "next");
+    }
+
+    #[test]
+    fn implement_entry_call_round_trips_through_enter_implement() {
+        let call = Implement::entry_call(&implement_request());
+        let started = Workflow::<Programming, Defined>::initial()
+            .start()
+            .run()
+            .enter_implement(&call)
+            .expect("entry call is accepted");
+
+        assert!(
+            started
+                .initial_prompt()
+                .as_str()
+                .contains("Rename the parser module")
+        );
+    }
+
+    #[test]
+    fn a_blank_task_rejects_the_implement_entry() {
+        let programming = Workflow::<Programming, Defined>::initial().start().run();
+        // The wire format is written by hand on purpose: a blank task
+        // is invalid, so the typed struct cannot carry it.
+        #[expect(
+            clippy::disallowed_macros,
+            reason = "the blank task is invalid, so the typed struct cannot carry it"
+        )]
+        let call = ToolCall::new(
+            Tool::new(IMPLEMENT_ENTRY_TOOL),
+            json!({ "cwd": "/repo", "task": "  " }),
+        );
+
+        assert!(matches!(
+            programming.enter_implement(&call),
+            Err(EntryError::InvalidParameters(_))
+        ));
+    }
+
+    #[test]
+    fn other_tools_do_not_enter_implement() {
+        let programming = Workflow::<Programming, Defined>::initial().start().run();
+        #[expect(
+            clippy::disallowed_macros,
+            reason = "the entry tool's input is never deserialized here; an empty object needs no typed struct"
+        )]
+        let call = ToolCall::new(Tool::new("git_status"), serde_json::json!({}));
+
+        assert!(matches!(
+            programming.enter_implement(&call),
             Err(EntryError::NotEntryTool)
         ));
     }
