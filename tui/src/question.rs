@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Debug, Formatter};
+use std::mem;
 
 use acp::{
     CreateElicitationRequest, CreateElicitationResponse, ElicitationAcceptAction,
@@ -1352,7 +1353,7 @@ impl PendingQuestion {
         if self.step < self.steps.len() {
             return QuestionKey::StepAnswered(answer);
         }
-        let content = std::mem::take(&mut self.answers);
+        let content = mem::take(&mut self.answers);
         self.send(CreateElicitationResponse::new(ElicitationAction::Accept(
             ElicitationAcceptAction::new().content(Some(content)),
         )));

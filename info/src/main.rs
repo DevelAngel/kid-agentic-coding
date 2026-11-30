@@ -19,11 +19,13 @@
 //! kid-agentic-coding-info models --command "opencode acp"
 //! ```
 
+use std::env;
 use std::error::Error;
 use std::path::PathBuf;
 
 use acp::{AgentCommand, Client};
 use clap::Parser;
+use tokio::sync::mpsc;
 
 mod models;
 
@@ -94,9 +96,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .as_deref()
         .ok_or("the agent command is required: pass --command, e.g. --command \"opencode acp\"")?;
     let command = AgentCommand::new(raw)?;
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
 
-    let (events_tx, events_rx) = tokio::sync::mpsc::channel(32);
+    let (events_tx, events_rx) = mpsc::channel(32);
     // The events are drained by dropping the receiver: the info run
     // never presents anything.
     drop(events_rx);
