@@ -41,6 +41,18 @@ const VERIFY_SUMMARY_TOOL: &str = "verify_summary";
 /// change could not be reviewed at all.
 const VERIFY_ABORT_TOOL: &str = "verify_abort";
 
+/// The entry tool of the review workflow.
+const REVIEW_ENTRY_TOOL: &str = "review_spec";
+
+/// The review session's completion tool: its successful call with the
+/// report ends the workflow as a pass — the change fulfills the spec.
+const REVIEW_SUMMARY_TOOL: &str = "review_summary";
+
+/// The review session's abort tool, by which the review agent ends the
+/// workflow with an error: the deviations it found, or why the change
+/// could not be reviewed at all.
+const REVIEW_ABORT_TOOL: &str = "review_abort";
+
 /// The entry server the agent addresses for the commit-fix workflow's
 /// entry tool: MCP tool names are qualified with their server.
 ///
@@ -98,6 +110,20 @@ const VERIFY_OPEN_SERVER: &str = "verify-open-tools";
 /// It mirrors `verify_tools::SERVER_NAME`; the workflow crate cannot
 /// depend on that crate, which depends back on it.
 const VERIFY_SESSION_SERVER: &str = "verify-session-tools";
+
+/// The entry server the agent addresses for the review workflow's
+/// entry tool: MCP tool names are qualified with their server.
+///
+/// It mirrors `review_open::SERVER_NAME`; the workflow crate cannot
+/// depend on that crate, which depends back on it.
+const REVIEW_OPEN_SERVER: &str = "review-open-tools";
+
+/// The review session's own tools server, as the agent addresses it:
+/// MCP tool names are qualified with their server.
+///
+/// It mirrors `review_tools::SERVER_NAME`; the workflow crate cannot
+/// depend on that crate, which depends back on it.
+const REVIEW_SESSION_SERVER: &str = "review-session-tools";
 
 /// Why a parameter value is not acceptable.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -185,6 +211,12 @@ non_empty_parameter!(
     /// in the directory, in prose — not a diff or file list.
     Task
 );
+non_empty_parameter!(
+    /// The requirements a review session judges a change against, in
+    /// prose: what the change must fulfill, not how the code is
+    /// written.
+    Spec
+);
 
 #[derive(Default)]
 #[cfg_attr(test, derive(Debug))]
@@ -213,6 +245,14 @@ pub struct Implement {
 #[cfg_attr(test, derive(Debug))]
 pub struct Verify {
     request: VerifyRequest,
+}
+
+/// The review workflow's kind: a read-only session that checks one
+/// change in one directory against the requirements its request
+/// carries, ended by its verdict.
+#[cfg_attr(test, derive(Debug))]
+pub struct Review {
+    request: ReviewRequest,
 }
 
 /// The explore entry request, as the entry tool's input carries it
@@ -328,6 +368,46 @@ impl VerifyRequest {
     }
 }
 
+/// The review entry request, as the entry tool's input carries it and
+/// as the runner builds it.
+///
+/// The request carries the two things the reviewer cannot find on its
+/// own: the requirements in prose — what the change must fulfill, not
+/// how the code is written — and the change under review. The entry
+/// tool names the directory `cwd` — the agent passes the directory the
+/// way it names a working directory — and the field mirrors that wire
+/// name. The directory need not be a Git repository: reviewing works
+/// in any folder the agent can read.
+///
+/// Every parameter newtype validates itself; deserializing the wire
+/// format re-runs exactly that validation, so nothing else checks.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct ReviewRequest {
+    pub cwd: RepoLocation,
+    pub spec: Spec,
+    pub what: What,
+}
+
+impl ReviewRequest {
+    /// Builds the request from the raw strings the entry tool carries.
+    ///
+    /// The parameter newtypes validate; an empty or blank string is a
+    /// [`ParameterError`].
+    pub fn new(cwd: &str, spec: &str, what: &str) -> Result<Self, ParameterError> {
+        Ok(Self {
+            cwd: RepoLocation::new(cwd)?,
+            spec: Spec::new(spec)?,
+            what: What::new(what)?,
+        })
+    }
+
+    /// The request the entry tool's input carries.
+    fn from_input(input: &Value) -> Result<Self, EntryError> {
+        serde_json::from_value(input.clone())
+            .map_err(|error| EntryError::InvalidParameters(error.to_string()))
+    }
+}
+
 impl Explore {
     /// The entry tool call that starts an explore workflow for a
     /// typed `request`.
@@ -413,6 +493,36 @@ impl Verify {
         WorkflowDefinition::default()
             .named("verify")
             .entered_by(Tool::new(VERIFY_ENTRY_TOOL))
+            .with_tools(tools)
+            .completes_on_successful_tool(summary)
+    }
+}
+
+impl Review {
+    /// The entry tool call that starts a review workflow for a typed
+    /// `request`.
+    ///
+    /// The call's input is the request, serialized; building the call
+    /// from the typed struct turns a missing or misspelled field into
+    /// a compile error instead of a runtime rejection.
+    #[must_use]
+    pub fn entry_call(request: &ReviewRequest) -> ToolCall {
+        ToolCall::new(
+            Tool::new(REVIEW_ENTRY_TOOL),
+            serde_json::to_value(request)
+                .expect("the review request serializes to its wire format"),
+        )
+    }
+
+    fn definition() -> WorkflowDefinition {
+        let summary = Tool::new(REVIEW_SUMMARY_TOOL);
+        let tools = ToolSet::default()
+            .with(summary.clone())
+            .with(Tool::new(REVIEW_ABORT_TOOL));
+
+        WorkflowDefinition::default()
+            .named("review")
+            .entered_by(Tool::new(REVIEW_ENTRY_TOOL))
             .with_tools(tools)
             .completes_on_successful_tool(summary)
     }
@@ -579,7 +689,19 @@ impl Workflow<Programming, Defined> {
              deficient comes back as an error naming the \
              deficiencies: enter an implement workflow again to fix \
              them, and verify again. The loop is closed when a verify \
-             workflow reports the change as meeting the requirements."
+             workflow reports the change as meeting the requirements.\n\n\
+             Calling the `{REVIEW_ENTRY_TOOL}` tool of the \
+             `{REVIEW_OPEN_SERVER}` server enters a review workflow, \
+             which checks a change in a directory against the \
+             requirements its request carries, in its own read-only \
+             session, and reports whether the change fulfills the \
+             spec; several review workflows can be in flight at \
+             once.\n\n\
+             Review sits beside verify: verify judges how the code is \
+             written, review judges what it does against the spec. A \
+             change the review reports deviating comes back as an \
+             error naming the deviations: enter an implement workflow \
+             to close the gaps, and review again."
         ))
         .expect("the workflow's contract is static and non-empty")
     }
@@ -670,6 +792,24 @@ impl Workflow<Programming, Running> {
             Ok(request) => {
                 let kind = Verify { request };
                 Ok(Workflow::from_parts(kind, Verify::definition()).start())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Enters a review workflow for an entry tool `call`.
+    ///
+    /// The caller stays running: several review workflows can be in
+    /// flight at once, even for the same directory, so the entry does
+    /// not hold the caller.
+    pub fn enter_review(&self, call: &ToolCall) -> Result<Workflow<Review, Started>, EntryError> {
+        if call.tool().name() != REVIEW_ENTRY_TOOL {
+            return Err(EntryError::NotEntryTool);
+        }
+        match ReviewRequest::from_input(call.input()) {
+            Ok(request) => {
+                let kind = Review { request };
+                Ok(Workflow::from_parts(kind, Review::definition()).start())
             }
             Err(error) => Err(error),
         }
@@ -820,6 +960,58 @@ impl Workflow<Verify, Started> {
         } = &self.kind.request;
         WorkflowPrompt::new(format!(
             "Verify the change in {cwd}.\n\nTL;DR: {tldr}\nWhy: {why}\nWhat: {what}"
+        ))
+    }
+}
+
+impl Workflow<Review, Started> {
+    /// The system prompt the review session opens with.
+    ///
+    /// The contract is static per session: the read-only rules, what a
+    /// spec abgleich judges, which tool ends the session as a pass,
+    /// and which aborts it. It travels as the session's `systemPrompt`
+    /// (append mode), so the per-request prompt stays data only.
+    ///
+    /// The contract is born as a [`SessionContract`]: validated once,
+    /// here, and never re-checked by its consumers.
+    pub fn system_prompt(&self) -> SessionContract {
+        SessionContract::new(&format!(
+            "Handle tasks within the Review workflow: check the change the \
+             request describes against the requirements the request \
+             carries, read-only.\n\n\
+             Do not change anything: do not create, modify, or delete \
+             files, do not stage or commit, do not run shell commands. \
+             Read, search, and inspect only.\n\n\
+             The review is a spec abgleich, not a code review: judge \
+             what the change does against what the requirements ask, \
+             not how the code is written. Name what is missing, what \
+             diverges, and what the requirements ask that the change \
+             does not address. A requirement the change cannot fulfill \
+             in its current form is a deviation.\n\n\
+             If the change fulfills the requirements, call the \
+             `{REVIEW_SUMMARY_TOOL}` tool of the `{REVIEW_SESSION_SERVER}` \
+             server with your report: prose that names the requirements \
+             you checked and the files and symbols that fulfill them, \
+             not diffs or file contents. Its success ends this session, \
+             and the report is the verdict the caller receives.\n\n\
+             If the change does not fulfill the requirements, call the \
+             `{REVIEW_ABORT_TOOL}` tool of the same server with the \
+             deviations: its call aborts this workflow, and the caller \
+             receives the deviations as the error. Call it likewise \
+             when the change cannot be reviewed at all."
+        ))
+        .expect("the workflow's contract is static and non-empty")
+    }
+
+    /// The review session's first prompt: the entry request's data.
+    ///
+    /// The workflow contract lives in the system prompt
+    /// ([`system_prompt`](Self::system_prompt)); the request varies per
+    /// review and is all that is left here.
+    pub fn initial_prompt(&self) -> WorkflowPrompt {
+        let ReviewRequest { cwd, spec, what } = &self.kind.request;
+        WorkflowPrompt::new(format!(
+            "Review the change in {cwd} against the spec.\n\nSpec: {spec}\nChange: {what}"
         ))
     }
 }
@@ -1438,5 +1630,145 @@ mod tests {
         assert!(system_prompt.contains("the `verify_change` tool"));
         assert!(system_prompt.contains("Implement and verify form the implement loop"));
         assert!(system_prompt.contains("several verify workflows can be in flight"));
+    }
+
+    fn review_request() -> ReviewRequest {
+        ReviewRequest::new(
+            "/repo",
+            "The parser module is named parse and exposes no internals.",
+            "parser.rs became parse.rs, and its callers follow.",
+        )
+        .expect("valid parameters")
+    }
+
+    #[test]
+    fn the_review_definition_declares_summary_and_abort() {
+        let definition = Review::definition();
+
+        assert_eq!(definition.name().as_str(), "review");
+        assert_eq!(
+            definition.entry_tool().map(Tool::name),
+            Some(REVIEW_ENTRY_TOOL)
+        );
+        assert!(definition.tools().contains(REVIEW_SUMMARY_TOOL));
+        assert!(definition.tools().contains(REVIEW_ABORT_TOOL));
+        assert_eq!(
+            definition.exit_tool().map(CompletionTool::name),
+            Some(REVIEW_SUMMARY_TOOL)
+        );
+    }
+
+    #[test]
+    fn the_review_system_prompt_carries_the_spec_contract() {
+        let started = Workflow::<Programming, Defined>::initial()
+            .start()
+            .run()
+            .enter_review(&Review::entry_call(&review_request()))
+            .expect("valid entry parameters");
+
+        let system_prompt = started.system_prompt();
+        let system_prompt = system_prompt.as_str();
+        assert!(system_prompt.starts_with("Handle tasks within the Review workflow"));
+        assert!(system_prompt.contains("read-only"));
+        assert!(system_prompt.contains("Do not change anything"));
+        assert!(system_prompt.contains("a spec abgleich, not a code review"));
+        assert!(system_prompt.contains("the `review_summary` tool"));
+        assert!(system_prompt.contains("call the `review_abort` tool"));
+        // The contract is per session: no request data in it.
+        assert!(!system_prompt.contains("/repo"));
+        assert!(!system_prompt.contains("The parser module is named parse"));
+    }
+
+    #[test]
+    fn the_review_initial_prompt_carries_the_request() {
+        let started = Workflow::<Programming, Defined>::initial()
+            .start()
+            .run()
+            .enter_review(&Review::entry_call(&review_request()))
+            .expect("valid entry parameters");
+
+        assert_eq!(
+            started.initial_prompt().as_str(),
+            "Review the change in /repo against the spec.\n\n\
+             Spec: The parser module is named parse and exposes no internals.\n\
+             Change: parser.rs became parse.rs, and its callers follow."
+        );
+    }
+
+    #[test]
+    fn review_entry_keeps_the_caller_running() {
+        let programming = Workflow::<Programming, Defined>::initial().start().run();
+
+        let first = programming.enter_review(&Review::entry_call(&review_request()));
+        let second = programming.enter_review(&Review::entry_call(&review_request()));
+
+        assert!(first.is_ok());
+        // Several reviews can be in flight at once, even for the same
+        // directory.
+        assert!(second.is_ok());
+        assert_eq!(programming.prompt("next".to_owned()).as_str(), "next");
+    }
+
+    #[test]
+    fn review_entry_call_round_trips_through_enter_review() {
+        let call = Review::entry_call(&review_request());
+        let started = Workflow::<Programming, Defined>::initial()
+            .start()
+            .run()
+            .enter_review(&call)
+            .expect("entry call is accepted");
+
+        assert!(
+            started
+                .initial_prompt()
+                .as_str()
+                .contains("The parser module is named parse")
+        );
+    }
+
+    #[test]
+    fn a_blank_spec_rejects_the_review_entry() {
+        let programming = Workflow::<Programming, Defined>::initial().start().run();
+        // The wire format is written by hand on purpose: a blank spec
+        // is invalid, so the typed struct cannot carry it.
+        #[expect(
+            clippy::disallowed_macros,
+            reason = "the blank spec is invalid, so the typed struct cannot carry it"
+        )]
+        let call = ToolCall::new(
+            Tool::new(REVIEW_ENTRY_TOOL),
+            json!({ "cwd": "/repo", "spec": "  ", "what": "what" }),
+        );
+
+        assert!(matches!(
+            programming.enter_review(&call),
+            Err(EntryError::InvalidParameters(_))
+        ));
+    }
+
+    #[test]
+    fn other_tools_do_not_enter_review() {
+        let programming = Workflow::<Programming, Defined>::initial().start().run();
+        #[expect(
+            clippy::disallowed_macros,
+            reason = "the entry tool's input is never deserialized here; an empty object needs no typed struct"
+        )]
+        let call = ToolCall::new(Tool::new("git_status"), serde_json::json!({}));
+
+        assert!(matches!(
+            programming.enter_review(&call),
+            Err(EntryError::NotEntryTool)
+        ));
+    }
+
+    #[test]
+    fn the_programming_system_prompt_carries_the_review_workflow() {
+        let workflow = Workflow::<Programming, Defined>::initial();
+
+        let system_prompt = workflow.system_prompt();
+        let system_prompt = system_prompt.as_str();
+        assert!(system_prompt.contains("the `review_spec` tool"));
+        assert!(system_prompt.contains("several review workflows can be in flight"));
+        assert!(system_prompt.contains("verify judges how the code is written"));
     }
 }

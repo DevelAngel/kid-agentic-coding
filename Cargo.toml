@@ -36,6 +36,8 @@ implement-open = { path = "mcp/implement-open", package = "kid-agentic-coding-im
 implement-tools = { path = "mcp/implement-tools", package = "kid-agentic-coding-implement-tools-mcp" }
 verify-open = { path = "mcp/verify-open", package = "kid-agentic-coding-verify-open-mcp" }
 verify-tools = { path = "mcp/verify-tools", package = "kid-agentic-coding-verify-tools-mcp" }
+review-open = { path = "mcp/review-open", package = "kid-agentic-coding-review-open-mcp" }
+review-tools = { path = "mcp/review-tools", package = "kid-agentic-coding-review-tools-mcp" }
 agent-client-protocol = { version = "5.6.1", features = ["process", "unstable_mcp_over_acp", "unstable_protocol_v2"] }
 agent-client-protocol-rmcp = { version = "5.6.1", features = ["rmcp_3", "unstable_mcp_over_acp"] }
 ansi-to-tui = "8"
