@@ -17,6 +17,7 @@ exclude = ["deprecated"]
 
 [workspace.package]
 version = "0.2.0"
+license = "AGPL-3.0-or-later"
 edition = "2024"
 
 [workspace.dependencies.kid-agentic-coding-acp]
