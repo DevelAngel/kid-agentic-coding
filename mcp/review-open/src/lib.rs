@@ -222,7 +222,7 @@ impl ReviewOpenServer {
 #[tool_router]
 impl ReviewOpenServer {
     #[tool(
-        description = "Reviews a change against the spec in a dedicated read-only session and returns the reviewer's verdict. Give cwd as the directory the change lives in, spec as the requirements the change must fulfill, in prose, and what as the change under review, in prose. The review is a spec abgleich, not a code review: it judges what the change does against what the requirements ask. The call stays pending until the review workflow has finished: a pass resolves with the report, deviations come back as this call's error. Several reviews can run at once. Clients that declare the tasks extension capability receive a task handle and poll tasks/get for the outcome instead of blocking this call.",
+        description = "Reviews a change against the spec in a dedicated read-only session and returns the reviewer's verdict. Give cwd as the directory the change lives in, spec as the requirements the change must fulfill, in prose, and what as the change under review, in prose. The review is a check against the spec, not a code review: it judges what the change does against what the requirements ask. The call stays pending until the review workflow has finished: a pass resolves with the report, deviations come back as this call's error. Several reviews can run at once. Clients that declare the tasks extension capability receive a task handle and poll tasks/get for the outcome instead of blocking this call.",
         annotations(
             title = "Review Spec",
             read_only_hint = false,

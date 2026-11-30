@@ -968,9 +968,10 @@ impl Workflow<Review, Started> {
     /// The system prompt the review session opens with.
     ///
     /// The contract is static per session: the read-only rules, what a
-    /// spec abgleich judges, which tool ends the session as a pass,
-    /// and which aborts it. It travels as the session's `systemPrompt`
-    /// (append mode), so the per-request prompt stays data only.
+    /// check against the spec judges, which tool ends the session as a
+    /// pass, and which aborts it. It travels as the session's
+    /// `systemPrompt` (append mode), so the per-request prompt stays
+    /// data only.
     ///
     /// The contract is born as a [`SessionContract`]: validated once,
     /// here, and never re-checked by its consumers.
@@ -982,7 +983,8 @@ impl Workflow<Review, Started> {
              Do not change anything: do not create, modify, or delete \
              files, do not stage or commit, do not run shell commands. \
              Read, search, and inspect only.\n\n\
-             The review is a spec abgleich, not a code review: judge \
+             The review is a check against the spec, not a code \
+             review: judge \
              what the change does against what the requirements ask, \
              not how the code is written. Name what is missing, what \
              diverges, and what the requirements ask that the change \
@@ -1671,7 +1673,7 @@ mod tests {
         assert!(system_prompt.starts_with("Handle tasks within the Review workflow"));
         assert!(system_prompt.contains("read-only"));
         assert!(system_prompt.contains("Do not change anything"));
-        assert!(system_prompt.contains("a spec abgleich, not a code review"));
+        assert!(system_prompt.contains("a check against the spec, not a code review"));
         assert!(system_prompt.contains("the `review_summary` tool"));
         assert!(system_prompt.contains("call the `review_abort` tool"));
         // The contract is per session: no request data in it.
