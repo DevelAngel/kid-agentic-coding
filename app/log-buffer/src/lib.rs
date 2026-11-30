@@ -1,14 +1,14 @@
-//! In-memory log sink for the TUI. Writing log lines to stderr would
-//! corrupt the terminal display, since ratatui's alternate screen only
-//! covers stdout. Log lines land here instead, for display in a popup.
+//! kid-agentic-coding-log-buffer — an in-memory log sink for the TUI.
+//!
+//! Writing log lines to stderr would corrupt the terminal display,
+//! since the alternate screen only covers stdout. Log lines land in a
+//! [`LogBuffer`] instead: a bounded, shared ring buffer the viewer
+//! shows in a popup on demand.
 
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tracing_subscriber::fmt::MakeWriter;
-
-/// Tracing target of the lines an agent process writes to stderr.
-pub const AGENT_STDERR_TARGET: &str = "agent_stderr";
 
 /// Number of log lines kept; older lines are dropped once exceeded.
 const CAPACITY: usize = 500;
@@ -22,9 +22,9 @@ pub struct LogBuffer {
 
 impl LogBuffer {
     /// A snapshot of the currently buffered log lines, oldest first.
+    #[must_use]
     pub fn lines(&self) -> Vec<String> {
-        let lines = self.lock();
-        lines.iter().cloned().collect()
+        self.lock().iter().cloned().collect()
     }
 
     fn lock(&self) -> MutexGuard<'_, VecDeque<String>> {
@@ -56,10 +56,10 @@ impl io::Write for LogBufferWriter {
     }
 }
 
-impl<'a> MakeWriter<'a> for LogBuffer {
+impl MakeWriter<'_> for LogBuffer {
     type Writer = LogBufferWriter;
 
-    fn make_writer(&'a self) -> Self::Writer {
+    fn make_writer(&self) -> Self::Writer {
         LogBufferWriter(self.clone())
     }
 }

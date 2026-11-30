@@ -1,0 +1,72 @@
+# Dependency architecture enforcement.
+#
+# The [bans] section encodes the allowed dependency directions between the
+# workspace crates. Each internal crate is globally denied, but its explicit
+# `wrappers` list grants an exception: only those crates may depend on it
+# directly. Any other dependency edge — introduced by a shortcut or an
+# accidental import in a Cargo.toml — fails `cargo deny check bans`.
+#
+# Allowed dependency directions (wrapper lists below mirror this table):
+#
+#   paths            <- app, acp, git-tools-mcp, rust-tools-mcp
+#   log-buffer       <- app, tui
+#   confetti-mcp     <- acp
+#   git-tools-mcp    <- app, workflow
+#   rust-tools-mcp   <- app
+#   workflow         <- app, commit-fix-open-mcp
+#   commit-fix-open-mcp <- app
+#   acp              <- app, tui
+#   tui              <- app
+
+[bans]
+multiple-versions = "warn"
+
+# Keep [workspace.dependencies] the single source of truth: every dependency
+# must be declared there and referenced with `workspace = true`.
+workspace-dependencies.duplicates = "deny"
+workspace-dependencies.unused = "deny"
+workspace-dependencies.include-path-dependencies = true
+
+deny = [
+    # Layer 0: shared leaf crates.
+    { crate = "kid-agentic-coding-paths", reason = "only app, acp, the tool servers and the tui may touch paths — the tui only displays the workspace, it locates none", wrappers = [
+        "kid-agentic-coding-app",
+        "kid-agentic-coding-acp",
+        "kid-agentic-coding-git-tools-mcp",
+        "kid-agentic-coding-rust-tools-mcp",
+        "kid-agentic-coding-tui",
+    ] },
+    { crate = "kid-agentic-coding-log-buffer", reason = "only app and tui consume the log buffer", wrappers = [
+        "kid-agentic-coding-app",
+        "kid-agentic-coding-tui",
+    ] },
+    { crate = "kid-agentic-coding-confetti-mcp", reason = "only acp may wire up the confetti tool server", wrappers = [
+        "kid-agentic-coding-acp",
+    ] },
+
+    # Layer 1: MCP tool servers.
+    { crate = "kid-agentic-coding-git-tools-mcp", reason = "only app and workflow may use the git tool server", wrappers = [
+        "kid-agentic-coding-app",
+        "kid-agentic-coding-workflow",
+    ] },
+    { crate = "kid-agentic-coding-rust-tools-mcp", reason = "only app may use the rust tool server", wrappers = [
+        "kid-agentic-coding-app",
+    ] },
+
+    # Layer 2: domain modules.
+    { crate = "kid-agentic-coding-workflow", reason = "only app and the commit-fix workflow may drive workflows", wrappers = [
+        "kid-agentic-coding-app",
+        "kid-agentic-coding-commit-fix-open-mcp",
+    ] },
+    { crate = "kid-agentic-coding-commit-fix-open-mcp", reason = "only app may wire the commit-fix entry tool", wrappers = [
+        "kid-agentic-coding-app",
+    ] },
+    { crate = "kid-agentic-coding-acp", reason = "only app, info and tui may talk to the agent over ACP", wrappers = [
+        "kid-agentic-coding-app",
+        "kid-agentic-coding-info",
+        "kid-agentic-coding-tui",
+    ] },
+    { crate = "kid-agentic-coding-tui", reason = "only app may render the terminal UI", wrappers = [
+        "kid-agentic-coding-app",
+    ] },
+]

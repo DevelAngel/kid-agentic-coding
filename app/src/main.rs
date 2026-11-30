@@ -1,0 +1,820 @@
+//! app3 — a workflow-driven ACP chat client.
+//!
+//! The binary is the application shell and the composition root: it
+//! parses the command line, starts the in-process MCP servers, connects
+//! to the agent, opens a session, and hands it to the workflow runner,
+//! which drives the programming workflow over the terminal UI — or
+//! headless, with prompts on standard input. All ACP communication and
+//! update translation live in the `kid-agentic-coding-acp` crate; the
+//! workflow policy and lifecycle live in the
+//! `kid-agentic-coding-workflow` crate; the transcript model and its
+//! terminal presentation live in `kid-agentic-coding-tui`.
+//!
+//! # Usage
+//!
+//! ```bash
+//! cargo run --bin app3 -- --command "opencode acp" "What is 2+2?"
+//! ```
+//!
+//! Every workflow runs on its own agent process. `--command` and
+//! `--model` set the default for all of them; `--command-<workflow>` and
+//! `--model-<workflow>` override them per workflow, e.g.
+//! `--command-commit-fix "opencode acp"` keeps the main conversation on
+//! a different binary.
+//!
+//! Without a prompt the chat opens with an empty prompt area.
+
+use std::cmp;
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use clap::Parser;
+use clap_verbosity_flag::{InfoLevel, Verbosity};
+use kid_agentic_coding_acp::session::{Active, Session};
+use kid_agentic_coding_acp::{
+    AgentCommand, AgentEvent, Client, HttpServer, McpServers, ServerUrl, SessionId,
+};
+use kid_agentic_coding_commit_fix_open_mcp as commit_fix_open;
+use kid_agentic_coding_log_buffer::LogBuffer;
+use kid_agentic_coding_paths::Directory;
+use kid_agentic_coding_tui::{TurnReport, run};
+use kid_agentic_coding_workflow::{Defined, InitialWorkflow, Programming, Workflow};
+use tokio::io::AsyncBufReadExt;
+use tokio::sync::mpsc;
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+mod runner;
+
+use runner::{RunChannels, Runner, spawn_event_fanout};
+
+#[derive(Parser)]
+#[command(name = "app3")]
+#[command(about = "A workflow-driven ACP chat client", long_about = None)]
+struct Cli {
+    /// The command used to start the agent for every workflow without
+    /// its own `--command-<workflow>` override (e.g., "opencode acp").
+    #[arg(short, long)]
+    command: String,
+
+    /// The agent command for the programming workflow, overriding
+    /// `--command`.
+    #[arg(long, value_name = "COMMAND")]
+    command_programming: Option<String>,
+
+    /// The agent command for the commit-fix workflow, overriding
+    /// `--command`.
+    #[arg(long, value_name = "COMMAND")]
+    command_commit_fix: Option<String>,
+
+    /// The model for every workflow without its own `--model-<workflow>`
+    /// override, as the agent's model value id (e.g. "anthropic/claude-sonnet-4.5").
+    #[arg(long)]
+    model: Option<String>,
+
+    /// The model for the programming workflow, overriding `--model`.
+    #[arg(long)]
+    model_programming: Option<String>,
+
+    /// The model for the commit-fix workflow, overriding `--model`.
+    #[arg(long)]
+    model_commit_fix: Option<String>,
+
+    /// A session configuration option to set on every workflow without
+    /// its own `--option-<workflow>` override, as `key=value` — the
+    /// key is the option's id or name as the agent reports it (see
+    /// `kid-agentic-coding-info models`), the value one of the values
+    /// the option offers. May be repeated.
+    #[arg(long = "option", value_name = "KEY=VALUE")]
+    option: Vec<String>,
+
+    /// A session configuration option for the programming workflow,
+    /// overriding the global `--option` with the same key. May be
+    /// repeated.
+    #[arg(long = "option-programming", value_name = "KEY=VALUE")]
+    option_programming: Vec<String>,
+
+    /// A session configuration option for the commit-fix workflow,
+    /// overriding the global `--option` with the same key. May be
+    /// repeated.
+    #[arg(long = "option-commit-fix", value_name = "KEY=VALUE")]
+    option_commit_fix: Vec<String>,
+
+    /// Run without the terminal UI: prompts are read from standard
+    /// input, one per line, and turn reports are printed to standard
+    /// output.
+    #[arg(long)]
+    headless: bool,
+
+    /// The initial prompt to send (the chat continues interactively).
+    prompt: Option<String>,
+
+    #[command(flatten)]
+    verbosity: Verbosity<InfoLevel>,
+
+    /// Log level for dependencies outside this crate
+    #[arg(long, default_value = "warn")]
+    log_baseline: LevelFilter,
+
+    /// Additionally writes the log to PATH, appending.
+    #[arg(long, value_name = "PATH")]
+    log_file: Option<PathBuf>,
+}
+
+impl Cli {
+    /// Resolves the agent options per workflow: the workflow-specific
+    /// flags override the global `--command`, `--model` and `--option`
+    /// defaults.
+    fn agent_options(&self) -> Result<WorkflowAgents, String> {
+        let global_options = parse_options(&self.option)?;
+        let agent_command = |command: &Option<String>| -> Result<AgentCommand, String> {
+            match command {
+                Some(command) => AgentCommand::new(command).map_err(|error| error.to_string()),
+                None => AgentCommand::new(&self.command).map_err(|error| error.to_string()),
+            }
+        };
+        let programming_options =
+            merge_options(&parse_options(&self.option_programming)?, &global_options);
+        let commit_fix_options =
+            merge_options(&parse_options(&self.option_commit_fix)?, &global_options);
+        Ok(WorkflowAgents {
+            programming: AgentOptions {
+                command: agent_command(&self.command_programming)?,
+                model: self
+                    .model_programming
+                    .clone()
+                    .or_else(|| self.model.clone()),
+                options: programming_options,
+            },
+            commit_fix: AgentOptions {
+                command: agent_command(&self.command_commit_fix)?,
+                model: self.model_commit_fix.clone().or_else(|| self.model.clone()),
+                options: commit_fix_options,
+            },
+        })
+    }
+}
+
+/// Parses `key=value` repetitions into pairs.
+fn parse_options(raw: &[String]) -> Result<Vec<(String, String)>, String> {
+    raw.iter()
+        .map(|entry| {
+            entry
+                .split_once('=')
+                .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
+                .ok_or_else(|| format!("the session option `{entry}` is not `key=value`"))
+        })
+        .collect()
+}
+
+/// Merges the workflow-specific options over the global ones: a key
+/// given specifically wins, the global ones fill the rest.
+fn merge_options(
+    specific: &[(String, String)],
+    global: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut merged: Vec<(String, String)> = specific.to_vec();
+    for (key, value) in global {
+        if !merged.iter().any(|(seen, _)| seen == key) {
+            merged.push((key.clone(), value.clone()));
+        }
+    }
+    merged
+}
+
+/// The agent binary and model a workflow's sessions run with.
+#[derive(Clone)]
+struct AgentOptions {
+    /// The command that starts the agent process.
+    command: AgentCommand,
+    /// The model to select on every session, as the agent's model value
+    /// id; `None` leaves the agent's default in place.
+    model: Option<String>,
+    /// The session configuration options to select on every session,
+    /// matched against the options the agent reports.
+    options: Vec<(String, String)>,
+}
+
+/// The agent options per workflow.
+struct WorkflowAgents {
+    /// The main session's agent, driving the programming workflow.
+    programming: AgentOptions,
+    /// The delegated commit-fix sessions' agent.
+    commit_fix: AgentOptions,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let cli = Cli::parse();
+    let logs = LogBuffer::default();
+    init_logging(
+        &cli.verbosity,
+        cli.log_baseline,
+        cli.log_file.as_deref(),
+        (!cli.headless).then_some(&logs),
+    )?;
+    tracing::debug!("logging initialized");
+    let agents = cli.agent_options()?;
+    let cwd = Directory::new(env::current_dir().unwrap_or_else(|_| PathBuf::from("/")))?;
+
+    // The configured agent is validated before anything runs: the
+    // programming workflow's session is checked when it opens below,
+    // and the commit-fix agent is probed with a throwaway process up
+    // front — a misconfigured binary or model fails at startup, not
+    // mid-fix.
+    validate_commit_fix_agent(&agents.commit_fix, &cwd).await?;
+
+    // The commit-fix entry tool attaches to the main session: the agent
+    // needs it to trigger the workflow. The fix session's own servers
+    // start only when the workflow begins, bound to the Git repository
+    // the agent chose — see the runner.
+    let (entry_tx, entry_rx) = mpsc::channel(8);
+    let entry_server = commit_fix_open::serve(entry_tx).await?;
+
+    let (git_tx, git_rx) = mpsc::channel(8);
+
+    let (events_tx, events_rx) = mpsc::channel(32);
+    let client = Arc::new(
+        Client::new(agents.programming.command.as_str())
+            .connect(events_tx)
+            .await?,
+    );
+    // The main session opens with the programming workflow's system
+    // prompt: the session-wide contract (tool rules, transitive
+    // workflows) travels on the session request, the per-request
+    // prompts stay data only. An agent without the `systemPrompt`
+    // capability gets the contract prepended to its first prompt
+    // instead by the runner; the TUI shows it as the system prompt
+    // either way.
+    let supports_system_prompt = client.supports_system_prompt();
+    let programming = Workflow::<Programming, Defined>::initial();
+    let system_prompt =
+        kid_agentic_coding_acp::SystemPrompt::new(programming.system_prompt().as_str())
+            .expect("the programming workflow's system prompt is non-empty");
+    let session = Arc::new(
+        client
+            .new_session(
+                cwd.as_path().to_owned(),
+                McpServers {
+                    confetti: true,
+                    http: vec![HttpServer {
+                        name: commit_fix_open::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(entry_server.url.clone())
+                            .expect("the bound entry server advertises a loopback http URL"),
+                    }],
+                },
+                supports_system_prompt.then(|| system_prompt.clone()),
+            )
+            .await?,
+    );
+    // The programming workflow's model and session options are a
+    // startup matter: the session fails here when the agent does not
+    // offer them, before any prompt.
+    if let Some(model) = &agents.programming.model {
+        apply_model(&session, model, "programming")?;
+    }
+    if !agents.programming.options.is_empty() {
+        apply_options(&session, &agents.programming.options, "programming").await?;
+    }
+
+    // Fan the adapter's events out: the raw events go to the
+    // presentation, the tool results to the runner. The fix sessions
+    // reuse the same targets through their own client and fanout.
+    let (view_tx, view_rx) = mpsc::channel(32);
+    let (tools_tx, tools_rx) = mpsc::channel(32);
+    spawn_event_fanout(events_rx, view_tx.clone(), tools_tx.clone());
+
+    let runner = Runner::new(
+        programming,
+        client.clone(),
+        cwd.clone(),
+        git_tx,
+        agents.commit_fix,
+    );
+    let workflow = runner.name().to_string();
+    let (prompts_tx, prompts_rx) = mpsc::channel(1);
+    let (reports_tx, reports_rx) = mpsc::channel(1);
+    let (interrupts_tx, interrupts_rx) = mpsc::channel(1);
+    let channels = RunChannels {
+        prompts: prompts_rx,
+        tools: tools_rx,
+        entry: entry_rx,
+        git: git_rx,
+        interrupts: interrupts_rx,
+        reports: reports_tx,
+        view: view_tx,
+        tool_facts: tools_tx,
+    };
+    // Capture the session's model before the runner takes the session.
+    let main_model = session.model();
+    let runner_task = tokio::spawn(runner.run(session, channels));
+
+    let result = if cli.headless {
+        run_headless(prompts_tx, reports_rx, view_rx).await;
+        Ok(())
+    } else {
+        run(
+            workflow,
+            Some(cwd.clone()),
+            main_model,
+            system_prompt.as_str(),
+            cli.prompt.unwrap_or_default(),
+            kid_agentic_coding_tui::ViewerChannels {
+                prompts: prompts_tx,
+                reports: reports_rx,
+                events: view_rx,
+                interrupts: interrupts_tx,
+            },
+            logs,
+        )
+        .await
+    };
+
+    // Let the runner exit, then tear the connection down.
+    let _ = runner_task.await;
+    if let Ok(client) = Arc::try_unwrap(client) {
+        let _ = client.disconnect().await;
+    }
+    result
+}
+
+/// Applies `model` to the session, failing with the agent's model menu
+/// when the agent does not offer it.
+///
+/// A session without a model selection — the agent reported no model
+/// config option — is an error, too: the requested model cannot be
+/// honored.
+fn apply_model(session: &Session<Active>, model: &str, workflow: &str) -> Result<(), String> {
+    let Some(selection) = session.model_selection() else {
+        return Err(format!(
+            "the {workflow} agent does not offer a model selection, so the model `{model}` cannot be selected"
+        ));
+    };
+    if !selection.contains(model) {
+        let offered = selection.values().collect::<Vec<_>>().join(", ");
+        let offered = if offered.is_empty() {
+            "no known values".to_owned()
+        } else {
+            offered
+        };
+        return Err(format!(
+            "the {workflow} agent offers the models [{offered}], not `{model}`"
+        ));
+    }
+    Ok(())
+}
+
+/// Applies the session options to the session, failing with the agent's
+/// reported options when one is unknown, or with the option's menu when
+/// the value is not offered.
+///
+/// The key matches the option's id or its name, whichever the agent
+/// reports (see `kid-agentic-coding-info models`).
+async fn apply_options(
+    session: &Session<Active>,
+    options: &[(String, String)],
+    workflow: &str,
+) -> Result<(), String> {
+    for (key, value) in options {
+        let reported = session.config_options();
+        let Some(option) = reported
+            .iter()
+            .find(|option| option.id == *key || option.name == *key)
+        else {
+            let names = reported
+                .iter()
+                .map(|option| option.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let names = if names.is_empty() {
+                "none".to_owned()
+            } else {
+                names
+            };
+            return Err(format!(
+                "the {workflow} agent reports the options [{names}], not `{key}`"
+            ));
+        };
+        if !option
+            .values
+            .iter()
+            .any(|(candidate, _)| candidate == value)
+        {
+            let offered = option
+                .values
+                .iter()
+                .map(|(candidate, _)| candidate.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "the {workflow} option `{key}` offers the values [{offered}], not `{value}`"
+            ));
+        }
+        session
+            .set_config_option(key, value)
+            .await
+            .map_err(|error| format!("the {workflow} agent rejected `{key}={value}`: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Probes the commit-fix agent: the workflow runs in its own process
+/// that only starts when a fix begins, so a broken command would fail
+/// the first real fix, mid-conversation. The probe starts the process
+/// once up front — with a model or session options configured, it also
+/// opens a throwaway session and selects them — so a misconfiguration
+/// fails at startup, binary, model, and options alike.
+///
+/// A fix session's model problem then remains a warning: it cannot
+/// happen after this validation short of an agent that changes its menu
+/// between sessions.
+async fn validate_commit_fix_agent(agent: &AgentOptions, cwd: &Directory) -> Result<(), String> {
+    let (events_tx, events_rx) = mpsc::channel(32);
+    // The events are drained by dropping the receiver: the probe never
+    // presents anything.
+    drop(events_rx);
+    let client = Client::new(agent.command.as_str())
+        .connect(events_tx)
+        .await
+        .map_err(|error| format!("the commit-fix agent could not be started: {error}"))?;
+    let probe = async {
+        if agent.model.is_none() && agent.options.is_empty() {
+            // Nothing to check: the connect above already proved the
+            // binary starts and answers the initialization.
+            return Ok(());
+        }
+        let session = client
+            .new_session(cwd.as_path().to_owned(), McpServers::default(), None)
+            .await
+            .map_err(|error| format!("the commit-fix probe session failed: {error}"))?;
+        if let Some(model) = &agent.model {
+            apply_model(&session, model, "commit-fix")?;
+            // The model is selectable: select it once, so an agent that
+            // advertises the value but rejects the set fails here, too.
+            session.set_model(model).await.map_err(|error| {
+                format!("the commit-fix agent rejected the model `{model}`: {error}")
+            })?;
+        }
+        apply_options(&session, &agent.options, "commit-fix").await?;
+        let _ = session.close().await;
+        Ok(())
+    };
+    let result = probe.await;
+    let _ = client.disconnect().await;
+    if result.is_ok() {
+        tracing::debug!(command = %agent.command, "the commit-fix agent validated");
+    }
+    result
+}
+
+/// Runs without the terminal UI: prompts come from standard input, one
+/// per line, and turn reports go to standard output.
+async fn run_headless(
+    prompts_tx: mpsc::Sender<(Option<SessionId>, String)>,
+    mut reports_rx: mpsc::Receiver<TurnReport>,
+    mut view_rx: mpsc::Receiver<AgentEvent>,
+) {
+    // Prompts come from standard input, one per line.
+    let prompt_task = tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if prompts_tx.send((None, line.to_owned())).await.is_err() {
+                break;
+            }
+        }
+    });
+    // Headless has no presentation; drain the view events so the fanout
+    // does not backpressure.
+    let view_task = tokio::spawn(async move {
+        while let Some(event) = view_rx.recv().await {
+            tracing::trace!(?event, "agent event");
+        }
+    });
+    while let Some(report) = reports_rx.recv().await {
+        match report {
+            TurnReport::Started { .. } => {}
+            TurnReport::Finished { result, .. } => match result {
+                Ok(outcome) => {
+                    println!("turn finished: {:?}", outcome.stop_reason);
+                }
+                Err(message) => {
+                    println!("turn failed: {message}");
+                }
+            },
+            TurnReport::Closed { .. } => {}
+            TurnReport::Ended(text) => {
+                println!("{text}");
+                break;
+            }
+        }
+    }
+    prompt_task.abort();
+    view_task.abort();
+}
+
+/// The log filter: `RUST_LOG` wins, otherwise the crate logs at the
+/// verbosity level and every dependency at the baseline — whichever is
+/// more verbose.
+fn env_filter(verbosity: &Verbosity<InfoLevel>, log_baseline: LevelFilter) -> EnvFilter {
+    if let Ok(filter) = EnvFilter::try_from_default_env() {
+        return filter;
+    }
+    let verbosity: LevelFilter = verbosity.tracing_level_filter();
+    let baseline = cmp::min(verbosity, log_baseline);
+    let directive = format!("kid_agentic_coding={verbosity}")
+        .parse()
+        .expect("crate name and level filter always form a valid directive");
+    EnvFilter::default()
+        .add_directive(baseline.into())
+        .add_directive(directive)
+}
+
+/// Initializes logging.
+///
+/// In the TUI, the console never receives log events: standard output
+/// is the alternate screen, and log lines would tear the transcript
+/// apart. The log buffer collects them instead — the panel is only a
+/// window onto it. Headless, there is no screen to protect: the log
+/// goes to standard error.
+///
+/// The log file, when given, always receives the same events,
+/// appended.
+fn init_logging(
+    verbosity: &Verbosity<InfoLevel>,
+    log_baseline: LevelFilter,
+    log_file: Option<&Path>,
+    logs: Option<&LogBuffer>,
+) -> Result<(), Box<dyn Error>> {
+    let filter = env_filter(verbosity, log_baseline);
+    // Headless writes to standard error; the TUI never writes to
+    // standard output, so the log buffer collects instead.
+    let console = logs.is_none().then(|| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(io::stderr)
+            .with_filter(filter.clone())
+    });
+    let buffer = logs.map(|logs| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .with_filter(filter.clone())
+    });
+    let file = log_file
+        .map(|path| {
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map(|file| {
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_writer(LogFile(Arc::new(file)))
+                        .with_filter(filter)
+                })
+        })
+        .transpose()?;
+    tracing_subscriber::registry()
+        .with(console)
+        .with(buffer)
+        .with(file)
+        .try_init()
+        .map_err(|error| format!("logging is already initialized: {error}"))?;
+    Ok(())
+}
+
+/// Writes log events to a file opened once and duplicated per write.
+///
+/// `tracing_subscriber` asks for a fresh writer per event; duplicating
+/// the handle keeps every event on the same open file, even across
+/// rotations done by external tools.
+#[derive(Clone)]
+struct LogFile(Arc<fs::File>);
+
+impl<'a> MakeWriter<'a> for LogFile {
+    type Writer = fs::File;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.0
+            .try_clone()
+            .expect("the log file handle is duplicable")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use clap_verbosity_flag::Verbosity;
+    use std::{env, fs, process};
+    use tracing::level_filters::LevelFilter;
+
+    use super::{Cli, LogBuffer, env_filter, init_logging, parse_options};
+
+    #[test]
+    fn parses_agent_command_and_prompt() {
+        let args = Cli::parse_from(["app3", "--command", "opencode acp", "What is 2+2?"]);
+
+        assert_eq!(args.command, "opencode acp");
+        assert_eq!(args.prompt.as_deref(), Some("What is 2+2?"));
+        assert!(!args.headless);
+    }
+
+    #[test]
+    fn the_workflow_flags_fall_back_to_the_global_defaults() {
+        let args = Cli::parse_from(["app3", "--command", "opencode acp", "--model", "m"]);
+
+        let agents = args.agent_options().expect("the options resolve");
+        assert_eq!(agents.programming.command.as_str(), "opencode acp");
+        assert_eq!(agents.commit_fix.command.as_str(), "opencode acp");
+        assert_eq!(agents.programming.model.as_deref(), Some("m"));
+        assert_eq!(agents.commit_fix.model.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn the_workflow_flags_override_the_global_defaults() {
+        let args = Cli::parse_from([
+            "app3",
+            "--command",
+            "opencode acp",
+            "--model",
+            "m",
+            "--command-commit-fix",
+            "cursor-agent --acp",
+            "--model-commit-fix",
+            "cf-model",
+        ]);
+
+        let agents = args.agent_options().expect("the options resolve");
+        assert_eq!(agents.programming.command.as_str(), "opencode acp");
+        assert_eq!(agents.commit_fix.command.as_str(), "cursor-agent --acp");
+        assert_eq!(agents.programming.model.as_deref(), Some("m"));
+        assert_eq!(agents.commit_fix.model.as_deref(), Some("cf-model"));
+    }
+
+    #[test]
+    fn a_blank_workflow_command_is_rejected() {
+        let args = Cli::parse_from([
+            "app3",
+            "--command",
+            "opencode acp",
+            "--command-programming",
+            "   ",
+        ]);
+
+        assert!(args.agent_options().is_err());
+    }
+
+    #[test]
+    fn the_options_parse_from_key_value_repetitions() {
+        let args = Cli::parse_from([
+            "app3",
+            "--command",
+            "opencode acp",
+            "--option",
+            "Mode=agent",
+            "--option",
+            "fast=false",
+        ]);
+
+        let agents = args.agent_options().expect("the options resolve");
+        assert_eq!(
+            agents.programming.options,
+            vec![
+                ("Mode".to_owned(), "agent".to_owned()),
+                ("fast".to_owned(), "false".to_owned()),
+            ]
+        );
+        assert_eq!(agents.commit_fix.options, agents.programming.options);
+    }
+
+    #[test]
+    fn the_workflow_options_override_the_global_ones_by_key() {
+        let args = Cli::parse_from([
+            "app3",
+            "--command",
+            "opencode acp",
+            "--option",
+            "fast=false",
+            "--option-commit-fix",
+            "fast=true",
+            "--option-commit-fix",
+            "Mode=plan",
+        ]);
+
+        let agents = args.agent_options().expect("the options resolve");
+        // The programming workflow keeps the global option.
+        assert_eq!(
+            agents.programming.options,
+            vec![("fast".to_owned(), "false".to_owned())]
+        );
+        // The commit-fix workflow overrides the key and keeps the rest.
+        assert_eq!(
+            agents.commit_fix.options,
+            vec![
+                ("fast".to_owned(), "true".to_owned()),
+                ("Mode".to_owned(), "plan".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_option_without_a_value_is_rejected() {
+        let args = Cli::parse_from(["app3", "--command", "opencode acp", "--option", "fast"]);
+
+        assert!(args.agent_options().is_err());
+    }
+
+    #[test]
+    fn parse_options_splits_at_the_first_equals_sign() {
+        let parsed =
+            parse_options(&["a=b=c".to_owned(), " x = y ".to_owned()]).expect("the options parse");
+
+        assert_eq!(
+            parsed,
+            vec![
+                ("a".to_owned(), "b=c".to_owned()),
+                ("x".to_owned(), "y".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_without_a_prompt() {
+        let args = Cli::parse_from(["app3", "--command", "opencode acp"]);
+
+        assert_eq!(args.command, "opencode acp");
+        assert_eq!(args.prompt, None);
+        assert!(!args.headless);
+    }
+
+    #[test]
+    fn parses_headless() {
+        let args = Cli::parse_from(["app3", "--command", "opencode acp", "--headless"]);
+
+        assert!(args.headless);
+        assert_eq!(args.prompt, None);
+    }
+
+    #[test]
+    fn verbosity_defaults_to_info_and_rises_with_the_flag() {
+        let default = Cli::parse_from(["app3", "--command", "opencode acp"]);
+        let verbose = Cli::parse_from(["app3", "--command", "opencode acp", "-v"]);
+
+        assert_eq!(default.verbosity.tracing_level_filter(), LevelFilter::INFO);
+        assert_eq!(verbose.verbosity.tracing_level_filter(), LevelFilter::DEBUG);
+    }
+
+    #[test]
+    fn the_baseline_defaults_to_warn_and_never_covers_the_crate() {
+        let args = Cli::parse_from(["app3", "--command", "opencode acp", "--log-baseline", "off"]);
+        assert_eq!(args.log_baseline, LevelFilter::OFF);
+
+        // Even with an `off` baseline, the crate logs at its verbosity.
+        let filter = env_filter(&args.verbosity, args.log_baseline);
+        assert!(
+            filter
+                .max_level_hint()
+                .is_some_and(|hint| hint >= LevelFilter::INFO)
+        );
+    }
+
+    #[test]
+    fn the_log_file_receives_events_appended() {
+        let log_file =
+            env::temp_dir().join(format!("kid-agentic-coding-app-log-{}", process::id()));
+        let _ = fs::remove_file(&log_file);
+
+        let logs = LogBuffer::default();
+        init_logging(
+            &Verbosity::default(),
+            LevelFilter::WARN,
+            Some(&log_file),
+            Some(&logs),
+        )
+        .expect("logging initializes");
+        tracing::warn!("the log file marker");
+
+        let content = fs::read_to_string(&log_file).expect("the log file exists");
+        assert!(content.contains("the log file marker"));
+        // The TUI's log buffer receives the same line.
+        assert!(
+            logs.lines()
+                .iter()
+                .any(|line| line.contains("the log file marker"))
+        );
+
+        fs::remove_file(&log_file).expect("remove the log file");
+    }
+}

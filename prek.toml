@@ -34,12 +34,28 @@ pass_filenames = false
 entry = "cargo clippy --all-targets --all-features -- -D warnings"
 [[repos.hooks]]
 stages = ["pre-commit"]
-id = "cargo-test"
-name = "cargo test"
+id = "cargo-deny"
+name = "cargo deny (dependency architecture)"
 language = "system"
 types = ["rust"]
 pass_filenames = false
-entry = "cargo test"
+entry = "cargo deny check bans"
+[[repos.hooks]]
+stages = ["pre-commit"]
+id = "cargo-nextest"
+name = "cargo nextest (unit tests)"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+entry = "cargo nextest run"
+[[repos.hooks]]
+stages = ["pre-commit"]
+id = "cargo-test"
+name = "cargo test (integration tests)"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+entry = "cargo test --test '*'"
 # [[repos.hooks]]
 # stages = ["prepare-commit-msg"]
 # id = "git-cliff"

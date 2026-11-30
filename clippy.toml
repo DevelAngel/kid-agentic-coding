@@ -1,0 +1,7 @@
+disallowed-methods = [
+  { path = "std::thread::sleep", reason = "blocks the Tokio runtime thread", replacement = "tokio::time::sleep" },
+]
+
+disallowed-macros = [
+  { path = "serde_json::json", reason = "build wire payloads from typed structs instead: a missing or misspelled field must be a compile error; hand-written JSON is only justified where a test exercises the malformed wire format" },
+]

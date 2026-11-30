@@ -1,42 +1,81 @@
 [workspace]
 resolver = "3"
-members = ["agent/lorem-agent", "app/chat", "app/cli", "app/log-buffer", "app/mcp/confetti", "app/mcp/git-commit-fix-close", "app/mcp/git-commit-fix-open", "app/session", "app/wire", "app/workflow", "app2", "mcp/gh", "mcp/python", "mcp/rust"]
+members = [
+    "app",
+    "app/acp",
+    "info",
+    "app/log-buffer",
+    "app/paths",
+    "app/mcp/commit-fix-open",
+    "app/mcp/confetti",
+    "app/mcp/git-tools",
+    "app/mcp/rust-tools",
+    "app/tui",
+    "app/workflow",
+]
+exclude = ["deprecated"]
 
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
 
+[workspace.dependencies.kid-agentic-coding-acp]
+path = "app/acp"
+
+[workspace.dependencies.kid-agentic-coding-commit-fix-open-mcp]
+path = "app/mcp/commit-fix-open"
+
+[workspace.dependencies.kid-agentic-coding-confetti-mcp]
+path = "app/mcp/confetti"
+
+[workspace.dependencies.kid-agentic-coding-paths]
+path = "app/paths"
+
+[workspace.dependencies.kid-agentic-coding-git-tools-mcp]
+path = "app/mcp/git-tools"
+
+[workspace.dependencies.kid-agentic-coding-log-buffer]
+path = "app/log-buffer"
+
+[workspace.dependencies.kid-agentic-coding-rust-tools-mcp]
+path = "app/mcp/rust-tools"
+
+[workspace.dependencies.kid-agentic-coding-tui]
+path = "app/tui"
+
+[workspace.dependencies.kid-agentic-coding-workflow]
+path = "app/workflow"
+
 [workspace.dependencies]
-agent-client-protocol = { version = "2.0.0", features = ["unstable_mcp_over_acp", "unstable_protocol_v2"] }
-agent-client-protocol-rmcp = { version = "3.0.0", features = ["unstable_mcp_over_acp"] }
+agent-client-protocol = { version = "5.6.1", features = ["process", "unstable_mcp_over_acp", "unstable_protocol_v2"] }
+agent-client-protocol-rmcp = { version = "5.6.1", features = ["rmcp_3", "unstable_mcp_over_acp"] }
 ansi-to-tui = "8"
 anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 clap = { version = "4.5", features = ["derive"] }
 clap-verbosity-flag = { version = "3.0.4", features = ["tracing"] }
-color-eyre = "0.6.5"
 derive_more = { version = "1", features = ["deref", "display"] }
-kid-agentic-coding-chat = { path = "app/chat" }
 indoc = "2"
-log-buffer = { package = "kid-agentic-coding-log-buffer", path = "app/log-buffer" }
 nerdicons_rs = "0.1"
 schemars = "1"
 serde = "1"
 serde_json = "1"
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 ratatui-textarea = "0.9"
-rmcp = { version = "3.1.0", features = ["macros", "schemars", "server", "transport-io"] }
+rmcp = { version = "3.10.0", features = ["macros", "schemars", "server", "transport-io", "transport-streamable-http-server"] }
 thiserror = "2.0"
 tokio = { version = "1.52", default-features = false, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "chrono"] }
 rand = "0.10"
 textwrap = "0.16"
+unicode-width = "0.2"
 tui-markdown = "0.3.9"
 cucumber = "0.23"
-wire = { package = "kid-agentic-coding-wire", path = "app/wire" }
-kid-agentic-coding-session = { path = "app/session" }
-kid-agentic-coding-workflow = { path = "app/workflow" }
 
-# color-eyre: improving perf on debug builds
-[profile.dev.package.backtrace]
-opt-level = 3
+[workspace.lints.clippy]
+unwrap_used = "deny"                     # no hidden panics
+arithmetic_side_effects = "deny"         # overflow must be handled explicitly
+allow_attributes_without_reason = "deny" # every exception needs a justification
+disallowed_methods = "deny"              # the bans in clippy.toml only bite when the lint is on
+disallowed_macros = "deny"               # json! and friends need an explicit, reasoned #[expect]
