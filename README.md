@@ -79,6 +79,8 @@ Contributing needs a few more tools; the `prek` hooks run them on every commit:
 - [`deno`](https://deno.com) — formats JSON and Markdown (`deno fmt`)
 - [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) — dependency architecture (`cargo deny check bans`)
 - [`cargo-nextest`](https://nexte.st) — unit tests (`cargo nextest run`)
+- [`cargo-cyclonedx`](https://github.com/CycloneDX/cargo-cyclonedx) — generates a CycloneDX SBOM over the workspace (`prek run cargo-cyclonedx`); not run on every commit, install with `cargo install cargo-cyclonedx`
+- [`git-cliff`](https://git-cliff.org) — generates the changelog from conventional commits (`prek run git-cliff`); not run on every commit, install with `cargo install git-cliff`
 
 Integration tests run via plain `cargo test --test '*'` (cucumber), no extra tool needed.
 `cargo fmt` and `cargo clippy` come with the Rust toolchain.

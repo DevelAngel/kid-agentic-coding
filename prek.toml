@@ -56,9 +56,25 @@ language = "system"
 types = ["rust"]
 pass_filenames = false
 entry = "cargo test --test '*'"
-# [[repos.hooks]]
-# stages = ["prepare-commit-msg"]
-# id = "git-cliff"
-# name = "git cliff"
-# language = "system"
-# entry = "scripts/prepare_commit_msg.py"
+[[repos.hooks]]
+# SBOM generation is a release-time artifact, not a per-commit one: run
+# it explicitly with `prek run cargo-cyclonedx` (needs
+# `cargo install cargo-cyclonedx`).
+stages = ["manual"]
+id = "cargo-cyclonedx"
+name = "cargo cyclonedx (SBOM)"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+entry = "cargo cyclonedx"
+[[repos.hooks]]
+# Changelog generation is a release-time artifact, not a per-commit one:
+# run it explicitly with `prek run git-cliff` (needs `cargo install
+# git-cliff`).
+stages = ["manual"]
+id = "git-cliff"
+name = "git cliff (changelog)"
+language = "system"
+types = ["rust"]
+pass_filenames = false
+entry = "git cliff"
