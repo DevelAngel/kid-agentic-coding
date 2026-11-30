@@ -57,10 +57,9 @@ Concretely:
 
 The log popup is the first application of this rule: it opens with
 Ctrl+L over the screen and presents the log lines as a panel. The
-shared look lives in one widget — the popup panel
-(`app/tui/src/widgets/popup.rs`) — which every popup of the TUI is
-built from: the log popup and the tool output popup (UXDR 0004) are
-its two applications.
+shared look lives in one widget — the popup panel — which every
+popup of the TUI is built from: the log popup and the tool output
+popup (UXDR 0004) are its two applications.
 
 ### Positive Consequences
 

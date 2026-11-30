@@ -2,16 +2,13 @@
 resolver = "3"
 members = [
     "app",
-    "app/acp",
+    "acp",
+    "log-buffer",
+    "paths",
+    "mcp/*",
+    "tui",
+    "workflow",
     "info",
-    "app/log-buffer",
-    "app/paths",
-    "app/mcp/commit-fix-open",
-    "app/mcp/confetti",
-    "app/mcp/git-tools",
-    "app/mcp/rust-tools",
-    "app/tui",
-    "app/workflow",
 ]
 exclude = ["deprecated"]
 
@@ -21,31 +18,31 @@ license = "AGPL-3.0-or-later"
 edition = "2024"
 
 [workspace.dependencies.kid-agentic-coding-acp]
-path = "app/acp"
+path = "acp"
 
 [workspace.dependencies.kid-agentic-coding-commit-fix-open-mcp]
-path = "app/mcp/commit-fix-open"
+path = "mcp/commit-fix-open"
 
 [workspace.dependencies.kid-agentic-coding-confetti-mcp]
-path = "app/mcp/confetti"
+path = "mcp/confetti"
 
 [workspace.dependencies.kid-agentic-coding-paths]
-path = "app/paths"
+path = "paths"
 
 [workspace.dependencies.kid-agentic-coding-git-tools-mcp]
-path = "app/mcp/git-tools"
+path = "mcp/git-tools"
 
 [workspace.dependencies.kid-agentic-coding-log-buffer]
-path = "app/log-buffer"
+path = "log-buffer"
 
 [workspace.dependencies.kid-agentic-coding-rust-tools-mcp]
-path = "app/mcp/rust-tools"
+path = "mcp/rust-tools"
 
 [workspace.dependencies.kid-agentic-coding-tui]
-path = "app/tui"
+path = "tui"
 
 [workspace.dependencies.kid-agentic-coding-workflow]
-path = "app/workflow"
+path = "workflow"
 
 [workspace.dependencies]
 agent-client-protocol = { version = "5.6.1", features = ["process", "unstable_mcp_over_acp", "unstable_protocol_v2"] }
