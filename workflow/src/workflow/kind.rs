@@ -1,6 +1,7 @@
 use super::{Defined, Running, Started, Workflow, WorkflowDefinition, WorkflowPrompt};
 use crate::{Tool, ToolCall, ToolSet};
 use derive_more::{Deref, Display};
+use serde_json::Value;
 use std::error::Error;
 use std::fmt;
 
@@ -186,7 +187,7 @@ impl CommitFixRequest {
     ///
     /// The parameter newtypes carry the validation: a missing field or
     /// an empty, blank, or non-string value is an invalid parameter.
-    fn from_input(input: &serde_json::Value) -> Result<Self, EntryError> {
+    fn from_input(input: &Value) -> Result<Self, EntryError> {
         serde_json::from_value(input.clone())
             .map_err(|error| EntryError::InvalidParameters(error.to_string()))
     }

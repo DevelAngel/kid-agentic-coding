@@ -13,6 +13,7 @@ use acp::ToolKind;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use textwrap::Options;
 
 use super::markdown;
@@ -362,7 +363,7 @@ fn patch_files(input: &serde_json::Map<String, Value>) -> Option<String> {
                 .filter(|(change, _)| matches!(*change, "Add File" | "Delete File" | "Update File"))
                 .map(|(_, path)| path)
         })
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
     match files.len() {
         0 => None,
         1 => Some(files.first().expect("one file").to_string()),

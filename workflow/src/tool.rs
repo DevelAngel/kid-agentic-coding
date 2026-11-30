@@ -3,6 +3,8 @@
 //! Tools are identified by name only; how an invocation is transported to
 //! an agent is not part of this crate.
 
+use serde_json::Value;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Tool {
     name: String,
@@ -71,7 +73,7 @@ impl ToolResult {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ToolCall {
     tool: Tool,
-    input: serde_json::Value,
+    input: Value,
 }
 
 impl ToolCall {
@@ -83,7 +85,7 @@ impl ToolCall {
         &self.tool
     }
 
-    pub fn input(&self) -> &serde_json::Value {
+    pub fn input(&self) -> &Value {
         &self.input
     }
 }

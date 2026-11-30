@@ -4,6 +4,7 @@
 //! becomes observations. Consumers never see the protocol schema: they
 //! receive distilled, protocol-neutral facts about the run.
 
+use serde_json::Value;
 use std::collections::HashMap;
 
 use agent_client_protocol::v1::schema::{
@@ -412,10 +413,7 @@ pub(crate) fn model_from_config_options(config_options: &[SessionConfigOption]) 
 /// The result is the full content: shrinking verbose results — a file
 /// read's contents, a command's output — is the presentation's task,
 /// which alone knows whether the entry is expanded.
-fn tool_call_result(
-    content: &[ToolCallContent],
-    raw_output: Option<&serde_json::Value>,
-) -> Option<String> {
+fn tool_call_result(content: &[ToolCallContent], raw_output: Option<&Value>) -> Option<String> {
     let rendered = content
         .iter()
         .map(|item| match item {
