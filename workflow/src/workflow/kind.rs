@@ -5,6 +5,13 @@ use serde_json::Value;
 use std::error::Error;
 use std::fmt;
 
+/// Adds the tools every workflow speaks to `tools`: the question tool
+/// every session's agent asks the user through, whatever workflow the
+/// session runs.
+fn every_workflow_tools(tools: ToolSet) -> ToolSet {
+    tools.with(Tool::new(question_tools::ASK_TOOL))
+}
+
 const COMMIT_FIX_ENTRY_TOOL: &str = "git_commit_with_fix";
 
 /// The entry tool of the explore workflow.
@@ -75,10 +82,14 @@ const COMMIT_FIX_OPEN_SERVER: &str = "git-commit-fix-open-tools";
 /// The fix session's abort tool, by which the fix agent ends the
 /// workflow with an error.
 const COMMIT_FIX_ABORT_TOOL: &str = git_tools::ABORT_TOOL;
-
 /// The fix session's git tools server, as the agent addresses it: MCP
 /// tool names are qualified with their server.
 const COMMIT_FIX_GIT_TOOLS_SERVER: &str = git_tools::SERVER_NAME;
+
+/// The question tool every session can ask the user through, and its
+/// server, as the agent addresses them.
+const QUESTION_ASK_TOOL: &str = question_tools::ASK_TOOL;
+const QUESTION_TOOLS_SERVER: &str = question_tools::SERVER_NAME;
 
 /// The entry server the agent addresses for the explore workflow's
 /// entry tool: MCP tool names are qualified with their server.
@@ -496,9 +507,11 @@ impl Explore {
 
     fn definition() -> WorkflowDefinition {
         let summary = Tool::new(EXPLORE_SUMMARY_TOOL);
-        let tools = ToolSet::default()
-            .with(summary.clone())
-            .with(Tool::new(EXPLORE_ABORT_TOOL));
+        let tools = every_workflow_tools(
+            ToolSet::default()
+                .with(summary.clone())
+                .with(Tool::new(EXPLORE_ABORT_TOOL)),
+        );
 
         WorkflowDefinition::default()
             .named("explore")
@@ -526,9 +539,11 @@ impl Implement {
 
     fn definition() -> WorkflowDefinition {
         let summary = Tool::new(IMPLEMENT_SUMMARY_TOOL);
-        let tools = ToolSet::default()
-            .with(summary.clone())
-            .with(Tool::new(IMPLEMENT_ABORT_TOOL));
+        let tools = every_workflow_tools(
+            ToolSet::default()
+                .with(summary.clone())
+                .with(Tool::new(IMPLEMENT_ABORT_TOOL)),
+        );
 
         WorkflowDefinition::default()
             .named("implement")
@@ -556,9 +571,11 @@ impl Verify {
 
     fn definition() -> WorkflowDefinition {
         let summary = Tool::new(VERIFY_SUMMARY_TOOL);
-        let tools = ToolSet::default()
-            .with(summary.clone())
-            .with(Tool::new(VERIFY_ABORT_TOOL));
+        let tools = every_workflow_tools(
+            ToolSet::default()
+                .with(summary.clone())
+                .with(Tool::new(VERIFY_ABORT_TOOL)),
+        );
 
         WorkflowDefinition::default()
             .named("verify")
@@ -586,9 +603,11 @@ impl Review {
 
     fn definition() -> WorkflowDefinition {
         let summary = Tool::new(REVIEW_SUMMARY_TOOL);
-        let tools = ToolSet::default()
-            .with(summary.clone())
-            .with(Tool::new(REVIEW_ABORT_TOOL));
+        let tools = every_workflow_tools(
+            ToolSet::default()
+                .with(summary.clone())
+                .with(Tool::new(REVIEW_ABORT_TOOL)),
+        );
 
         WorkflowDefinition::default()
             .named("review")
@@ -616,9 +635,11 @@ impl Specify {
 
     fn definition() -> WorkflowDefinition {
         let summary = Tool::new(SPECIFY_SUMMARY_TOOL);
-        let tools = ToolSet::default()
-            .with(summary.clone())
-            .with(Tool::new(SPECIFY_ABORT_TOOL));
+        let tools = every_workflow_tools(
+            ToolSet::default()
+                .with(summary.clone())
+                .with(Tool::new(SPECIFY_ABORT_TOOL)),
+        );
 
         WorkflowDefinition::default()
             .named("specify")
@@ -650,11 +671,13 @@ impl CommitFix {
 
     fn definition() -> WorkflowDefinition {
         let commit = Tool::new("git_commit");
-        let tools = ToolSet::default()
-            .with(Tool::new("git_status"))
-            .with(Tool::new("git_diff"))
-            .with(commit.clone())
-            .with(Tool::new(git_tools::ABORT_TOOL));
+        let tools = every_workflow_tools(
+            ToolSet::default()
+                .with(Tool::new("git_status"))
+                .with(Tool::new("git_diff"))
+                .with(commit.clone())
+                .with(Tool::new(git_tools::ABORT_TOOL)),
+        );
 
         WorkflowDefinition::default()
             .named("commit-fix")
@@ -822,13 +845,21 @@ impl Workflow<Programming, Defined> {
 
 impl InitialWorkflow for Workflow<Programming, Defined> {
     fn initial() -> Self {
-        Workflow::from_definition(WorkflowDefinition::default().named("programming"))
+        Workflow::from_definition(
+            WorkflowDefinition::default()
+                .named("programming")
+                .with_tools(every_workflow_tools(ToolSet::default())),
+        )
     }
 }
 
 impl InitialWorkflow for Workflow<Planning, Defined> {
     fn initial() -> Self {
-        Workflow::from_definition(WorkflowDefinition::default().named("planning"))
+        Workflow::from_definition(
+            WorkflowDefinition::default()
+                .named("planning")
+                .with_tools(every_workflow_tools(ToolSet::default())),
+        )
     }
 }
 
@@ -1194,6 +1225,14 @@ impl Workflow<Specify, Started> {
              yourself, read-only, before asking; do not ask for \
              anything you can find out yourself. The decisions are \
              the caller's: put each to them and wait.\n\n\
+             When a question fits a choice, ask it with the \
+             `{QUESTION_ASK_TOOL}` tool of the \
+             `{QUESTION_TOOLS_SERVER}` server instead of ending your \
+             turn: the caller answers the options through a form — \
+             with a free-text alternative added automatically — and \
+             the tool's result carries the answers, so a round can \
+             continue in the same turn. Questions the tool cannot \
+             express stay in the prompt rounds.\n\n\
              The interview is done when the frontier is empty: every \
              branch of the design tree visited, nothing left silently \
              assumed. When the task is bigger than one implement \
@@ -2117,5 +2156,29 @@ mod tests {
         assert!(system_prompt.contains("the `specify_task` tool"));
         assert!(system_prompt.contains("only one specify workflow can be in flight at a time"));
         assert!(system_prompt.contains("interviews you in rounds of questions"));
+    }
+
+    #[test]
+    fn every_workflow_declares_the_question_tool() {
+        let programming = Workflow::<Programming, Defined>::initial();
+        let planning = Workflow::<Planning, Defined>::initial();
+        let definitions = [
+            programming.definition(),
+            planning.definition(),
+            &CommitFix::definition(),
+            &Explore::definition(),
+            &Implement::definition(),
+            &Verify::definition(),
+            &Review::definition(),
+            &Specify::definition(),
+        ];
+
+        for definition in &definitions {
+            assert!(
+                definition.tools().contains(question_tools::ASK_TOOL),
+                "the {} workflow can ask the user questions",
+                definition.name()
+            );
+        }
     }
 }

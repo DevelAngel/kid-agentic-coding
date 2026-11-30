@@ -27,6 +27,7 @@ review-open.workspace = true
 review-tools.workspace = true
 specify-open.workspace = true
 specify-tools.workspace = true
+question-tools.workspace = true
 paths.workspace = true
 git-tools.workspace = true
 log-buffer.workspace = true

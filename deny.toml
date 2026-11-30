@@ -14,12 +14,13 @@
 #   confetti-mcp     <- acp
 #   git-tools-mcp    <- app, workflow
 #   rust-tools-mcp   <- app
+#   question-tools-mcp <- app, workflow
 #   workflow         <- app, commit-fix-open-mcp, explore-open-mcp,
 #                       implement-open-mcp
 #   commit-fix-open-mcp <- app
 #   explore-open-mcp <- app
 #   implement-open-mcp <- app
-#   acp              <- app, tui
+#   acp              <- app, tui, question-tools-mcp
 #   tui              <- app
 
 [bans]
@@ -61,6 +62,10 @@ deny = [
     { crate = "kid-agentic-coding-rust-tools-mcp", reason = "only app may use the rust tool server", wrappers = [
         "kid-agentic-coding-app",
     ] },
+    { crate = "kid-agentic-coding-question-tools-mcp", reason = "only app and workflow may wire the question tool server", wrappers = [
+        "kid-agentic-coding-app",
+        "kid-agentic-coding-workflow",
+    ] },
 
     # Layer 2: domain modules.
     { crate = "kid-agentic-coding-workflow", reason = "only app and the workflow entry servers may drive workflows", wrappers = [
@@ -94,6 +99,7 @@ deny = [
         "kid-agentic-coding-app",
         "kid-agentic-coding-info",
         "kid-agentic-coding-tui",
+        "kid-agentic-coding-question-tools-mcp",
     ] },
     { crate = "kid-agentic-coding-tui", reason = "only app may render the terminal UI", wrappers = [
         "kid-agentic-coding-app",
