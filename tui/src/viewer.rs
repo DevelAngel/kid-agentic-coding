@@ -239,8 +239,8 @@ struct State {
     /// The transcript's top screen row and last drawn layout, noted by
     /// the last draw so a mouse click can be mapped onto an entry.
     hit: Option<(u16, TranscriptLayout)>,
-    /// Which tool entries stand expanded, one set per tab, indexed like
-    /// the transcript's tabs.
+    /// Which tool and system prompt entries stand expanded, one set per
+    /// tab, indexed like the transcript's tabs.
     expanded: Vec<Expanded>,
     /// The agent's questions waiting for the user's answer, by the
     /// session that asked.
@@ -609,8 +609,8 @@ impl State {
 
     /// Applies a mouse event to the view's state: a click on the tab
     /// bar switches tabs, a click on a tool entry's status icon opens
-    /// its output popup, a click on a tool entry toggles its expanded
-    /// input, the wheel scrolls.
+    /// its output popup, a click on a tool or system prompt entry
+    /// toggles its expansion, the wheel scrolls.
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if !self.log_popup => {
@@ -640,8 +640,9 @@ impl State {
     }
 
     /// Handles a click inside the transcript area: on a tool entry's
-    /// status icon it opens the output popup, on a tool entry it
-    /// toggles the entry's expanded input, elsewhere it does nothing.
+    /// status icon it opens the output popup, on a tool or system
+    /// prompt entry it toggles the entry's expansion, elsewhere it does
+    /// nothing.
     ///
     /// The click's row maps onto the transcript's content through the
     /// last drawn layout: the row below the transcript's top, plus the
@@ -668,36 +669,44 @@ impl State {
         let Some((index, rect)) = target else {
             return;
         };
-        let Some(Entry::Tool {
-            kind,
-            title,
-            status,
-            parameters,
-            result,
-            ..
-        }) = self.transcript.entries().get(index)
-        else {
+        let Some(entry) = self.transcript.entries().get(index) else {
             return;
         };
-        let expanded = self.expanded[self.transcript.active()].contains(index);
-        if self.click_hits_status_icon(
-            column,
-            content_row.saturating_sub(rect.y),
-            *kind,
-            title,
-            *status,
-            parameters.as_deref(),
-            result.as_deref(),
-            expanded,
-            rect.width,
-        ) {
-            self.output_popup = Some((self.transcript.active(), index));
-            self.output_popup_scroll = 0;
-            return;
-        }
-        if parameters.is_some() {
-            let active = self.transcript.active();
-            self.expanded[active].toggle(index);
+        match entry {
+            Entry::Tool {
+                kind,
+                title,
+                status,
+                parameters,
+                result,
+                ..
+            } => {
+                let expanded = self.expanded[self.transcript.active()].contains(index);
+                if self.click_hits_status_icon(
+                    column,
+                    content_row.saturating_sub(rect.y),
+                    *kind,
+                    title,
+                    *status,
+                    parameters.as_deref(),
+                    result.as_deref(),
+                    expanded,
+                    rect.width,
+                ) {
+                    self.output_popup = Some((self.transcript.active(), index));
+                    self.output_popup_scroll = 0;
+                    return;
+                }
+                if parameters.is_some() {
+                    let active = self.transcript.active();
+                    self.expanded[active].toggle(index);
+                }
+            }
+            Entry::System(_) => {
+                let active = self.transcript.active();
+                self.expanded[active].toggle(index);
+            }
+            _ => {}
         }
     }
 
@@ -1132,7 +1141,11 @@ fn draw(frame: &mut Frame, state: &mut State) {
                     PlainEntry::at(
                         log_area,
                         vis,
-                        render::system_prompt_text(text, log_area.width),
+                        render::system_prompt_text(
+                            text,
+                            state.expanded[active].contains(index),
+                            log_area.width,
+                        ),
                     ),
                     log_area,
                 );
@@ -2215,6 +2228,31 @@ mod tests {
         assert!(
             !state.expanded[0].contains(1),
             "no input, nothing to expand"
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_system_prompt_entry_toggles_its_expansion() {
+        let mut state = State::new("programming", None, None, LogBuffer::default());
+        state
+            .transcript
+            .open(&SessionId::from("main"), "programming");
+        state.transcript.system("the contract");
+        note_hit(&mut state);
+
+        // The adoption's opening block occupies content rows 0..2, the
+        // system prompt entry content row 2 — the screen's third
+        // transcript row.
+        state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3));
+        assert!(
+            state.expanded[0].contains(1),
+            "the click expanded the system prompt entry"
+        );
+
+        state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3));
+        assert!(
+            !state.expanded[0].contains(1),
+            "the second click collapsed it again"
         );
     }
 

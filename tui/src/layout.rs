@@ -12,7 +12,7 @@ use super::markdown;
 use super::render;
 use super::transcript::Entry;
 
-/// Which of one tab's tool entries stand expanded.
+/// Which of one tab's tool and system prompt entries stand expanded.
 ///
 /// Expansion is view state, not record state: the transcript keeps the
 /// full input and output of every call, and this set only says whose
@@ -50,8 +50,8 @@ pub struct TranscriptLayout {
 
 impl TranscriptLayout {
     /// Computes the layout of `entries` for a viewport of `width` x
-    /// `height`, where the tool entries `expanded` marks carry their
-    /// full input and output.
+    /// `height`, where the tool and system prompt entries `expanded`
+    /// marks carry their full text.
     ///
     /// The entries tile the content space continuously from row 0: the user
     /// entry carries a separator row above its accent panel and a blank row
@@ -91,7 +91,10 @@ impl TranscriptLayout {
                     width,
                 ),
                 Entry::Notice(text) => line_count(&render::notice_text(text, width), width),
-                Entry::System(text) => line_count(&render::system_prompt_text(text, width), width),
+                Entry::System(text) => line_count(
+                    &render::system_prompt_text(text, expanded.contains(index), width),
+                    width,
+                ),
                 Entry::Opening {
                     session,
                     model,
@@ -337,6 +340,30 @@ mod tests {
         assert!(
             open.total_height() > collapsed.total_height(),
             "the expanded input and output add rows"
+        );
+        expanded.toggle(1);
+        assert_eq!(
+            TranscriptLayout::new(transcript.entries(), 80, 24, &expanded).total_height(),
+            collapsed.total_height(),
+            "collapsing shrinks the entry back"
+        );
+    }
+
+    #[test]
+    fn a_system_prompt_entry_stays_collapsed_until_expanded() {
+        let mut transcript = Transcript::new("programming");
+        transcript.system("line one\nline two\nline three");
+
+        // The system entry sits behind the adoption's opening block,
+        // at index 1.
+        let collapsed = layout_of(&transcript, 80, 24);
+        let mut expanded = Expanded::default();
+        expanded.toggle(1);
+        let open = TranscriptLayout::new(transcript.entries(), 80, 24, &expanded);
+
+        assert!(
+            open.total_height() > collapsed.total_height(),
+            "the expanded prompt adds rows"
         );
         expanded.toggle(1);
         assert_eq!(
