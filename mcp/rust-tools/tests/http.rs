@@ -40,7 +40,17 @@ async fn the_rust_server_exposes_the_rust_tools_over_http() {
         .into_iter()
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
-    assert_eq!(names, ["rust_check", "rust_lint", "rust_test"]);
+    assert_eq!(
+        names,
+        [
+            "cargo_check",
+            "cargo_clippy",
+            "cargo_deny_check",
+            "cargo_fmt",
+            "cargo_test",
+            "cargo_test_target",
+        ]
+    );
     client.cancel().await.expect("client cancels");
     let _ = fs::remove_dir_all(directory);
 }
