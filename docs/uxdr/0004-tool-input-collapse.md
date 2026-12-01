@@ -85,7 +85,13 @@ repeated. Expansion is a per-entry toggle; the default is collapsed.
   `patch` its `patchText` (summarized to the files its text touches)
   — and, for every tool regardless of kind, the input's `path` and
   `cwd` values (in that order, after the kind's own values, skipped
-  where an earlier row already shows them). The
+  where an earlier row already shows them). An MCP call arrives under
+  a generic title (`MCP: tool`) that names neither the server nor the
+  tool: its envelope's `providerIdentifier` and `toolName` count as
+  the kind's own identifying values, and the `path` and `cwd` values
+  the envelope wraps inside its `args` object count as the input's
+  own — a covered nested value is named by its path (`args.cwd`), so
+  the expanded `args` listing does not repeat it. The
   adapter passes the call's kind through as part of its neutral
   vocabulary — the detail comes from the kind, not the name.
 - Expanded, the details list one row per input value the detail rows
@@ -95,7 +101,8 @@ repeated. Expansion is a per-entry toggle; the default is collapsed.
   whose content parses as one — becomes its own listing: the row
   names the value's size (`key: N entries`), and the JSON's entries
   hang under it as rows of their own, one level deeper; scalars show
-  inline, an array's items indexed.
+  inline, an array's items indexed. A `null` value says nothing and
+  stays out: no detail row carries it, no expanded row lists it.
   The rows carry the first app's tree connectors: `├── ` while rows
   follow, `╰── ` on the last. A wrapped row keeps the `│   ` stem on
   its left while its branch continues below it; the last row's
@@ -138,12 +145,14 @@ repeated. Expansion is a per-entry toggle; the default is collapsed.
 Render tests pin the shape per kind: the short header with the tool's
 name (the kind's name for `execute`, no command row while the input
 has not arrived), the detail rows below it (read/edit path, search
-pattern with path, patch file count, fetch URL, and every tool's
+pattern with path, patch file count, fetch URL, an MCP call's
+envelope with the `cwd` from inside its `args`, and every tool's
 `path` and `cwd` — covered keys not repeated, the kind's value ahead
 of them), the line count on a
 completed read, and the expanded shape: the remaining input rows only,
 the detail values not repeated, a JSON-carrying value — string, object
-or array — as its own listing with the entries one level deeper, tree
+or array — as its own listing with the entries one level deeper, a
+null value left out, tree
 connectors on every row, the stem
 on wrapping branches, the blank stem under the corner, and no rows at
   130|all without input. Layout tests pin that expanding grows the entry
