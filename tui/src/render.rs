@@ -1,12 +1,13 @@
 //! The styled lines of a transcript entry.
 //!
 //! The visual language is the TUI's own: agent text as markdown,
-//! thoughts collapsed to a word count, tool calls as a plain title
-//! carrying the input values worth showing, with the full input behind
-//! an expansion — the rows hanging under the header as a tree of
-//! connector lines — and stop notices highlighted. The lines are plain
-//! text where they wrap at a fixed width (thoughts, tools, notices), so
-//! they are pre-wrapped here; markdown entries wrap later in the
+//! thoughts collapsed to a word count, the system prompt to its
+//! header, tool calls as a plain title carrying the input values worth
+//! showing, with the full input behind an expansion — the rows hanging
+//! under the header as a tree of connector lines — and stop notices
+//! highlighted. The lines are plain text where they wrap at a fixed
+//! width (thoughts, tools, notices, the system prompt), so they are
+//! pre-wrapped here; markdown entries wrap later in the
 //! paragraph.
 
 use acp::ToolKind;
@@ -538,30 +539,38 @@ pub fn notice_text(text: &str, width: u16) -> Text<'static> {
 const SYSTEM_ICON: &str = nerdicons_rs::fa::RSSCROLL;
 
 /// The lines of a system prompt entry: a blank padding row above, a
-/// header naming the entry, then the prompt's text, wrapped at the
+/// header naming the entry — collapsed, carrying the body's line count
+/// as its size hint — then, expanded, the prompt's text, wrapped at the
 /// width like any other plain text.
 #[must_use]
-pub fn system_prompt_text(text: &str, width: u16) -> Text<'static> {
+pub fn system_prompt_text(text: &str, expanded: bool, width: u16) -> Text<'static> {
     let header_style = Style::default()
         .fg(Color::DarkGray)
         .add_modifier(Modifier::ITALIC);
-    let body_style = Style::default().fg(Color::DarkGray);
-    let header = textwrap::fill(
-        &format!("{SYSTEM_ICON} System Prompt"),
-        Options::new(width.max(1) as usize),
-    );
-    let body = textwrap::fill(text, Options::new(width.max(1) as usize));
+    let mut header = format!("{SYSTEM_ICON} System Prompt");
+    if !expanded {
+        match text.lines().count() {
+            0 => {}
+            1 => header.push_str(" · 1 line"),
+            lines => header.push_str(&format!(" · {lines} lines")),
+        }
+    }
+    let filled = textwrap::fill(&header, Options::new(width.max(1) as usize));
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::default());
     lines.extend(
-        header
+        filled
             .lines()
             .map(|line| Line::from(Span::styled(line.to_owned(), header_style))),
     );
-    lines.extend(
-        body.lines()
-            .map(|line| Line::from(Span::styled(line.to_owned(), body_style))),
-    );
+    if expanded {
+        let body_style = Style::default().fg(Color::DarkGray);
+        let body = textwrap::fill(text, Options::new(width.max(1) as usize));
+        lines.extend(
+            body.lines()
+                .map(|line| Line::from(Span::styled(line.to_owned(), body_style))),
+        );
+    }
 
     Text::from(lines)
 }
@@ -631,15 +640,15 @@ mod tests {
     fn the_notice_and_system_prompt_entries_start_with_a_blank_row() {
         for lines in [
             notice_text("stopped", 80),
-            system_prompt_text("commit the changes", 80),
+            system_prompt_text("commit the changes", true, 80),
         ] {
             assert!(lines.iter().next().expect("a row").iter().count() == 0);
         }
     }
 
     #[test]
-    fn the_system_prompt_entry_carries_its_header_and_text() {
-        let lines = system_prompt_text("commit the changes", 80);
+    fn the_expanded_system_prompt_entry_carries_its_header_and_text() {
+        let lines = system_prompt_text("commit the changes", true, 80);
 
         assert_eq!(
             line_text(lines.iter().nth(1).expect("the header row")),
@@ -648,6 +657,27 @@ mod tests {
         assert_eq!(
             line_text(lines.iter().nth(2).expect("the text row")),
             "commit the changes"
+        );
+    }
+
+    #[test]
+    fn the_collapsed_system_prompt_entry_shows_only_a_header_with_the_line_count() {
+        let lines = system_prompt_text("commit the changes\nand push", false, 80);
+
+        assert_eq!(
+            line_text(lines.iter().nth(1).expect("the header row")),
+            format!("{SYSTEM_ICON} System Prompt · 2 lines")
+        );
+        assert_eq!(lines.iter().count(), 2, "the padding and header rows only");
+    }
+
+    #[test]
+    fn a_one_line_system_prompt_reads_one_line() {
+        let lines = system_prompt_text("commit the changes", false, 80);
+
+        assert_eq!(
+            line_text(lines.iter().nth(1).expect("the header row")),
+            format!("{SYSTEM_ICON} System Prompt · 1 line")
         );
     }
 
