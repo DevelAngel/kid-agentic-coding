@@ -15,7 +15,7 @@ pub use kind::{
     CommitFix, CommitFixRequest, EntryError, Explore, ExploreRequest, Implement, ImplementRequest,
     InitialWorkflow, ParameterError, Planning, Programming, Question, RepoLocation, Review,
     ReviewRequest, SessionContract, Spec, Specify, SpecifyRequest, Task, Tldr, Verify,
-    VerifyRequest, What, Why, WorkflowPromptProvider,
+    VerifyRequest, What, Why, WorkflowPromptProvider, continuation_prompt,
 };
 pub use state::{Completed, Defined, Running, Started};
 #[cfg_attr(test, derive(Debug))]

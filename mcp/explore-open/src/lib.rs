@@ -18,6 +18,9 @@
 //! while the explore session runs. Clients without task support fall
 //! back to a blocking tool call with the same verdict semantics.
 //!
+//! Cancelling the task — `tasks/cancel` — signals the runner, which
+//! aborts the explore workflow it started for the request.
+//!
 //! Several explore workflows can be in flight at once, even for the
 //! same directory: the tool never rejects a request for being a
 //! second one.
@@ -31,7 +34,7 @@ pub use http::RunningServer;
 
 use std::future::{self, Future};
 
-use rmcp::handler::server::tool::{ToolCallContext, ToolRouter};
+use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock,
@@ -51,6 +54,11 @@ pub const SERVER_NAME: &str = "explore-open-tools";
 /// The entry tool of the explore workflow.
 pub const EXPLORE_TOOL: &str = "explore_repo";
 
+/// The continuation tool of the explore workflow: continues a stopped
+/// exploration — one whose blocking entry call died — with a bare
+/// prompt, offered to the clients the tasks capability leaves behind.
+pub const EXPLORE_CONTINUE_TOOL: &str = "explore_continue";
+
 /// The explore entry request, reported to the workflow runner.
 ///
 /// The tool resolves the request once the runner sends back its
@@ -65,6 +73,41 @@ pub struct ExploreRequest {
     pub question: String,
     /// The runner's reply channel for this request.
     pub verdict: oneshot::Sender<ExploreVerdict>,
+    /// Fires once the task-capable client cancelled the entry task:
+    /// the runner aborts the workflow it started for this request.
+    /// The channel closes without a signal when the tool call ends
+    /// any other way.
+    pub cancelled: oneshot::Receiver<()>,
+    /// Whether the calling client declared the tasks extension
+    /// capability. A client without it runs the entry call as a
+    /// blocking fallback, so the call's end — a client timeout, a
+    /// give-up — is not a cancel of the work: the runner stops such
+    /// a workflow instead of abandoning it, and the next entry call
+    /// resumes it with a new prompt.
+    pub task_capable: bool,
+    /// Whether the request continues a stopped workflow instead of
+    /// starting one: the continuation tool carries no entry data, and
+    /// the runner prompts the stopped workflow's session bare.
+    pub continuation: bool,
+}
+
+impl ExploreRequest {
+    /// The entry tool's arguments as the calling agent sent them: the
+    /// fingerprint the runner binds the tool call's lifecycle with,
+    /// so a call that ends without its task — interrupted, failed —
+    /// abandons the workflow it started. A continuation call carries
+    /// no entry data: its fingerprint is the empty object.
+    #[must_use]
+    pub fn input(&self) -> serde_json::Value {
+        if self.continuation {
+            return serde_json::Value::Object(serde_json::Map::new());
+        }
+        serde_json::to_value(wire::ExploreRepoParams {
+            cwd: self.directory.clone(),
+            question: self.question.clone(),
+        })
+        .expect("the entry arguments serialize")
+    }
 }
 
 /// How the runner settles an explore request.
@@ -96,7 +139,7 @@ pub enum ExploreVerdict {
 mod wire {
     use super::*;
 
-    #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+    #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
     pub(crate) struct ExploreRepoParams {
         /// The directory the explore session runs in. Relative paths
         /// resolve against the session directory; the runner rejects
@@ -141,15 +184,27 @@ impl ExploreOpenServer {
     async fn await_verdict(
         events: &mpsc::Sender<ExploreRequest>,
         params: ExploreRepoParams,
+        task_capable: bool,
+        continuation: bool,
         cancelled: impl Future<Output = ()> + Send,
     ) -> Result<CallToolResult, TaskExit> {
-        tracing::info!(cwd = %params.cwd, question = %params.question, "explore workflow requested");
+        tracing::info!(
+            cwd = %params.cwd,
+            question = %params.question,
+            task_capable,
+            continuation,
+            "explore workflow requested"
+        );
         let (verdict_tx, verdict_rx) = oneshot::channel();
+        let (cancelled_tx, cancelled_rx) = oneshot::channel();
         if events
             .send(ExploreRequest {
                 directory: params.cwd,
                 question: params.question,
                 verdict: verdict_tx,
+                cancelled: cancelled_rx,
+                task_capable,
+                continuation,
             })
             .await
             .is_err()
@@ -157,7 +212,15 @@ impl ExploreOpenServer {
             return Err(McpError::internal_error("the workflow runner is gone", None).into());
         }
         let verdict = tokio::select! {
-            _ = cancelled => return Err(TaskExit::Cancelled),
+            _ = cancelled => {
+                // The task-capable client cancelled the entry task:
+                // the runner aborts the workflow it started for this
+                // request. The sender stays alive until the select
+                // ends, so the signal reaches the runner even when it
+                // has already dropped the receiver.
+                let _ = cancelled_tx.send(());
+                return Err(TaskExit::Cancelled);
+            }
             verdict = verdict_rx => match verdict {
                 Ok(verdict) => verdict,
                 Err(_) => {
@@ -196,13 +259,14 @@ impl ExploreOpenServer {
 
     /// Spawns the entry request as an MCP task (SEP-2663) and returns
     /// its seed task state for a `CreateTaskResult`.
-    fn spawn_entry_task(&self, params: ExploreRepoParams) -> Task {
+    fn spawn_entry_task(&self, params: ExploreRepoParams, task_capable: bool) -> Task {
         let events = self.events.clone();
         self.tasks.spawn(
             TaskOptions::new().with_status_message("waiting for the explore workflow to finish"),
             move |ctx| {
-                Box::pin(async move { Self::await_verdict(&events, params, ctx.cancelled()).await })
-                    as TaskFuture
+                Box::pin(async move {
+                    Self::await_verdict(&events, params, task_capable, false, ctx.cancelled()).await
+                }) as TaskFuture
             },
         )
     }
@@ -224,7 +288,7 @@ impl ExploreOpenServer {
         &self,
         Parameters(params): Parameters<ExploreRepoParams>,
     ) -> Result<CallToolResult, McpError> {
-        Self::await_verdict(&self.events, params, future::pending())
+        Self::await_verdict(&self.events, params, false, false, future::pending())
             .await
             .map_err(|exit| match exit {
                 TaskExit::Error(error) => error,
@@ -232,6 +296,33 @@ impl ExploreOpenServer {
                     McpError::internal_error("the explore request was cancelled", None)
                 }
             })
+    }
+
+    #[tool(
+        description = "Continues the explore workflow that stopped when its blocking entry call was given up on - a tool-call timeout, most commonly. The explore session continues where it stopped, prompted bare; the stopped exploration to continue is the oldest one in flight. The call stays pending until the explore workflow has finished: it resolves with the workflow's outcome, so the answer is available once it succeeds. Errors when no stopped explore workflow is in flight; start one with `explore_repo`.",
+        annotations(
+            title = "Continue Explore",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn explore_continue(&self) -> Result<CallToolResult, McpError> {
+        Self::await_verdict(
+            &self.events,
+            ExploreRepoParams::default(),
+            false,
+            true,
+            future::pending(),
+        )
+        .await
+        .map_err(|exit| match exit {
+            TaskExit::Error(error) => error,
+            TaskExit::Cancelled => {
+                McpError::internal_error("the explore request was cancelled", None)
+            }
+        })
     }
 }
 
@@ -243,15 +334,67 @@ impl ExploreOpenServer {
     /// tasks extension capability. A workflow switch like explore
     /// hands control to a separate explore session, so the coding
     /// session must not block on the runner's verdict.
-    fn materialize_task(&self, request: &CallToolRequestParams) -> Result<Option<Task>, McpError> {
+    fn materialize_task(
+        &self,
+        request: &CallToolRequestParams,
+        task_capable: bool,
+    ) -> Result<Option<Task>, McpError> {
         if request.name.as_ref() != EXPLORE_TOOL {
             return Ok(None);
         }
-        let params: ExploreRepoParams = serde_json::from_value(serde_json::Value::Object(
+        Ok(Some(self.spawn_entry_task(
+            self.entry_params(request)?,
+            task_capable,
+        )))
+    }
+
+    /// The tools the server advertises: the continuation tool only
+    /// for the clients the tasks capability leaves behind — a
+    /// task-capable client's workflow never stops for a dead call, so
+    /// it has nothing to continue.
+    fn advertised_tools(&self, task_capable: bool) -> ListToolsResult {
+        let tools: Vec<_> = self
+            .tool_router
+            .list_all()
+            .into_iter()
+            .filter(|tool| !task_capable || tool.name.as_ref() != EXPLORE_CONTINUE_TOOL)
+            .collect();
+        ListToolsResult::with_all_items(tools)
+    }
+
+    /// The entry tool's parameters, parsed from the request.
+    fn entry_params(&self, request: &CallToolRequestParams) -> Result<ExploreRepoParams, McpError> {
+        if request.name.as_ref() != EXPLORE_TOOL {
+            return Err(McpError::invalid_params(
+                format!("the server serves only the `{EXPLORE_TOOL}` tool"),
+                None,
+            ));
+        }
+        serde_json::from_value(serde_json::Value::Object(
             request.arguments.clone().unwrap_or_default(),
         ))
-        .map_err(|err| McpError::invalid_params(err.to_string(), None))?;
-        Ok(Some(self.spawn_entry_task(params)))
+        .map_err(|err| McpError::invalid_params(err.to_string(), None))
+    }
+
+    /// Awaits the verdict with `cancelled` as the call's cancellation:
+    /// the seam the tests drive the cancellation through, since a
+    /// `RequestContext` cannot be built outside the service loop.
+    async fn call_tool_with(
+        events: &mpsc::Sender<ExploreRequest>,
+        params: ExploreRepoParams,
+        task_capable: bool,
+        continuation: bool,
+        cancelled: impl Future<Output = ()> + Send,
+    ) -> Result<CallToolResponse, McpError> {
+        Self::await_verdict(events, params, task_capable, continuation, cancelled)
+            .await
+            .map_err(|exit| match exit {
+                TaskExit::Error(error) => error,
+                TaskExit::Cancelled => {
+                    McpError::internal_error("the explore request was cancelled", None)
+                }
+            })
+            .map(Into::into)
     }
 }
 
@@ -274,28 +417,52 @@ impl ServerHandler for ExploreOpenServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let task = if context
+        let task_capable = context
             .client_capabilities()
-            .is_some_and(|caps| caps.supports_tasks())
-        {
-            self.materialize_task(&request)?
-        } else {
-            None
-        };
-        if let Some(task) = task {
+            .is_some_and(|caps| caps.supports_tasks());
+        if request.name.as_ref() == EXPLORE_CONTINUE_TOOL {
+            // The continuation tool never materializes a task: only a
+            // client without the tasks capability has a workflow to
+            // continue, and the workflow stopped exactly because such
+            // a client's blocking call died. The call is blocking
+            // either way.
+            return Self::call_tool_with(
+                &self.events,
+                ExploreRepoParams::default(),
+                task_capable,
+                true,
+                context.ct.cancelled(),
+            )
+            .await;
+        }
+        if task_capable && let Some(task) = self.materialize_task(&request, task_capable)? {
             return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
         }
-
-        let tool_call_context = ToolCallContext::new(self, request, context);
-        self.tool_router.call(tool_call_context).await
+        // The blocking fallback dispatches directly, not through the
+        // router: the request's cancellation token is the cancellation
+        // a non-task client can send — an agent giving up on the call
+        // cancels it (notifications/cancelled), and the runner learns
+        // of the dead call just as a tasks/cancel reports it.
+        Self::call_tool_with(
+            &self.events,
+            self.entry_params(&request)?,
+            task_capable,
+            false,
+            context.ct.cancelled(),
+        )
+        .await
     }
 
     async fn list_tools(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(self.tool_router.list_all()))
+        Ok(self.advertised_tools(
+            context
+                .client_capabilities()
+                .is_some_and(|caps| caps.supports_tasks()),
+        ))
     }
 
     fn get_task(
@@ -375,6 +542,9 @@ mod tests {
         let expected = params();
         assert_eq!(request.directory, expected.cwd);
         assert_eq!(request.question, expected.question);
+        // The direct tool call is the blocking fallback's shape: no
+        // task capability reported.
+        assert!(!request.task_capable);
 
         request
             .verdict
@@ -389,6 +559,62 @@ mod tests {
         assert_eq!(result.is_error, Some(false));
         assert!(result_text(&result).contains("explore workflow completed"));
         assert!(result_text(&result).contains("The parser lives in parser.rs."));
+    }
+
+    #[tokio::test]
+    async fn explore_continue_reports_a_continuation_and_awaits_the_verdict() {
+        let (server, mut receiver) = server();
+
+        let call = tokio::spawn({
+            let server = server.clone();
+            async move { server.explore_continue().await }
+        });
+
+        let request = receiver.recv().await.expect("the request arrives");
+        assert!(request.continuation);
+        assert!(!request.task_capable);
+        // The continuation carries no entry data: its fingerprint is
+        // the empty object.
+        assert_eq!(
+            request.input(),
+            serde_json::Value::Object(serde_json::Map::new())
+        );
+
+        request
+            .verdict
+            .send(ExploreVerdict::Explored {
+                summary: "The parser lives in parser.rs.".to_owned(),
+            })
+            .expect("the runner is still listening");
+        let result = call
+            .await
+            .expect("the tool call finishes")
+            .expect("the continued verdict succeeds");
+        assert_eq!(result.is_error, Some(false));
+        assert!(result_text(&result).contains("explore workflow completed"));
+    }
+
+    #[test]
+    fn the_continuation_tool_is_advertised_only_without_the_tasks_capability() {
+        let (server, _receiver) = server();
+
+        let capable = server.advertised_tools(true);
+        let names: Vec<String> = capable
+            .tools
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert!(names.contains(&EXPLORE_TOOL.to_owned()));
+        assert!(!names.contains(&EXPLORE_CONTINUE_TOOL.to_owned()));
+
+        let incapable = server.advertised_tools(false);
+        let names: Vec<String> = incapable
+            .tools
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert!(names.contains(&EXPLORE_TOOL.to_owned()));
+        assert!(names.contains(&EXPLORE_CONTINUE_TOOL.to_owned()));
     }
 
     #[tokio::test]
@@ -467,6 +693,48 @@ mod tests {
         assert!(result_text(&result).contains("the workflow is not running"));
     }
 
+    #[tokio::test]
+    async fn cancelling_the_entry_task_signals_the_runner() {
+        let (server, mut receiver) = server();
+
+        let task = server.spawn_entry_task(params(), true);
+        let request = receiver.recv().await.expect("the request arrives");
+        server
+            .tasks
+            .cancel_task(&task.task_id)
+            .expect("the task is tracked");
+
+        tokio::time::timeout(Duration::from_secs(1), request.cancelled)
+            .await
+            .expect("the cancellation reaches the runner in time")
+            .expect("the signal is the cancel, not a dropped channel");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_signals_the_runner() {
+        let (server, mut receiver) = server();
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+
+        let call = tokio::spawn({
+            let server = server.clone();
+            async move {
+                ExploreOpenServer::call_tool_with(&server.events, params(), false, false, async {
+                    let _ = cancel_rx.await;
+                })
+                .await
+            }
+        });
+
+        let request = receiver.recv().await.expect("the request arrives");
+        let _ = cancel_tx.send(());
+        tokio::time::timeout(Duration::from_secs(1), request.cancelled)
+            .await
+            .expect("the cancellation reaches the runner in time")
+            .expect("the signal is the cancel, not a dropped channel");
+        let response = call.await.expect("the tool call finishes");
+        assert!(response.is_err(), "the cancelled call fails");
+    }
+
     async fn task_state(server: &ExploreOpenServer, task: &Task) -> rmcp::model::DetailedTask {
         for _ in 0..100 {
             let state = server
@@ -485,8 +753,10 @@ mod tests {
     async fn entry_as_task_stays_running_until_the_verdict() {
         let (server, mut receiver) = server();
 
-        let task = server.spawn_entry_task(params());
+        let task = server.spawn_entry_task(params(), true);
         let request = receiver.recv().await.expect("the request arrives");
+        // The task path reports the task capability the call declared.
+        assert!(request.task_capable);
         // No verdict yet: the explore workflow is still running, so the
         // task must not be in a terminal state.
         let state = server
@@ -516,7 +786,7 @@ mod tests {
     async fn entry_as_task_fails_with_an_aborted_verdict() {
         let (server, mut receiver) = server();
 
-        let task = server.spawn_entry_task(params());
+        let task = server.spawn_entry_task(params(), true);
         let request = receiver.recv().await.expect("the request arrives");
         request
             .verdict
@@ -542,7 +812,7 @@ mod tests {
         let server = ExploreOpenServer::new(events);
         drop(receiver);
 
-        let task = server.spawn_entry_task(params());
+        let task = server.spawn_entry_task(params(), true);
         let detailed = task_state(&server, &task).await;
         assert_eq!(rmcp::model::TaskStatus::Failed, detailed.status());
     }
@@ -557,7 +827,7 @@ mod tests {
                 .clone(),
         );
         let error = server
-            .materialize_task(&request)
+            .materialize_task(&request, true)
             .expect_err("missing fields are rejected");
         assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
     }

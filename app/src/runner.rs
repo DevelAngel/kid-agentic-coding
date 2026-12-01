@@ -76,13 +76,16 @@
 //! events go to the presentation, the finished tool facts to the runner.
 
 use std::collections::HashMap;
+use std::future::poll_fn;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::task::Poll;
 
 use acp::{
     AgentEvent, Client, Connected, HttpServer, McpServers, Observation, ServerUrl, SessionId,
-    ToolOutcome, TurnOutcome,
+    StopKind, ToolOutcome, ToolStatus, TurnOutcome,
     session::{Active, Session},
 };
 use agent_client_protocol::Error as AcpError;
@@ -232,6 +235,7 @@ impl Runner {
             mut review_tools,
             mut specify_entry,
             mut specify_tools,
+            mut entry_calls,
             mut interrupts,
             reports,
             view,
@@ -282,6 +286,9 @@ impl Runner {
             running_specifies: HashMap::new(),
             finished_specifies: HashMap::new(),
             specify_sessions: HashMap::new(),
+            entry_calls: HashMap::new(),
+            bound_calls: HashMap::new(),
+            main_turn_generation: 0,
             next_exploration_id: 0,
             next_implementation_id: 0,
             next_verification_id: 0,
@@ -304,6 +311,43 @@ impl Runner {
         // prompt with a typed `Full` error instead of a convention.
         let (pending_tx, mut pending_rx) = mpsc::channel(1);
         'run: loop {
+            // The entry tasks' cancellation signals, collected per
+            // iteration: the workflows in flight change with every
+            // event, and a `tasks/cancel` on an entry tool aborts the
+            // workflow it started, from outside. A workflow without a
+            // watching call — stopped, or between its verdict and its
+            // end — collects none.
+            let mut cancels: Vec<(Cancel, &mut oneshot::Receiver<()>)> = Vec::new();
+            for (repo, fix) in state.running_fixes.iter_mut() {
+                if let Some(cancelled) = &mut fix.cancelled {
+                    cancels.push((Cancel::Fix(repo.clone()), cancelled));
+                }
+            }
+            for exploration in state.running_explores.values_mut() {
+                if let Some(cancelled) = &mut exploration.cancelled {
+                    cancels.push((Cancel::Explore(exploration.id), cancelled));
+                }
+            }
+            for implementation in state.running_implements.values_mut() {
+                if let Some(cancelled) = &mut implementation.cancelled {
+                    cancels.push((Cancel::Implement(implementation.id), cancelled));
+                }
+            }
+            for verification in state.running_verifies.values_mut() {
+                if let Some(cancelled) = &mut verification.cancelled {
+                    cancels.push((Cancel::Verify(verification.id), cancelled));
+                }
+            }
+            for review in state.running_reviews.values_mut() {
+                if let Some(cancelled) = &mut review.cancelled {
+                    cancels.push((Cancel::Review(review.id), cancelled));
+                }
+            }
+            for specification in state.running_specifies.values_mut() {
+                if let Some(cancelled) = &mut specification.cancelled {
+                    cancels.push((Cancel::Specify(specification.id), cancelled));
+                }
+            }
             let control = tokio::select! {
                 // Entry and tool-fact events are delivered before the
                 // turns' outcomes, so they must be observed first.
@@ -320,11 +364,14 @@ impl Runner {
                 finished = review_tools.recv() => Control::ReviewTool(finished),
                 request = specify_entry.recv() => Control::SpecifyEntry(request),
                 finished = specify_tools.recv() => Control::SpecifyTool(finished),
+                call = entry_calls.recv() => Control::EntryCall(call),
                 event = tools.recv() => Control::Tool(event),
                 interrupt = interrupts.recv() => Control::Interrupt(interrupt),
                 settled = turns.recv() => Control::Turn(settled),
                 prompt = prompts.recv() => Control::Prompt(prompt),
+                cancelled = any_cancel(&mut cancels) => Control::Cancelled(cancelled),
             };
+            drop(cancels);
             match control {
                 Control::Interrupt(Some(id)) => {
                     // The interrupt is a request, not a kill switch: the
@@ -357,21 +404,101 @@ impl Runner {
                         tool_facts: &tool_facts,
                         turns: &turns_tx,
                     };
-                    if let Some(fix) = open_fix(
-                        &cwd,
-                        &commit_fix,
-                        &drive,
-                        &Fixes {
-                            running: &state.running_fixes,
-                            finished: &state.finished_fixes,
-                        },
-                        &git_events,
-                        &presentation,
-                        request,
-                    )
-                    .await
-                    {
-                        state.hold_running(fix);
+                    if request.continuation {
+                        // The continuation tool: the stopped fix — its
+                        // blocking entry call died on a client without
+                        // the tasks capability — continues with a bare
+                        // prompt, and the call stays pending for its
+                        // verdict.
+                        let fingerprint = request.input();
+                        let resumed = if let Drive::Running(_) = &drive
+                            && let Ok(repo) = continuable_fix(&state)
+                        {
+                            resume_fix(&mut state, &cwd, &repo, None, request, &presentation).await
+                        } else {
+                            Err(request)
+                        };
+                        match resumed {
+                            Ok(repo) => {
+                                state.bind_entry_call(
+                                    &Tool::new(commit_fix_open::COMMIT_FIX_CONTINUE_TOOL),
+                                    &fingerprint,
+                                    Cancel::Fix(repo),
+                                );
+                            }
+                            Err(request) => {
+                                let _ = request.verdict.send(CommitFixVerdict::Rejected {
+                                    reason: "no single stopped commit-fix workflow to \
+                                         continue; a workflow stops when its blocking entry \
+                                         call was given up on — continue the repository's \
+                                         fix with `git_commit_with_fix`"
+                                        .to_owned(),
+                                });
+                            }
+                        }
+                    } else {
+                        // The entry resolves before anything runs: the
+                        // repository it names decides between resuming
+                        // a stopped fix and opening a fresh one.
+                        match resolve_fix_entry(&cwd, &request).await {
+                            Err(reason) => {
+                                let _ = request.verdict.send(CommitFixVerdict::Rejected { reason });
+                            }
+                            Ok(resolved) => {
+                                let fingerprint = request.input();
+                                // A stopped fix for the repository —
+                                // its blocking entry call died on a
+                                // client without the tasks capability —
+                                // resumes over this call, and the call
+                                // stays pending for its verdict. A
+                                // fresh fix opens otherwise.
+                                let resumed = if matches!(drive, Drive::Running(_)) {
+                                    resume_fix(
+                                        &mut state,
+                                        &cwd,
+                                        &resolved.repo,
+                                        Some(&resolved.entry),
+                                        request,
+                                        &presentation,
+                                    )
+                                    .await
+                                } else {
+                                    Err(request)
+                                };
+                                match resumed {
+                                    Ok(repo) => {
+                                        state.bind_entry_call(
+                                            &Tool::new(commit_fix_open::COMMIT_FIX_TOOL),
+                                            &fingerprint,
+                                            Cancel::Fix(repo),
+                                        );
+                                    }
+                                    Err(request) => {
+                                        if let Some(fix) = open_fix(
+                                            &commit_fix,
+                                            &drive,
+                                            &Fixes {
+                                                running: &state.running_fixes,
+                                                finished: &state.finished_fixes,
+                                            },
+                                            &git_events,
+                                            &presentation,
+                                            request,
+                                            resolved,
+                                        )
+                                        .await
+                                        {
+                                            state.bind_entry_call(
+                                                &Tool::new(commit_fix_open::COMMIT_FIX_TOOL),
+                                                &fix.entry,
+                                                Cancel::Fix(fix.repo.clone()),
+                                            );
+                                            state.hold_running(fix);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Control::ExploreEntry(Some(request)) => {
@@ -381,18 +508,90 @@ impl Runner {
                         tool_facts: &tool_facts,
                         turns: &turns_tx,
                     };
-                    if let Some(exploration) = open_explore(
-                        &cwd,
-                        &explore,
-                        &drive,
-                        &mut state.next_exploration_id,
-                        &explore_events,
-                        &presentation,
-                        request,
-                    )
-                    .await
-                    {
-                        state.hold_explore_running(exploration);
+                    if request.continuation {
+                        // The continuation tool: the oldest stopped
+                        // exploration — its blocking entry call died on
+                        // a client without the tasks capability —
+                        // continues with a bare prompt, and the call
+                        // stays pending for its verdict.
+                        let fingerprint = request.input();
+                        let resumed = if let Drive::Running(_) = &drive {
+                            resume_explore(&mut state, &cwd, None, None, request, &presentation)
+                                .await
+                        } else {
+                            Err(request)
+                        };
+                        match resumed {
+                            Ok(id) => {
+                                state.bind_entry_call(
+                                    &Tool::new(explore_open::EXPLORE_CONTINUE_TOOL),
+                                    &fingerprint,
+                                    Cancel::Explore(id),
+                                );
+                            }
+                            Err(request) => {
+                                let _ = request.verdict.send(ExploreVerdict::Rejected {
+                                    reason: "no stopped explore workflow to continue; a \
+                                         workflow stops when its blocking entry call was \
+                                         given up on — start one with `explore_repo`"
+                                        .to_owned(),
+                                });
+                            }
+                        }
+                    } else {
+                        let fingerprint = request.input();
+                        // A stopped exploration in the directory — its
+                        // blocking entry call died on a client without
+                        // the tasks capability — resumes over this
+                        // call, and the call stays pending for its
+                        // verdict. A fresh exploration opens otherwise.
+                        let resumed = if let Drive::Running(_) = &drive
+                            && let Ok(entry) =
+                                workflow::ExploreRequest::new(&request.directory, &request.question)
+                            && let Ok(directory) =
+                                Directory::new(cwd.as_path().join(&request.directory))
+                        {
+                            resume_explore(
+                                &mut state,
+                                &cwd,
+                                Some(&directory),
+                                Some(&entry),
+                                request,
+                                &presentation,
+                            )
+                            .await
+                        } else {
+                            Err(request)
+                        };
+                        match resumed {
+                            Ok(id) => {
+                                state.bind_entry_call(
+                                    &Tool::new(explore_open::EXPLORE_TOOL),
+                                    &fingerprint,
+                                    Cancel::Explore(id),
+                                );
+                            }
+                            Err(request) => {
+                                if let Some(exploration) = open_explore(
+                                    &cwd,
+                                    &explore,
+                                    &drive,
+                                    &mut state.next_exploration_id,
+                                    &explore_events,
+                                    &presentation,
+                                    request,
+                                )
+                                .await
+                                {
+                                    state.bind_entry_call(
+                                        &Tool::new(explore_open::EXPLORE_TOOL),
+                                        &exploration.entry,
+                                        Cancel::Explore(exploration.id),
+                                    );
+                                    state.hold_explore_running(exploration);
+                                }
+                            }
+                        }
                     }
                 }
                 Control::ImplementEntry(Some(request)) => {
@@ -402,18 +601,91 @@ impl Runner {
                         tool_facts: &tool_facts,
                         turns: &turns_tx,
                     };
-                    if let Some(implementation) = open_implement(
-                        &cwd,
-                        &implement,
-                        &drive,
-                        &mut state.next_implementation_id,
-                        &implement_events,
-                        &presentation,
-                        request,
-                    )
-                    .await
-                    {
-                        state.hold_implement_running(implementation);
+                    if request.continuation {
+                        // The continuation tool: the oldest stopped
+                        // implementation — its blocking entry call died
+                        // on a client without the tasks capability —
+                        // continues with a bare prompt, and the call
+                        // stays pending for its verdict.
+                        let fingerprint = request.input();
+                        let resumed = if let Drive::Running(_) = &drive {
+                            resume_implement(&mut state, &cwd, None, None, request, &presentation)
+                                .await
+                        } else {
+                            Err(request)
+                        };
+                        match resumed {
+                            Ok(id) => {
+                                state.bind_entry_call(
+                                    &Tool::new(implement_open::IMPLEMENT_CONTINUE_TOOL),
+                                    &fingerprint,
+                                    Cancel::Implement(id),
+                                );
+                            }
+                            Err(request) => {
+                                let _ = request.verdict.send(ImplementVerdict::Rejected {
+                                    reason: "no stopped implement workflow to continue; a \
+                                         workflow stops when its blocking entry call was \
+                                         given up on — start one with `implement_task`"
+                                        .to_owned(),
+                                });
+                            }
+                        }
+                    } else {
+                        let fingerprint = request.input();
+                        // A stopped implementation in the directory —
+                        // its blocking entry call died on a client
+                        // without the tasks capability — resumes over
+                        // this call, and the call stays pending for its
+                        // verdict. A fresh implementation opens
+                        // otherwise.
+                        let resumed = if let Drive::Running(_) = &drive
+                            && let Ok(entry) =
+                                workflow::ImplementRequest::new(&request.directory, &request.task)
+                            && let Ok(directory) =
+                                Directory::new(cwd.as_path().join(&request.directory))
+                        {
+                            resume_implement(
+                                &mut state,
+                                &cwd,
+                                Some(&directory),
+                                Some(&entry),
+                                request,
+                                &presentation,
+                            )
+                            .await
+                        } else {
+                            Err(request)
+                        };
+                        match resumed {
+                            Ok(id) => {
+                                state.bind_entry_call(
+                                    &Tool::new(implement_open::IMPLEMENT_TOOL),
+                                    &fingerprint,
+                                    Cancel::Implement(id),
+                                );
+                            }
+                            Err(request) => {
+                                if let Some(implementation) = open_implement(
+                                    &cwd,
+                                    &implement,
+                                    &drive,
+                                    &mut state.next_implementation_id,
+                                    &implement_events,
+                                    &presentation,
+                                    request,
+                                )
+                                .await
+                                {
+                                    state.bind_entry_call(
+                                        &Tool::new(implement_open::IMPLEMENT_TOOL),
+                                        &implementation.entry,
+                                        Cancel::Implement(implementation.id),
+                                    );
+                                    state.hold_implement_running(implementation);
+                                }
+                            }
+                        }
                     }
                 }
                 Control::VerifyEntry(Some(request)) => {
@@ -423,18 +695,95 @@ impl Runner {
                         tool_facts: &tool_facts,
                         turns: &turns_tx,
                     };
-                    if let Some(verification) = open_verify(
-                        &cwd,
-                        &verify,
-                        &drive,
-                        &mut state.next_verification_id,
-                        &verify_events,
-                        &presentation,
-                        request,
-                    )
-                    .await
-                    {
-                        state.hold_verify_running(verification);
+                    if request.continuation {
+                        // The continuation tool: the oldest stopped
+                        // verification — its blocking entry call died
+                        // on a client without the tasks capability —
+                        // continues with a bare prompt, and the call
+                        // stays pending for its verdict.
+                        let fingerprint = request.input();
+                        let resumed = if let Drive::Running(_) = &drive {
+                            resume_verify(&mut state, &cwd, None, None, request, &presentation)
+                                .await
+                        } else {
+                            Err(request)
+                        };
+                        match resumed {
+                            Ok(id) => {
+                                state.bind_entry_call(
+                                    &Tool::new(verify_open::VERIFY_CONTINUE_TOOL),
+                                    &fingerprint,
+                                    Cancel::Verify(id),
+                                );
+                            }
+                            Err(request) => {
+                                let _ = request.verdict.send(VerifyVerdict::Rejected {
+                                    reason: "no stopped verify workflow to continue; a \
+                                         workflow stops when its blocking entry call was \
+                                         given up on — start one with `verify_change`"
+                                        .to_owned(),
+                                });
+                            }
+                        }
+                    } else {
+                        let fingerprint = request.input();
+                        // A stopped verification in the directory — its
+                        // blocking entry call died on a client without
+                        // the tasks capability — resumes over this
+                        // call, and the call stays pending for its
+                        // verdict. A fresh verification opens
+                        // otherwise.
+                        let resumed = if let Drive::Running(_) = &drive
+                            && let Ok(entry) = workflow::VerifyRequest::new(
+                                &request.directory,
+                                &request.tldr,
+                                &request.why,
+                                &request.what,
+                            )
+                            && let Ok(directory) =
+                                Directory::new(cwd.as_path().join(&request.directory))
+                        {
+                            resume_verify(
+                                &mut state,
+                                &cwd,
+                                Some(&directory),
+                                Some(&entry),
+                                request,
+                                &presentation,
+                            )
+                            .await
+                        } else {
+                            Err(request)
+                        };
+                        match resumed {
+                            Ok(id) => {
+                                state.bind_entry_call(
+                                    &Tool::new(verify_open::VERIFY_TOOL),
+                                    &fingerprint,
+                                    Cancel::Verify(id),
+                                );
+                            }
+                            Err(request) => {
+                                if let Some(verification) = open_verify(
+                                    &cwd,
+                                    &verify,
+                                    &drive,
+                                    &mut state.next_verification_id,
+                                    &verify_events,
+                                    &presentation,
+                                    request,
+                                )
+                                .await
+                                {
+                                    state.bind_entry_call(
+                                        &Tool::new(verify_open::VERIFY_TOOL),
+                                        &verification.entry,
+                                        Cancel::Verify(verification.id),
+                                    );
+                                    state.hold_verify_running(verification);
+                                }
+                            }
+                        }
                     }
                 }
                 Control::ReviewEntry(Some(request)) => {
@@ -444,21 +793,102 @@ impl Runner {
                         tool_facts: &tool_facts,
                         turns: &turns_tx,
                     };
-                    if let Some(review) = open_review(
-                        &cwd,
-                        &review,
-                        &drive,
-                        &mut state.next_review_id,
-                        &review_events,
-                        &presentation,
-                        request,
-                    )
-                    .await
-                    {
-                        state.hold_review_running(review);
+                    if request.continuation {
+                        // The continuation tool: the oldest stopped
+                        // review — its blocking entry call died on a
+                        // client without the tasks capability —
+                        // continues with a bare prompt, and the call
+                        // stays pending for its verdict.
+                        let fingerprint = request.input();
+                        let resumed = if let Drive::Running(_) = &drive {
+                            resume_review(&mut state, &cwd, None, None, request, &presentation)
+                                .await
+                        } else {
+                            Err(request)
+                        };
+                        match resumed {
+                            Ok(id) => {
+                                state.bind_entry_call(
+                                    &Tool::new(review_open::REVIEW_CONTINUE_TOOL),
+                                    &fingerprint,
+                                    Cancel::Review(id),
+                                );
+                            }
+                            Err(request) => {
+                                let _ = request.verdict.send(ReviewVerdict::Rejected {
+                                    reason: "no stopped review workflow to continue; a \
+                                         workflow stops when its blocking entry call was \
+                                         given up on — start one with `review_spec`"
+                                        .to_owned(),
+                                });
+                            }
+                        }
+                    } else {
+                        let fingerprint = request.input();
+                        // A stopped review in the directory — its
+                        // blocking entry call died on a client without
+                        // the tasks capability — resumes over this
+                        // call, and the call stays pending for its
+                        // verdict. A fresh review opens otherwise.
+                        let resumed = if let Drive::Running(_) = &drive
+                            && let Ok(entry) = workflow::ReviewRequest::new(
+                                &request.directory,
+                                &request.spec,
+                                &request.what,
+                            )
+                            && let Ok(directory) =
+                                Directory::new(cwd.as_path().join(&request.directory))
+                        {
+                            resume_review(
+                                &mut state,
+                                &cwd,
+                                Some(&directory),
+                                Some(&entry),
+                                request,
+                                &presentation,
+                            )
+                            .await
+                        } else {
+                            Err(request)
+                        };
+                        match resumed {
+                            Ok(id) => {
+                                state.bind_entry_call(
+                                    &Tool::new(review_open::REVIEW_TOOL),
+                                    &fingerprint,
+                                    Cancel::Review(id),
+                                );
+                            }
+                            Err(request) => {
+                                if let Some(review) = open_review(
+                                    &cwd,
+                                    &review,
+                                    &drive,
+                                    &mut state.next_review_id,
+                                    &review_events,
+                                    &presentation,
+                                    request,
+                                )
+                                .await
+                                {
+                                    state.bind_entry_call(
+                                        &Tool::new(review_open::REVIEW_TOOL),
+                                        &review.entry,
+                                        Cancel::Review(review.id),
+                                    );
+                                    state.hold_review_running(review);
+                                }
+                            }
+                        }
                     }
                 }
                 Control::SpecifyEntry(Some(request)) => {
+                    let presentation = Presentation {
+                        reports: &reports,
+                        view: &view,
+                        tool_facts: &tool_facts,
+                        turns: &turns_tx,
+                    };
                     // The specify workflow is exclusive: interviewing
                     // in several sessions at once would have the user
                     // active in several conversations at the same
@@ -466,19 +896,78 @@ impl Runner {
                     // rejected, not queued: the next specification is
                     // entered once this one has ended — sequential
                     // entries, one after another, stay fine.
-                    if !state.specifies_settled() {
-                        let _ = request.verdict.send(SpecifyVerdict::Rejected {
-                            reason: "another specify workflow is in flight; specify workflows \
-                                 cannot run in parallel"
-                                .to_owned(),
-                        });
-                    } else {
-                        let presentation = Presentation {
-                            reports: &reports,
-                            view: &view,
-                            tool_facts: &tool_facts,
-                            turns: &turns_tx,
+                    if request.continuation {
+                        // The continuation tool: the stopped
+                        // specification — its blocking entry call died
+                        // on a client without the tasks capability —
+                        // continues with a bare prompt, and the call
+                        // stays pending for its verdict.
+                        let fingerprint = request.input();
+                        let resumed = if let Drive::Running(_) = &drive {
+                            resume_specify(&mut state, &cwd, None, None, request, &presentation)
+                                .await
+                        } else {
+                            Err(request)
                         };
+                        match resumed {
+                            Ok(id) => {
+                                state.bind_entry_call(
+                                    &Tool::new(specify_open::SPECIFY_CONTINUE_TOOL),
+                                    &fingerprint,
+                                    Cancel::Specify(id),
+                                );
+                            }
+                            Err(request) => {
+                                let _ = request.verdict.send(SpecifyVerdict::Rejected {
+                                    reason: "no stopped specify workflow to continue; a \
+                                         workflow stops when its blocking entry call was \
+                                         given up on — start one with `specify_task`"
+                                        .to_owned(),
+                                });
+                            }
+                        }
+                    } else if !state.specifies_settled() {
+                        let fingerprint = request.input();
+                        // A stopped specification — its blocking entry
+                        // call died on a client without the tasks
+                        // capability — resumes over this call instead
+                        // of rejecting it, and the call stays pending
+                        // for its verdict.
+                        let resumed = if let Drive::Running(_) = &drive
+                            && let Ok(entry) =
+                                workflow::SpecifyRequest::new(&request.directory, &request.task)
+                            && let Ok(directory) =
+                                Directory::new(cwd.as_path().join(&request.directory))
+                        {
+                            resume_specify(
+                                &mut state,
+                                &cwd,
+                                Some(&directory),
+                                Some(&entry),
+                                request,
+                                &presentation,
+                            )
+                            .await
+                        } else {
+                            Err(request)
+                        };
+                        match resumed {
+                            Ok(id) => {
+                                state.bind_entry_call(
+                                    &Tool::new(specify_open::SPECIFY_TOOL),
+                                    &fingerprint,
+                                    Cancel::Specify(id),
+                                );
+                            }
+                            Err(request) => {
+                                let _ = request.verdict.send(SpecifyVerdict::Rejected {
+                                    reason: "another specify workflow is in flight; specify \
+                                         workflows cannot run in parallel"
+                                        .to_owned(),
+                                });
+                            }
+                        }
+                    } else {
                         if let Some(specification) = open_specify(
                             &cwd,
                             &specify,
@@ -490,6 +979,11 @@ impl Runner {
                         )
                         .await
                         {
+                            state.bind_entry_call(
+                                &Tool::new(specify_open::SPECIFY_TOOL),
+                                &specification.entry,
+                                Cancel::Specify(specification.id),
+                            );
                             state.hold_specify_running(specification);
                         }
                     }
@@ -506,6 +1000,7 @@ impl Runner {
                 | Control::ReviewTool(None)
                 | Control::SpecifyEntry(None)
                 | Control::SpecifyTool(None)
+                | Control::EntryCall(None)
                 | Control::Tool(None)
                 | Control::Prompt(None)
                 | Control::Turn(None) => {
@@ -527,6 +1022,27 @@ impl Runner {
                 }
                 Control::SpecifyTool(Some(finished)) => {
                     apply_specify_fact(&mut state, &finished);
+                }
+                Control::EntryCall(Some(EntryCall::Announced { call, tool, input })) => {
+                    let generation = state.main_turn_generation;
+                    state.announce_entry_call(call, tool, input, generation);
+                }
+                Control::EntryCall(Some(EntryCall::Ended { call, failed })) => {
+                    state.entry_calls.remove(&call);
+                    if failed {
+                        // The entry call died — interrupted, failed —
+                        // while its workflow still runs: the workflow
+                        // is settled from outside. A call no running
+                        // workflow is bound to releases its binding.
+                        match state.cancel_target_of_call(&call) {
+                            Some(cancelled) => {
+                                settle_dead_call(&mut state, cancelled, &reports).await;
+                            }
+                            None => {
+                                state.bound_calls.remove(&call);
+                            }
+                        }
+                    }
                 }
                 Control::Git(Some(finished)) => {
                     apply_git_fact(&mut state, &finished);
@@ -562,6 +1078,17 @@ impl Runner {
                     if session.id() == &id {
                         state.main_turn = None;
                         let outcome = settle(joined);
+                        // A cancelled main turn orphans the entry tool
+                        // calls it carried when the agent abandons them
+                        // without reporting their end: the workflows
+                        // they started are swept from outside.
+                        if outcome
+                            .as_ref()
+                            .is_ok_and(|outcome| outcome.stop_reason == StopKind::Cancelled)
+                        {
+                            let turn_generation = state.main_turn_generation;
+                            sweep_cancelled_calls(&mut state, turn_generation, &reports).await;
+                        }
                         if reports
                             .send(TurnReport::Finished {
                                 session: session.id().clone(),
@@ -582,9 +1109,9 @@ impl Runner {
                             break 'run;
                         }
                         // A prompt that arrived while the turn ran goes
-                        // out now, unless fixes are still active.
+                        // out now, unless fix work is still in flight.
                         if let Ok((target, prompt)) = pending_rx.try_recv() {
-                            if state.fixes_settled() {
+                            if !state.fixes_busy() {
                                 let (updated, notice) =
                                     start_main_turn(&mut state, drive, &session, prompt, &turns_tx);
                                 drive = updated;
@@ -663,6 +1190,38 @@ impl Runner {
                                 "commit-fix turn ended without completion; awaiting intervention"
                             );
                             fix.turn = None;
+                            // The stop's interruption ended: a workflow
+                            // that stopped for its dead blocking entry
+                            // call owes its continuation — and when the
+                            // entry call that resumes it re-attached
+                            // while the interruption was still settling,
+                            // it is waiting now: the session is prompted
+                            // to continue. Without a re-attached call the
+                            // workflow stays parked for the next entry
+                            // call, which prompts the continuation
+                            // itself.
+                            if fix.resume_owed && fix.verdict.is_some() {
+                                // A continuation call's fingerprint is
+                                // the empty object: the session's
+                                // history holds the task, so the
+                                // continuation prompts bare.
+                                let text = match serde_json::from_value::<workflow::CommitFixRequest>(
+                                    fix.entry.clone(),
+                                ) {
+                                    Ok(entry) => {
+                                        Workflow::<CommitFix, Running>::resume_prompt(&entry)
+                                            .into_inner()
+                                    }
+                                    Err(_) => workflow::continuation_prompt().into_inner(),
+                                };
+                                fix.resume_owed = false;
+                                fix.turn = Some(spawn_turn(
+                                    &fix.session,
+                                    Prompt(text),
+                                    id.clone(),
+                                    &turns_tx,
+                                ));
+                            }
                         }
                     } else if let Some(exploration_id) = state.explore_sessions.get(&id).copied() {
                         // The exploration's last tool results may still
@@ -735,6 +1294,38 @@ impl Runner {
                                 "explore turn ended without completion; awaiting intervention"
                             );
                             exploration.turn = None;
+                            // The stop's interruption ended: a workflow
+                            // that stopped for its dead blocking entry
+                            // call owes its continuation — and when the
+                            // entry call that resumes it re-attached
+                            // while the interruption was still settling,
+                            // it is waiting now: the session is prompted
+                            // to continue. Without a re-attached call the
+                            // workflow stays parked for the next entry
+                            // call, which prompts the continuation
+                            // itself.
+                            if exploration.resume_owed && exploration.verdict.is_some() {
+                                // A continuation call's fingerprint is
+                                // the empty object: the session's
+                                // history holds the task, so the
+                                // continuation prompts bare.
+                                let text = match serde_json::from_value::<workflow::ExploreRequest>(
+                                    exploration.entry.clone(),
+                                ) {
+                                    Ok(entry) => {
+                                        Workflow::<Explore, Running>::resume_prompt(&entry)
+                                            .into_inner()
+                                    }
+                                    Err(_) => workflow::continuation_prompt().into_inner(),
+                                };
+                                exploration.resume_owed = false;
+                                exploration.turn = Some(spawn_turn(
+                                    &exploration.session,
+                                    Prompt(text),
+                                    id.clone(),
+                                    &turns_tx,
+                                ));
+                            }
                         }
                     } else if let Some(implementation_id) =
                         state.implement_sessions.get(&id).copied()
@@ -812,6 +1403,38 @@ impl Runner {
                                 "implement turn ended without completion; awaiting intervention"
                             );
                             implementation.turn = None;
+                            // The stop's interruption ended: a workflow
+                            // that stopped for its dead blocking entry
+                            // call owes its continuation — and when the
+                            // entry call that resumes it re-attached
+                            // while the interruption was still settling,
+                            // it is waiting now: the session is prompted
+                            // to continue. Without a re-attached call the
+                            // workflow stays parked for the next entry
+                            // call, which prompts the continuation
+                            // itself.
+                            if implementation.resume_owed && implementation.verdict.is_some() {
+                                // A continuation call's fingerprint is
+                                // the empty object: the session's
+                                // history holds the task, so the
+                                // continuation prompts bare.
+                                let text = match serde_json::from_value::<workflow::ImplementRequest>(
+                                    implementation.entry.clone(),
+                                ) {
+                                    Ok(entry) => {
+                                        Workflow::<Implement, Running>::resume_prompt(&entry)
+                                            .into_inner()
+                                    }
+                                    Err(_) => workflow::continuation_prompt().into_inner(),
+                                };
+                                implementation.resume_owed = false;
+                                implementation.turn = Some(spawn_turn(
+                                    &implementation.session,
+                                    Prompt(text),
+                                    id.clone(),
+                                    &turns_tx,
+                                ));
+                            }
                         }
                     } else if let Some(verification_id) = state.verify_sessions.get(&id).copied() {
                         // The verification's last tool results may still
@@ -885,6 +1508,36 @@ impl Runner {
                                 "verify turn ended without completion; awaiting intervention"
                             );
                             verification.turn = None;
+                            // The stop's interruption ended: a workflow
+                            // that stopped for its dead blocking entry
+                            // call owes its continuation — and when the
+                            // entry call that resumes it re-attached
+                            // while the interruption was still settling,
+                            // it is waiting now: the session is prompted
+                            // to continue. Without a re-attached call the
+                            // workflow stays parked for the next entry
+                            // call, which prompts the continuation
+                            // itself.
+                            if verification.resume_owed && verification.verdict.is_some() {
+                                // A continuation call's fingerprint is
+                                // the empty object: the session's
+                                // history holds the task, so the
+                                // continuation prompts bare.
+                                let text = match serde_json::from_value::<workflow::VerifyRequest>(
+                                    verification.entry.clone(),
+                                ) {
+                                    Ok(entry) => Workflow::<Verify, Running>::resume_prompt(&entry)
+                                        .into_inner(),
+                                    Err(_) => workflow::continuation_prompt().into_inner(),
+                                };
+                                verification.resume_owed = false;
+                                verification.turn = Some(spawn_turn(
+                                    &verification.session,
+                                    Prompt(text),
+                                    id.clone(),
+                                    &turns_tx,
+                                ));
+                            }
                         }
                     } else if let Some(review_id) = state.review_sessions.get(&id).copied() {
                         // The review's last tool results may still be in
@@ -953,6 +1606,36 @@ impl Runner {
                                 "review turn ended without completion; awaiting intervention"
                             );
                             review.turn = None;
+                            // The stop's interruption ended: a workflow
+                            // that stopped for its dead blocking entry
+                            // call owes its continuation — and when the
+                            // entry call that resumes it re-attached
+                            // while the interruption was still settling,
+                            // it is waiting now: the session is prompted
+                            // to continue. Without a re-attached call the
+                            // workflow stays parked for the next entry
+                            // call, which prompts the continuation
+                            // itself.
+                            if review.resume_owed && review.verdict.is_some() {
+                                // A continuation call's fingerprint is
+                                // the empty object: the session's
+                                // history holds the task, so the
+                                // continuation prompts bare.
+                                let text = match serde_json::from_value::<workflow::ReviewRequest>(
+                                    review.entry.clone(),
+                                ) {
+                                    Ok(entry) => Workflow::<Review, Running>::resume_prompt(&entry)
+                                        .into_inner(),
+                                    Err(_) => workflow::continuation_prompt().into_inner(),
+                                };
+                                review.resume_owed = false;
+                                review.turn = Some(spawn_turn(
+                                    &review.session,
+                                    Prompt(text),
+                                    id.clone(),
+                                    &turns_tx,
+                                ));
+                            }
                         }
                     } else if let Some(specification_id) = state.specify_sessions.get(&id).copied()
                     {
@@ -1030,6 +1713,38 @@ impl Runner {
                                 "specify turn ended without completion; awaiting intervention"
                             );
                             specification.turn = None;
+                            // The stop's interruption ended: a workflow
+                            // that stopped for its dead blocking entry
+                            // call owes its continuation — and when the
+                            // entry call that resumes it re-attached
+                            // while the interruption was still settling,
+                            // it is waiting now: the session is prompted
+                            // to continue. Without a re-attached call the
+                            // workflow stays parked for the next entry
+                            // call, which prompts the continuation
+                            // itself.
+                            if specification.resume_owed && specification.verdict.is_some() {
+                                // A continuation call's fingerprint is
+                                // the empty object: the session's
+                                // history holds the task, so the
+                                // continuation prompts bare.
+                                let text = match serde_json::from_value::<workflow::SpecifyRequest>(
+                                    specification.entry.clone(),
+                                ) {
+                                    Ok(entry) => {
+                                        Workflow::<Specify, Running>::resume_prompt(&entry)
+                                            .into_inner()
+                                    }
+                                    Err(_) => workflow::continuation_prompt().into_inner(),
+                                };
+                                specification.resume_owed = false;
+                                specification.turn = Some(spawn_turn(
+                                    &specification.session,
+                                    Prompt(text),
+                                    id.clone(),
+                                    &turns_tx,
+                                ));
+                            }
                         }
                     }
                 }
@@ -1079,7 +1794,7 @@ impl Runner {
                         tracing::warn!(session = %id, "ignoring a prompt for an unknown session");
                         continue 'run;
                     }
-                    if state.main_turn.is_some() || !state.fixes_settled() {
+                    if state.main_turn.is_some() || state.fixes_busy() {
                         // The prompt waits for the in-flight turn or fix
                         // to end. A second one is refused by the slot's
                         // capacity: the presentation only buffers one.
@@ -1104,25 +1819,66 @@ impl Runner {
                         }
                     }
                 }
+                Control::Cancelled(cancelled) => {
+                    settle_dead_call(&mut state, cancelled, &reports).await;
+                }
             }
         }
     }
 }
 
-/// Opens a commit-fix session for `request`, returning it on success.
-///
-/// The agent's directory decides where the fix runs: a relative path
-/// resolves against `cwd`, and the directory must be a Git repository.
-/// Only then the fix session's MCP servers start, bound to the
-/// repository root, and the session opens with that root as its
-/// directory. On failure the verdict is `Ignored` (the drive is not
-/// running) or `Rejected` (the request is invalid, the directory is
-/// not a Git repository, a fix is already active for the repository,
-/// or the session failed), and `None` is returned so the main
-/// conversation can continue.
-///
-/// The presentation ends a fix session reports to and streams through:
-/// the fix's turn reports, and the fanout targets its events reuse.
+/// The commit-fix entry resolved: the request validated, its
+/// repository rooted, the repository's presentation path set. The
+/// resolution is shared by a fresh fix and the resume of a stopped
+/// one — both validate the same way.
+struct FixResolution {
+    /// The request as the workflow crate validated it.
+    entry: workflow::CommitFixRequest,
+    /// The repository the fix runs in, at its root.
+    repo: Directory,
+    /// The repository relative to the workspace root, for the
+    /// presentation; a repository outside it keeps its absolute path.
+    shown: RepoPath,
+}
+
+/// Validates the fix entry request and resolves its repository, or
+/// returns the rejection reason the verdict reports.
+async fn resolve_fix_entry(
+    cwd: &Directory,
+    request: &CommitFixRequest,
+) -> Result<FixResolution, String> {
+    let entry = workflow::CommitFixRequest::new(
+        &request.directory,
+        &request.tldr,
+        &request.why,
+        &request.what,
+        request.amend,
+    )
+    .map_err(|error| format!("the commit-fix request was invalid: {error}"))?;
+    let directory = Directory::new(cwd.as_path().join(&request.directory)).map_err(|error| {
+        format!(
+            "the fix directory `{}` is not a usable directory: {error}",
+            request.directory
+        )
+    })?;
+    // The repository root is where the tools bind; `git` has just
+    // resolved it, so wrapping it is the only check left to make.
+    let repo = match git_repo_root(directory.as_path()).await {
+        Ok(root) => Directory::new(root)
+            .map_err(|error| format!("the repository root is not a usable directory: {error}"))?,
+        Err(error) => {
+            return Err(format!(
+                "the fix directory `{}` is not a Git repository: {error}",
+                request.directory
+            ));
+        }
+    };
+    // The presentation shows the repository relative to the workspace
+    // root; a repository outside it keeps its absolute path.
+    let shown = RepoPath::relative_to(repo.as_path(), cwd.as_path());
+    Ok(FixResolution { entry, repo, shown })
+}
+
 /// The two maps of fixes in flight: the ones whose workflows are
 /// still running, and the ones that already reached their finite
 /// state, waiting for their turn to end.
@@ -1131,14 +1887,27 @@ struct Fixes<'a> {
     finished: &'a HashMap<Directory, Fix<Terminal>>,
 }
 
+/// Opens a commit-fix session for `request`, returning it on success.
+///
+/// The resolved entry (`resolved`) carries the request as the workflow
+/// crate validated it and the repository the fix runs in: the
+/// directory must be a Git repository, and the fix session's MCP
+/// servers start bound to the repository root, with that root as the
+/// session's directory. On failure the verdict is `Ignored` (the drive
+/// is not running) or `Rejected` (a fix is already active for the
+/// repository, or the session failed), and `None` is returned so the
+/// main conversation can continue.
+///
+/// The presentation ends a fix session reports to and streams through:
+/// the fix's turn reports, and the fanout targets its events reuse.
 async fn open_fix(
-    cwd: &Directory,
     commit_fix: &AgentOptions,
     drive: &Drive<Programming>,
     fixes: &Fixes<'_>,
     git_events: &mpsc::Sender<ToolFinished>,
     presentation: &Presentation<'_>,
     request: CommitFixRequest,
+    resolved: FixResolution,
 ) -> Option<Fix<Ongoing>> {
     let running = match drive {
         Drive::Running(running) => running,
@@ -1149,55 +1918,7 @@ async fn open_fix(
             return None;
         }
     };
-    let entry = match workflow::CommitFixRequest::new(
-        &request.directory,
-        &request.tldr,
-        &request.why,
-        &request.what,
-        request.amend,
-    ) {
-        Ok(entry) => entry,
-        Err(error) => {
-            let _ = request.verdict.send(CommitFixVerdict::Rejected {
-                reason: format!("the commit-fix request was invalid: {error}"),
-            });
-            return None;
-        }
-    };
-    let directory = match Directory::new(cwd.as_path().join(&request.directory)) {
-        Ok(directory) => directory,
-        Err(error) => {
-            let _ = request.verdict.send(CommitFixVerdict::Rejected {
-                reason: format!(
-                    "the fix directory `{}` is not a usable directory: {error}",
-                    request.directory
-                ),
-            });
-            return None;
-        }
-    };
-    // The repository root is where the tools bind; `git` has just
-    // resolved it, so wrapping it is the only check left to make.
-    let repo = match git_repo_root(directory.as_path()).await {
-        Ok(root) => match Directory::new(root) {
-            Ok(repo) => repo,
-            Err(error) => {
-                let _ = request.verdict.send(CommitFixVerdict::Rejected {
-                    reason: format!("the repository root is not a usable directory: {error}"),
-                });
-                return None;
-            }
-        },
-        Err(error) => {
-            let _ = request.verdict.send(CommitFixVerdict::Rejected {
-                reason: format!(
-                    "the fix directory `{}` is not a Git repository: {error}",
-                    request.directory
-                ),
-            });
-            return None;
-        }
-    };
+    let FixResolution { entry, repo, shown } = resolved;
     // The per-repo invariant: one commit-fix workflow per repository.
     // A second request for the same repository is an error the entry
     // tool reports, so the calling agent can react. The maps of fixes
@@ -1217,9 +1938,6 @@ async fn open_fix(
         });
         return None;
     }
-    // The presentation shows the repository relative to the workspace
-    // root; a repository outside it keeps its absolute path.
-    let shown = RepoPath::relative_to(repo.as_path(), cwd.as_path());
     let call = CommitFix::entry_call(&entry);
     let started = match running.enter(&call) {
         Ok(started) => started,
@@ -1333,6 +2051,7 @@ async fn open_fix(
         fix_events_rx,
         presentation.view.clone(),
         presentation.tool_facts.clone(),
+        None,
     );
     let fix_client = Arc::new(
         match Client::new(commit_fix.command.as_str())
@@ -1438,10 +2157,14 @@ async fn open_fix(
     // handler.
     let question_server = question.forward(session.id().clone(), presentation.view.clone());
     Some(Fix {
+        entry: request.input(),
         client: fix_client,
         session: session.clone(),
         repo,
         verdict: Some(request.verdict),
+        cancelled: Some(request.cancelled),
+        task_capable: request.task_capable,
+        resume_owed: false,
         turn: Some(turn),
         git_server,
         fs_read_server,
@@ -1450,6 +2173,95 @@ async fn open_fix(
         question_server,
         phase: Ongoing(started.run()),
     })
+}
+
+/// Resumes a stopped fix for `repo`, if there is one.
+///
+/// A stopped fix is one whose blocking entry call died — a client
+/// without the tasks capability gave up on it, most commonly a
+/// tool-call timeout — so the workflow stopped instead of ending: its
+/// session stays alive, awaiting intervention. The resume re-attaches
+/// the call's verdict and watch, takes the call's arguments as the
+/// fix's entry, and — no turn in flight — continues the session with
+/// the call's prompt: the entry request's data when the call carries
+/// it, a bare continuation otherwise. A turn still in flight is the
+/// stop's interruption still settling; the turn's end prompts the
+/// continuation.
+///
+/// `Ok` carries the repository of the fix the call now watches, for
+/// the announced call's binding. `Err` hands the request back, and a
+/// fresh fix opens for it.
+async fn resume_fix(
+    state: &mut State,
+    cwd: &Directory,
+    repo: &Directory,
+    entry: Option<&workflow::CommitFixRequest>,
+    request: CommitFixRequest,
+    presentation: &Presentation<'_>,
+) -> Result<Directory, CommitFixRequest> {
+    let stopped = |fix: &Fix<Ongoing>| !fix.task_capable && fix.verdict.is_none();
+    if !state.running_fixes.get(repo).is_some_and(stopped) {
+        return Err(request);
+    }
+    let Some(fix) = state.running_fixes.get_mut(repo) else {
+        return Err(request);
+    };
+    fix.entry = request.input();
+    fix.task_capable = request.task_capable;
+    fix.verdict = Some(request.verdict);
+    fix.cancelled = Some(request.cancelled);
+    let session = fix.session.clone();
+    let workflow_name = fix.phase.0.definition().name().to_string();
+    if fix.turn.is_some() {
+        // The stop's interruption is still settling: the cancelled
+        // turn's outcome prompts the continuation.
+        return Ok(repo.clone());
+    }
+    fix.resume_owed = false;
+    let text = match entry {
+        Some(entry) => Workflow::<CommitFix, Running>::resume_prompt(entry).into_inner(),
+        // The continuation carries no entry data: the session's
+        // history holds the task and the progress.
+        None => workflow::continuation_prompt().into_inner(),
+    };
+    let _ = presentation
+        .reports
+        .send(TurnReport::Started {
+            session: session.id().clone(),
+            workflow: workflow_name,
+            repo: Some(RepoPath::relative_to(repo.as_path(), cwd.as_path())),
+            model: session.model(),
+            prompt: text.clone(),
+            system_prompt: None,
+        })
+        .await;
+    let turn = spawn_turn(
+        &session,
+        Prompt(text),
+        session.id().clone(),
+        presentation.turns,
+    );
+    if let Some(fix) = state.running_fixes.get_mut(repo) {
+        fix.turn = Some(turn);
+    }
+    Ok(repo.clone())
+}
+
+/// The stopped fix a continuation continues: the only one in flight,
+/// when exactly one runs stopped. Several can have stopped — one per
+/// repository — and a bare continuation cannot pick among them.
+fn continuable_fix(state: &State) -> Result<Directory, Vec<Directory>> {
+    let stopped: Vec<Directory> = state
+        .running_fixes
+        .iter()
+        .filter(|(_, fix)| !fix.task_capable && fix.verdict.is_none())
+        .map(|(repo, _)| repo.clone())
+        .collect();
+    match stopped.as_slice() {
+        [repo] => Ok(repo.clone()),
+        [] => Err(Vec::new()),
+        repos => Err(repos.to_vec()),
+    }
 }
 
 /// Opens an explore session for `request`, returning it on success.
@@ -1586,6 +2398,7 @@ async fn open_explore(
         explore_event_rx,
         presentation.view.clone(),
         presentation.tool_facts.clone(),
+        None,
     );
     let explore_client = Arc::new(
         match Client::new(explore.command.as_str())
@@ -1708,17 +2521,108 @@ async fn open_explore(
     // the verdict is answered when the exploration completes, in the
     // explore-turn handler.
     Some(Exploration {
+        entry: request.input(),
         client: explore_client,
         session,
         id: exploration_id,
         directory,
         verdict: Some(request.verdict),
+        cancelled: Some(request.cancelled),
+        task_capable: request.task_capable,
+        resume_owed: false,
         turn: Some(turn),
         explore_server,
         fs_read_server,
         question_server,
         phase: Exploring(started.run()),
     })
+}
+
+/// Resumes a stopped exploration over the entry or continuation call,
+/// if there is one.
+///
+/// A stopped exploration is one whose blocking entry call died — a
+/// client without the tasks capability gave up on it, most commonly a
+/// tool-call timeout — so the workflow stopped instead of ending: its
+/// session stays alive, awaiting intervention. The resume picks the
+/// oldest stopped exploration — in the call's directory when the call
+/// names one, anywhere otherwise — re-attaches the call's verdict and
+/// watch, takes the call's arguments as the exploration's entry, and —
+/// no turn in flight — continues the session with the call's prompt:
+/// the entry request's data when the call carries it, a bare
+/// continuation otherwise. A turn still in flight is the stop's
+/// interruption still settling; the turn's end prompts the
+/// continuation.
+///
+/// `Ok` carries the exploration id the call now watches, for the
+/// announced call's binding. `Err` hands the request back, and a
+/// fresh exploration opens for it.
+async fn resume_explore(
+    state: &mut State,
+    cwd: &Directory,
+    directory: Option<&Directory>,
+    entry: Option<&workflow::ExploreRequest>,
+    request: OpenExploreRequest,
+    presentation: &Presentation<'_>,
+) -> Result<u64, OpenExploreRequest> {
+    // The oldest stopped exploration: the first one started is the
+    // first one owed its continuation.
+    let Some(id) = state
+        .running_explores
+        .iter()
+        .filter(|(_, exploration)| {
+            !exploration.task_capable
+                && exploration.verdict.is_none()
+                && directory.is_none_or(|named| &exploration.directory == named)
+        })
+        .map(|(id, _)| *id)
+        .min()
+    else {
+        return Err(request);
+    };
+    let Some(exploration) = state.running_explores.get_mut(&id) else {
+        return Err(request);
+    };
+    exploration.entry = request.input();
+    exploration.task_capable = request.task_capable;
+    exploration.verdict = Some(request.verdict);
+    exploration.cancelled = Some(request.cancelled);
+    let session = exploration.session.clone();
+    let workflow_name = exploration.phase.0.definition().name().to_string();
+    let shown = RepoPath::relative_to(exploration.directory.as_path(), cwd.as_path());
+    if exploration.turn.is_some() {
+        // The stop's interruption is still settling: the turn's end
+        // prompts the continuation.
+        return Ok(id);
+    }
+    exploration.resume_owed = false;
+    let text = match entry {
+        Some(entry) => Workflow::<Explore, Running>::resume_prompt(entry).into_inner(),
+        // The continuation carries no entry data: the session's
+        // history holds the task and the progress.
+        None => workflow::continuation_prompt().into_inner(),
+    };
+    let _ = presentation
+        .reports
+        .send(TurnReport::Started {
+            session: session.id().clone(),
+            workflow: workflow_name,
+            repo: Some(shown),
+            model: session.model(),
+            prompt: text.clone(),
+            system_prompt: None,
+        })
+        .await;
+    let turn = spawn_turn(
+        &session,
+        Prompt(text),
+        session.id().clone(),
+        presentation.turns,
+    );
+    if let Some(exploration) = state.running_explores.get_mut(&id) {
+        exploration.turn = Some(turn);
+    }
+    Ok(id)
 }
 
 /// Opens an implement session for `request`, returning it on success.
@@ -1907,6 +2811,7 @@ async fn open_implement(
         implement_event_rx,
         presentation.view.clone(),
         presentation.tool_facts.clone(),
+        None,
     );
     let implement_client = Arc::new(
         match Client::new(implement.command.as_str())
@@ -2012,11 +2917,15 @@ async fn open_implement(
     // implement-turn handler.
     let question_server = question.forward(session.id().clone(), presentation.view.clone());
     Some(Implementation {
+        entry: request.input(),
         client: implement_client,
         session,
         id: implementation_id,
         directory,
         verdict: Some(request.verdict),
+        cancelled: Some(request.cancelled),
+        task_capable: request.task_capable,
+        resume_owed: false,
         turn: Some(turn),
         implement_server,
         fs_read_server,
@@ -2025,6 +2934,93 @@ async fn open_implement(
         question_server,
         phase: Implementing(started.run()),
     })
+}
+
+/// Resumes a stopped implementation over the entry or continuation
+/// call, if there is one.
+///
+/// A stopped implementation is one whose blocking entry call died — a
+/// client without the tasks capability gave up on it, most commonly a
+/// tool-call timeout — so the workflow stopped instead of ending: its
+/// session stays alive, awaiting intervention. The resume picks the
+/// oldest stopped implementation — in the call's directory when the
+/// call names one, anywhere otherwise — re-attaches the call's verdict
+/// and watch, takes the call's arguments as the implementation's
+/// entry, and — no turn in flight — continues the session with the
+/// call's prompt: the entry request's data when the call carries it, a
+/// bare continuation otherwise. A turn still in flight is the stop's
+/// interruption still settling; the turn's end prompts the
+/// continuation.
+///
+/// `Ok` carries the implementation id the call now watches, for the
+/// announced call's binding. `Err` hands the request back, and a
+/// fresh implementation opens for it.
+async fn resume_implement(
+    state: &mut State,
+    cwd: &Directory,
+    directory: Option<&Directory>,
+    entry: Option<&workflow::ImplementRequest>,
+    request: OpenImplementRequest,
+    presentation: &Presentation<'_>,
+) -> Result<u64, OpenImplementRequest> {
+    // The oldest stopped implementation: the first one started is the
+    // first one owed its continuation.
+    let Some(id) = state
+        .running_implements
+        .iter()
+        .filter(|(_, implementation)| {
+            !implementation.task_capable
+                && implementation.verdict.is_none()
+                && directory.is_none_or(|named| &implementation.directory == named)
+        })
+        .map(|(id, _)| *id)
+        .min()
+    else {
+        return Err(request);
+    };
+    let Some(implementation) = state.running_implements.get_mut(&id) else {
+        return Err(request);
+    };
+    implementation.entry = request.input();
+    implementation.task_capable = request.task_capable;
+    implementation.verdict = Some(request.verdict);
+    implementation.cancelled = Some(request.cancelled);
+    let session = implementation.session.clone();
+    let workflow_name = implementation.phase.0.definition().name().to_string();
+    let shown = RepoPath::relative_to(implementation.directory.as_path(), cwd.as_path());
+    if implementation.turn.is_some() {
+        // The stop's interruption is still settling: the turn's end
+        // prompts the continuation.
+        return Ok(id);
+    }
+    implementation.resume_owed = false;
+    let text = match entry {
+        Some(entry) => Workflow::<Implement, Running>::resume_prompt(entry).into_inner(),
+        // The continuation carries no entry data: the session's
+        // history holds the task and the progress.
+        None => workflow::continuation_prompt().into_inner(),
+    };
+    let _ = presentation
+        .reports
+        .send(TurnReport::Started {
+            session: session.id().clone(),
+            workflow: workflow_name,
+            repo: Some(shown),
+            model: session.model(),
+            prompt: text.clone(),
+            system_prompt: None,
+        })
+        .await;
+    let turn = spawn_turn(
+        &session,
+        Prompt(text),
+        session.id().clone(),
+        presentation.turns,
+    );
+    if let Some(implementation) = state.running_implements.get_mut(&id) {
+        implementation.turn = Some(turn);
+    }
+    Ok(id)
 }
 
 /// Opens a verify session for `request`, returning it on success.
@@ -2201,6 +3197,7 @@ async fn open_verify(
         verify_event_rx,
         presentation.view.clone(),
         presentation.tool_facts.clone(),
+        None,
     );
     let verify_client = Arc::new(
         match Client::new(verify.command.as_str())
@@ -2307,11 +3304,15 @@ async fn open_verify(
     // verify-turn handler.
     let question_server = question.forward(session.id().clone(), presentation.view.clone());
     Some(Verification {
+        entry: request.input(),
         client: verify_client,
         session,
         id: verification_id,
         directory,
         verdict: Some(request.verdict),
+        cancelled: Some(request.cancelled),
+        task_capable: request.task_capable,
+        resume_owed: false,
         turn: Some(turn),
         verify_server,
         fs_read_server,
@@ -2319,6 +3320,93 @@ async fn open_verify(
         question_server,
         phase: Verifying(started.run()),
     })
+}
+
+/// Resumes a stopped verification over the entry or continuation
+/// call, if there is one.
+///
+/// A stopped verification is one whose blocking entry call died — a
+/// client without the tasks capability gave up on it, most commonly a
+/// tool-call timeout — so the workflow stopped instead of ending: its
+/// session stays alive, awaiting intervention. The resume picks the
+/// oldest stopped verification — in the call's directory when the
+/// call names one, anywhere otherwise — re-attaches the call's verdict
+/// and watch, takes the call's arguments as the verification's entry,
+/// and — no turn in flight — continues the session with the call's
+/// prompt: the entry request's data when the call carries it, a bare
+/// continuation otherwise. A turn still in flight is the stop's
+/// interruption still settling; the turn's end prompts the
+/// continuation.
+///
+/// `Ok` carries the verification id the call now watches, for the
+/// announced call's binding. `Err` hands the request back, and a
+/// fresh verification opens for it.
+async fn resume_verify(
+    state: &mut State,
+    cwd: &Directory,
+    directory: Option<&Directory>,
+    entry: Option<&workflow::VerifyRequest>,
+    request: OpenVerifyRequest,
+    presentation: &Presentation<'_>,
+) -> Result<u64, OpenVerifyRequest> {
+    // The oldest stopped verification: the first one started is the
+    // first one owed its continuation.
+    let Some(id) = state
+        .running_verifies
+        .iter()
+        .filter(|(_, verification)| {
+            !verification.task_capable
+                && verification.verdict.is_none()
+                && directory.is_none_or(|named| &verification.directory == named)
+        })
+        .map(|(id, _)| *id)
+        .min()
+    else {
+        return Err(request);
+    };
+    let Some(verification) = state.running_verifies.get_mut(&id) else {
+        return Err(request);
+    };
+    verification.entry = request.input();
+    verification.task_capable = request.task_capable;
+    verification.verdict = Some(request.verdict);
+    verification.cancelled = Some(request.cancelled);
+    let session = verification.session.clone();
+    let workflow_name = verification.phase.0.definition().name().to_string();
+    let shown = RepoPath::relative_to(verification.directory.as_path(), cwd.as_path());
+    if verification.turn.is_some() {
+        // The stop's interruption is still settling: the turn's end
+        // prompts the continuation.
+        return Ok(id);
+    }
+    verification.resume_owed = false;
+    let text = match entry {
+        Some(entry) => Workflow::<Verify, Running>::resume_prompt(entry).into_inner(),
+        // The continuation carries no entry data: the session's
+        // history holds the task and the progress.
+        None => workflow::continuation_prompt().into_inner(),
+    };
+    let _ = presentation
+        .reports
+        .send(TurnReport::Started {
+            session: session.id().clone(),
+            workflow: workflow_name,
+            repo: Some(shown),
+            model: session.model(),
+            prompt: text.clone(),
+            system_prompt: None,
+        })
+        .await;
+    let turn = spawn_turn(
+        &session,
+        Prompt(text),
+        session.id().clone(),
+        presentation.turns,
+    );
+    if let Some(verification) = state.running_verifies.get_mut(&id) {
+        verification.turn = Some(turn);
+    }
+    Ok(id)
 }
 
 /// Opens a review session for `request`, returning it on success.
@@ -2453,6 +3541,7 @@ async fn open_review(
         review_event_rx,
         presentation.view.clone(),
         presentation.tool_facts.clone(),
+        None,
     );
     let review_client = Arc::new(
         match Client::new(review.command.as_str())
@@ -2573,17 +3662,107 @@ async fn open_review(
     // review-turn handler.
     let question_server = question.forward(session.id().clone(), presentation.view.clone());
     Some(SpecReview {
+        entry: request.input(),
         client: review_client,
         session,
         id: review_id,
         directory,
         verdict: Some(request.verdict),
+        cancelled: Some(request.cancelled),
+        task_capable: request.task_capable,
+        resume_owed: false,
         turn: Some(turn),
         review_server,
         fs_read_server,
         question_server,
         phase: Reviewing(started.run()),
     })
+}
+
+/// Resumes a stopped review over the entry or continuation call, if
+/// there is one.
+///
+/// A stopped review is one whose blocking entry call died — a client
+/// without the tasks capability gave up on it, most commonly a
+/// tool-call timeout — so the workflow stopped instead of ending: its
+/// session stays alive, awaiting intervention. The resume picks the
+/// oldest stopped review — in the call's directory when the call
+/// names one, anywhere otherwise — re-attaches the call's verdict and
+/// watch, takes the call's arguments as the review's entry, and — no
+/// turn in flight — continues the session with the call's prompt: the
+/// entry request's data when the call carries it, a bare continuation
+/// otherwise. A turn still in flight is the stop's interruption still
+/// settling; the turn's end prompts the continuation.
+///
+/// `Ok` carries the review id the call now watches, for the announced
+/// call's binding. `Err` hands the request back, and a fresh review
+/// opens for it.
+async fn resume_review(
+    state: &mut State,
+    cwd: &Directory,
+    directory: Option<&Directory>,
+    entry: Option<&workflow::ReviewRequest>,
+    request: OpenReviewRequest,
+    presentation: &Presentation<'_>,
+) -> Result<u64, OpenReviewRequest> {
+    // The oldest stopped review: the first one started is the first
+    // one owed its continuation.
+    let Some(id) = state
+        .running_reviews
+        .iter()
+        .filter(|(_, review)| {
+            !review.task_capable
+                && review.verdict.is_none()
+                && directory.is_none_or(|named| &review.directory == named)
+        })
+        .map(|(id, _)| *id)
+        .min()
+    else {
+        return Err(request);
+    };
+    let Some(review) = state.running_reviews.get_mut(&id) else {
+        return Err(request);
+    };
+    review.entry = request.input();
+    review.task_capable = request.task_capable;
+    review.verdict = Some(request.verdict);
+    review.cancelled = Some(request.cancelled);
+    let session = review.session.clone();
+    let workflow_name = review.phase.0.definition().name().to_string();
+    let shown = RepoPath::relative_to(review.directory.as_path(), cwd.as_path());
+    if review.turn.is_some() {
+        // The stop's interruption is still settling: the turn's end
+        // prompts the continuation.
+        return Ok(id);
+    }
+    review.resume_owed = false;
+    let text = match entry {
+        Some(entry) => Workflow::<Review, Running>::resume_prompt(entry).into_inner(),
+        // The continuation carries no entry data: the session's
+        // history holds the task and the progress.
+        None => workflow::continuation_prompt().into_inner(),
+    };
+    let _ = presentation
+        .reports
+        .send(TurnReport::Started {
+            session: session.id().clone(),
+            workflow: workflow_name,
+            repo: Some(shown),
+            model: session.model(),
+            prompt: text.clone(),
+            system_prompt: None,
+        })
+        .await;
+    let turn = spawn_turn(
+        &session,
+        Prompt(text),
+        session.id().clone(),
+        presentation.turns,
+    );
+    if let Some(review) = state.running_reviews.get_mut(&id) {
+        review.turn = Some(turn);
+    }
+    Ok(id)
 }
 
 /// Opens a specify session for `request`, returning it on success.
@@ -2698,6 +3877,7 @@ async fn open_specify(
         specify_event_rx,
         presentation.view.clone(),
         presentation.tool_facts.clone(),
+        None,
     );
     let specify_client = Arc::new(
         match Client::new(specify.command.as_str())
@@ -2813,16 +3993,105 @@ async fn open_specify(
     // specify-turn handler.
     let question_server = question.forward(session.id().clone(), presentation.view.clone());
     Some(Specification {
+        entry: request.input(),
         client: specify_client,
         session,
         id: specification_id,
         directory,
         verdict: Some(request.verdict),
+        cancelled: Some(request.cancelled),
+        task_capable: request.task_capable,
+        resume_owed: false,
         turn: Some(turn),
         specify_server,
         question_server,
         phase: Specifying(started.run()),
     })
+}
+
+/// Resumes a stopped specification over the entry or continuation
+/// call, if there is one.
+///
+/// A stopped specification is one whose blocking entry call died — a
+/// client without the tasks capability gave up on it, most commonly a
+/// tool-call timeout — so the workflow stopped instead of ending: its
+/// session stays alive, awaiting intervention. The resume picks the
+/// oldest stopped specification — in the call's directory when the
+/// call names one, anywhere otherwise — re-attaches the call's verdict
+/// and watch, takes the call's arguments as the specification's
+/// entry, and — no turn in flight — continues the session with the
+/// call's prompt: the entry request's data when the call carries it, a
+/// bare continuation otherwise. A turn still in flight is the stop's
+/// interruption still settling; the turn's end prompts the
+/// continuation.
+///
+/// `Ok` carries the specification id the call now watches, for the
+/// announced call's binding. `Err` hands the request back, and a
+/// fresh specification opens for it.
+async fn resume_specify(
+    state: &mut State,
+    cwd: &Directory,
+    directory: Option<&Directory>,
+    entry: Option<&workflow::SpecifyRequest>,
+    request: OpenSpecifyRequest,
+    presentation: &Presentation<'_>,
+) -> Result<u64, OpenSpecifyRequest> {
+    let Some(id) = state
+        .running_specifies
+        .iter()
+        .filter(|(_, specification)| {
+            !specification.task_capable
+                && specification.verdict.is_none()
+                && directory.is_none_or(|named| &specification.directory == named)
+        })
+        .map(|(id, _)| *id)
+        .min()
+    else {
+        return Err(request);
+    };
+    let Some(specification) = state.running_specifies.get_mut(&id) else {
+        return Err(request);
+    };
+    specification.entry = request.input();
+    specification.task_capable = request.task_capable;
+    specification.verdict = Some(request.verdict);
+    specification.cancelled = Some(request.cancelled);
+    let session = specification.session.clone();
+    let workflow_name = specification.phase.0.definition().name().to_string();
+    let shown = RepoPath::relative_to(specification.directory.as_path(), cwd.as_path());
+    if specification.turn.is_some() {
+        // The stop's interruption is still settling: the turn's end
+        // prompts the continuation.
+        return Ok(id);
+    }
+    specification.resume_owed = false;
+    let text = match entry {
+        Some(entry) => Workflow::<Specify, Running>::resume_prompt(entry).into_inner(),
+        // The continuation carries no entry data: the session's
+        // history holds the task and the progress.
+        None => workflow::continuation_prompt().into_inner(),
+    };
+    let _ = presentation
+        .reports
+        .send(TurnReport::Started {
+            session: session.id().clone(),
+            workflow: workflow_name,
+            repo: Some(shown),
+            model: session.model(),
+            prompt: text.clone(),
+            system_prompt: None,
+        })
+        .await;
+    let turn = spawn_turn(
+        &session,
+        Prompt(text),
+        session.id().clone(),
+        presentation.turns,
+    );
+    if let Some(specification) = state.running_specifies.get_mut(&id) {
+        specification.turn = Some(turn);
+    }
+    Ok(id)
 }
 
 /// The presentation ends a fix session reports to and streams through.
@@ -2884,6 +4153,11 @@ fn start_main_turn(
     let completion_text = drive.completion_text();
     let notice = match text {
         Some(text) => {
+            // The turn's generation: the tag the workflow-entry tool
+            // calls announced during this turn carry, so a cancelled
+            // turn sweeps only the calls it carried. The id space is
+            // the run's lifetime: it wraps long before a run ends.
+            state.main_turn_generation = state.main_turn_generation.wrapping_add(1);
             // Without the capability the contract travels with the
             // data: the system prompt opens the first prompt.
             let text = carry_system_prompt(&state.system_prompt, first, text);
@@ -3023,6 +4297,20 @@ struct State {
     /// index the runner routes by session id with, kept in step with
     /// the two maps of specifications.
     specify_sessions: HashMap<SessionId, u64>,
+    /// The workflow-entry tool calls the main session announced,
+    /// pending their binding to the workflow they started: call id ->
+    /// entry tool, the arguments the call was announced with if the
+    /// agent reported them, and the main turn's generation the
+    /// announcement happened in.
+    entry_calls: HashMap<String, (Tool, Option<serde_json::Value>, u64)>,
+    /// The entry tool calls bound to the workflow they started:
+    /// call id -> the workflow a dead call abandons, and the main
+    /// turn's generation the call was announced in.
+    bound_calls: HashMap<String, (Cancel, u64)>,
+    /// The generation of the main session's turn in flight, or of the
+    /// last one: the tag entry tool calls carry, so a cancelled main
+    /// turn sweeps only the calls it carried.
+    main_turn_generation: u64,
     /// The id the next exploration receives.
     next_exploration_id: u64,
     /// The id the next implementation receives.
@@ -3039,6 +4327,16 @@ impl State {
     /// Whether no fix session is in flight.
     fn fixes_settled(&self) -> bool {
         self.running_fixes.is_empty() && self.finished_fixes.is_empty()
+    }
+
+    /// Whether fix work is in flight: a fix has a turn running, or a
+    /// fix reached its finite state and waits for its turn's end. A
+    /// stopped fix — its blocking entry call died, and it awaits the
+    /// entry call that resumes it — holds no work, so a main prompt
+    /// may go out while one exists; the run still owes the fix, so
+    /// [`State::fixes_settled`] keeps counting it.
+    fn fixes_busy(&self) -> bool {
+        !self.finished_fixes.is_empty() || self.running_fixes.values().any(|fix| fix.turn.is_some())
     }
 
     /// Whether no exploration is in flight.
@@ -3064,6 +4362,7 @@ impl State {
     fn take_finished(&mut self, repo: &Directory) -> Option<Fix<Terminal>> {
         let fix = self.finished_fixes.remove(repo)?;
         self.fix_sessions.remove(fix.session.id());
+        self.release_bound(&Cancel::Fix(repo.clone()));
         Some(fix)
     }
 
@@ -3086,6 +4385,7 @@ impl State {
     fn take_explore_finished(&mut self, id: &u64) -> Option<Exploration<ExploredTerminal>> {
         let exploration = self.finished_explores.remove(id)?;
         self.explore_sessions.remove(exploration.session.id());
+        self.release_bound(&Cancel::Explore(*id));
         Some(exploration)
     }
 
@@ -3117,6 +4417,7 @@ impl State {
     fn take_implement_finished(&mut self, id: &u64) -> Option<Implementation<ImplementedTerminal>> {
         let implementation = self.finished_implements.remove(id)?;
         self.implement_sessions.remove(implementation.session.id());
+        self.release_bound(&Cancel::Implement(*id));
         Some(implementation)
     }
 
@@ -3146,6 +4447,7 @@ impl State {
     fn take_verify_finished(&mut self, id: &u64) -> Option<Verification<VerifiedTerminal>> {
         let verification = self.finished_verifies.remove(id)?;
         self.verify_sessions.remove(verification.session.id());
+        self.release_bound(&Cancel::Verify(*id));
         Some(verification)
     }
 
@@ -3173,6 +4475,7 @@ impl State {
     fn take_review_finished(&mut self, id: &u64) -> Option<SpecReview<ReviewedTerminal>> {
         let review = self.finished_reviews.remove(id)?;
         self.review_sessions.remove(review.session.id());
+        self.release_bound(&Cancel::Review(*id));
         Some(review)
     }
 
@@ -3204,7 +4507,208 @@ impl State {
     fn take_specify_finished(&mut self, id: &u64) -> Option<Specification<SpecifiedTerminal>> {
         let specification = self.finished_specifies.remove(id)?;
         self.specify_sessions.remove(specification.session.id());
+        self.release_bound(&Cancel::Specify(*id));
         Some(specification)
+    }
+
+    /// Records a workflow-entry tool call the main session announced
+    /// and binds it to the workflow it started, when one can be told
+    /// apart: the running workflow of the tool's kind whose arguments
+    /// match the announcement's, else — when only one is unbound —
+    /// that one. A call whose workflow has not started yet waits in
+    /// `entry_calls` for the entry request to bind it.
+    fn announce_entry_call(
+        &mut self,
+        call: String,
+        tool: Tool,
+        input: Option<serde_json::Value>,
+        generation: u64,
+    ) {
+        if self.bound_calls.contains_key(&call) {
+            // The call is bound already: a re-announcement carries no
+            // new information, and must not shadow another workflow's
+            // binding.
+            return;
+        }
+        if let Some(target) = self.match_unbound_running(&tool, input.as_ref()) {
+            self.bound_calls.insert(call, (target, generation));
+            return;
+        }
+        self.entry_calls.insert(call, (tool, input, generation));
+    }
+
+    /// The running workflow of `tool`'s kind whose entry call is still
+    /// unbound: the one whose fingerprint matches `input`, or — when
+    /// `input` tells nothing apart and only one is unbound — that one.
+    fn match_unbound_running(
+        &self,
+        tool: &Tool,
+        input: Option<&serde_json::Value>,
+    ) -> Option<Cancel> {
+        let unbound: Vec<(Cancel, &serde_json::Value)> = match tool.name() {
+            commit_fix_open::COMMIT_FIX_TOOL => self
+                .running_fixes
+                .iter()
+                .filter(|(repo, _)| self.is_unbound(&Cancel::Fix((*repo).clone())))
+                .map(|(repo, fix)| (Cancel::Fix(repo.clone()), &fix.entry))
+                .collect(),
+            explore_open::EXPLORE_TOOL => self
+                .running_explores
+                .iter()
+                .filter(|(id, _)| self.is_unbound(&Cancel::Explore(**id)))
+                .map(|(id, exploration)| (Cancel::Explore(*id), &exploration.entry))
+                .collect(),
+            implement_open::IMPLEMENT_TOOL => self
+                .running_implements
+                .iter()
+                .filter(|(id, _)| self.is_unbound(&Cancel::Implement(**id)))
+                .map(|(id, implementation)| (Cancel::Implement(*id), &implementation.entry))
+                .collect(),
+            verify_open::VERIFY_TOOL => self
+                .running_verifies
+                .iter()
+                .filter(|(id, _)| self.is_unbound(&Cancel::Verify(**id)))
+                .map(|(id, verification)| (Cancel::Verify(*id), &verification.entry))
+                .collect(),
+            review_open::REVIEW_TOOL => self
+                .running_reviews
+                .iter()
+                .filter(|(id, _)| self.is_unbound(&Cancel::Review(**id)))
+                .map(|(id, review)| (Cancel::Review(*id), &review.entry))
+                .collect(),
+            specify_open::SPECIFY_TOOL => self
+                .running_specifies
+                .iter()
+                .filter(|(id, _)| self.is_unbound(&Cancel::Specify(**id)))
+                .map(|(id, specification)| (Cancel::Specify(*id), &specification.entry))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if unbound.len() == 1 {
+            return unbound.into_iter().next().map(|(target, _)| target);
+        }
+        let input = input?;
+        let mut matching = unbound
+            .into_iter()
+            .filter(|(_, fingerprint)| entry_input_matches(input, fingerprint));
+        let (target, _) = matching.next()?;
+        matching.next().is_none().then_some(target)
+    }
+
+    /// Whether no entry tool call is bound to the workflow `target`.
+    fn is_unbound(&self, target: &Cancel) -> bool {
+        !self.bound_calls.values().any(|(bound, _)| bound == target)
+    }
+
+    /// Binds the announced entry call to the workflow `target` it
+    /// started: the call whose arguments match the fingerprint, else —
+    /// when only one call of the tool's kind is announced — that one.
+    /// A call the request outran binds when its announcement arrives.
+    fn bind_entry_call(&mut self, tool: &Tool, fingerprint: &serde_json::Value, target: Cancel) {
+        let candidates: Vec<(String, u64)> = self
+            .entry_calls
+            .iter()
+            .filter(|(_, (call_tool, _, _))| call_tool == tool)
+            .map(|(call, (_, _, generation))| (call.clone(), *generation))
+            .collect();
+        if candidates.len() > 1 {
+            // Several candidates: only an argument match tells the
+            // workflow's call apart.
+            let mut matching: Vec<(String, u64)> = candidates
+                .into_iter()
+                .filter(|(call, _)| {
+                    self.entry_calls.get(call).is_some_and(|(_, input, _)| {
+                        input
+                            .as_ref()
+                            .is_some_and(|input| entry_input_matches(input, fingerprint))
+                    })
+                })
+                .collect();
+            let Some(candidate) = matching.pop() else {
+                return;
+            };
+            if !matching.is_empty() {
+                return;
+            }
+            self.bind(candidate, target);
+            return;
+        }
+        if let Some(candidate) = candidates.into_iter().next() {
+            self.bind(candidate, target);
+        }
+    }
+
+    /// Moves the announced call into the binding of `target`.
+    fn bind(&mut self, candidate: (String, u64), target: Cancel) {
+        self.entry_calls.remove(&candidate.0);
+        self.bound_calls.insert(candidate.0, (target, candidate.1));
+    }
+
+    /// Releases the binding of the workflows that reached their finite
+    /// state: their entry call is of no interest anymore, whatever the
+    /// agent reports about it.
+    fn release_bound(&mut self, target: &Cancel) {
+        self.bound_calls.retain(|_, (bound, _)| bound != target);
+    }
+
+    /// The running workflow the entry tool call `call` was bound to.
+    fn cancel_target_of_call(&self, call: &str) -> Option<Cancel> {
+        self.bound_calls
+            .get(call)
+            .map(|(target, _)| target.clone())
+            .filter(|target| self.is_running(target))
+    }
+
+    /// The running workflows whose entry calls were announced in the
+    /// main turn's `generation`: what a cancelled turn orphans.
+    fn cancel_targets_of_generation(&self, generation: u64) -> Vec<Cancel> {
+        self.bound_calls
+            .values()
+            .filter(|(target, bound_generation)| {
+                *bound_generation == generation && self.is_running(target)
+            })
+            .map(|(target, _)| target.clone())
+            .collect()
+    }
+
+    /// Whether the workflow `target` is still running.
+    fn is_running(&self, target: &Cancel) -> bool {
+        match target {
+            Cancel::Fix(repo) => self.running_fixes.contains_key(repo),
+            Cancel::Explore(id) => self.running_explores.contains_key(id),
+            Cancel::Implement(id) => self.running_implements.contains_key(id),
+            Cancel::Verify(id) => self.running_verifies.contains_key(id),
+            Cancel::Review(id) => self.running_reviews.contains_key(id),
+            Cancel::Specify(id) => self.running_specifies.contains_key(id),
+        }
+    }
+
+    /// Whether the running workflow `target`'s entry call declared the
+    /// tasks extension capability; `None` when it is not running.
+    fn task_capable(&self, target: &Cancel) -> Option<bool> {
+        match target {
+            Cancel::Fix(repo) => self.running_fixes.get(repo).map(|fix| fix.task_capable),
+            Cancel::Explore(id) => self
+                .running_explores
+                .get(id)
+                .map(|exploration| exploration.task_capable),
+            Cancel::Implement(id) => self
+                .running_implements
+                .get(id)
+                .map(|implementation| implementation.task_capable),
+            Cancel::Verify(id) => self
+                .running_verifies
+                .get(id)
+                .map(|verification| verification.task_capable),
+            Cancel::Review(id) => self
+                .running_reviews
+                .get(id)
+                .map(|review| review.task_capable),
+            Cancel::Specify(id) => self
+                .running_specifies
+                .get(id)
+                .map(|specification| specification.task_capable),
+        }
     }
 }
 
@@ -3614,8 +5118,35 @@ struct Fix<Phase> {
     /// in flight, and the routing key of its git tools' facts.
     repo: Directory,
     /// The entry request's verdict channel, answered once the workflow
-    /// reaches its finite state. `None` once answered.
+    /// reaches its finite state. `None` once answered, and once the
+    /// workflow stopped for its dead blocking entry call — nobody is
+    /// listening anymore; the entry call that resumes it brings a new
+    /// one.
     verdict: Option<oneshot::Sender<CommitFixVerdict>>,
+    /// The entry call's watch: fires once the call's client cancelled
+    /// the workflow — the workflow is abandoned and its session
+    /// stopped — and closes without a signal when the call ends any
+    /// other way. `None` while no call watches: after the workflow's
+    /// verdict was answered, and after a client without the task
+    /// capability gave up on its blocking call and the workflow
+    /// stopped, waiting for the entry call that resumes it.
+    cancelled: Option<oneshot::Receiver<()>>,
+    /// Whether the entry call's client declared the tasks extension
+    /// capability. A client without it runs the entry call as a
+    /// blocking fallback, so the call's end — a client timeout, a
+    /// give-up — is not a cancel of the work: the fix stops and waits
+    /// for the entry call that resumes it with a new prompt.
+    task_capable: bool,
+    /// Set when the workflow stopped because its blocking entry call
+    /// died: the stop's turn interruption is still in flight, and the
+    /// turn's end prompts the session's continuation.
+    resume_owed: bool,
+    /// The entry tool's arguments the request carried: the
+    /// fingerprint the announced tool call is bound to the workflow
+    /// with, so the call's death settles the workflow it started: a
+    /// task-capable client's dead call abandons it, a blocking
+    /// client's dead call stops it for its resume.
+    entry: serde_json::Value,
     /// The fix session's turn, while one is in flight. The session
     /// lives across turns until the completion tool ends it, so the
     /// slot parks between turns.
@@ -3677,6 +5208,10 @@ impl<From> Fix<From> {
             session: self.session,
             repo: self.repo,
             verdict: self.verdict,
+            cancelled: self.cancelled,
+            task_capable: self.task_capable,
+            resume_owed: self.resume_owed,
+            entry: self.entry,
             turn: self.turn,
             git_server: self.git_server,
             fs_read_server: self.fs_read_server,
@@ -3731,6 +5266,10 @@ impl Fix<Ongoing> {
             session,
             repo,
             verdict,
+            cancelled,
+            task_capable,
+            resume_owed,
+            entry,
             turn,
             git_server,
             fs_read_server,
@@ -3747,6 +5286,10 @@ impl Fix<Ongoing> {
                     session,
                     repo,
                     verdict,
+                    cancelled,
+                    task_capable,
+                    resume_owed,
+                    entry,
                     turn,
                     git_server,
                     fs_read_server,
@@ -3761,6 +5304,10 @@ impl Fix<Ongoing> {
                 session,
                 repo,
                 verdict,
+                cancelled,
+                task_capable,
+                resume_owed,
+                entry,
                 turn,
                 git_server,
                 fs_read_server,
@@ -3836,8 +5383,35 @@ struct Exploration<Phase> {
     /// presentation.
     directory: Directory,
     /// The entry request's verdict channel, answered once the workflow
-    /// reaches its finite state. `None` once answered.
+    /// reaches its finite state. `None` once answered, and once the
+    /// workflow stopped for its dead blocking entry call — nobody is
+    /// listening anymore; the entry call that resumes it brings a new
+    /// one.
     verdict: Option<oneshot::Sender<ExploreVerdict>>,
+    /// The entry call's watch: fires once the call's client cancelled
+    /// the workflow — the workflow is abandoned and its session
+    /// stopped — and closes without a signal when the call ends any
+    /// other way. `None` while no call watches: after the workflow's
+    /// verdict was answered, and after a client without the task
+    /// capability gave up on its blocking call and the workflow
+    /// stopped, waiting for the entry call that resumes it.
+    cancelled: Option<oneshot::Receiver<()>>,
+    /// Whether the entry call's client declared the tasks extension
+    /// capability. A client without it runs the entry call as a
+    /// blocking fallback, so the call's end — a client timeout, a
+    /// give-up — is not a cancel of the work: the exploration stops
+    /// and waits for the entry call that resumes it with a new prompt.
+    task_capable: bool,
+    /// Set when the workflow stopped because its blocking entry call
+    /// died: the stop's turn interruption is still in flight, and the
+    /// turn's end prompts the session's continuation.
+    resume_owed: bool,
+    /// The entry tool's arguments the request carried: the
+    /// fingerprint the announced tool call is bound to the workflow
+    /// with, so the call's death settles the workflow it started: a
+    /// task-capable client's dead call abandons it, a blocking
+    /// client's dead call stops it for its resume.
+    entry: serde_json::Value,
     /// The explore session's turn, while one is in flight. The session
     /// lives across turns until the completion tool ends it, so the
     /// slot parks between turns.
@@ -3892,6 +5466,10 @@ impl<From> Exploration<From> {
             id: self.id,
             directory: self.directory,
             verdict: self.verdict,
+            cancelled: self.cancelled,
+            task_capable: self.task_capable,
+            resume_owed: self.resume_owed,
+            entry: self.entry,
             turn: self.turn,
             explore_server: self.explore_server,
             fs_read_server: self.fs_read_server,
@@ -3948,6 +5526,10 @@ impl Exploration<Exploring> {
             id,
             directory,
             verdict,
+            cancelled,
+            task_capable,
+            resume_owed,
+            entry,
             turn,
             explore_server,
             fs_read_server,
@@ -3964,6 +5546,10 @@ impl Exploration<Exploring> {
                     id,
                     directory,
                     verdict,
+                    cancelled,
+                    task_capable,
+                    resume_owed,
+                    entry,
                     turn,
                     explore_server,
                     fs_read_server,
@@ -3977,6 +5563,10 @@ impl Exploration<Exploring> {
                 id,
                 directory,
                 verdict,
+                cancelled,
+                task_capable,
+                resume_owed,
+                entry,
                 turn,
                 explore_server,
                 fs_read_server,
@@ -4113,8 +5703,35 @@ struct Implementation<Phase> {
     /// The directory the task runs in, for logs and presentation.
     directory: Directory,
     /// The entry request's verdict channel, answered once the workflow
-    /// reaches its finite state. `None` once answered.
+    /// reaches its finite state. `None` once answered, and once the
+    /// workflow stopped for its dead blocking entry call — nobody is
+    /// listening anymore; the entry call that resumes it brings a new
+    /// one.
     verdict: Option<oneshot::Sender<ImplementVerdict>>,
+    /// The entry call's watch: fires once the call's client cancelled
+    /// the workflow — the workflow is abandoned and its session
+    /// stopped — and closes without a signal when the call ends any
+    /// other way. `None` while no call watches: after the workflow's
+    /// verdict was answered, and after a client without the task
+    /// capability gave up on its blocking call and the workflow
+    /// stopped, waiting for the entry call that resumes it.
+    cancelled: Option<oneshot::Receiver<()>>,
+    /// Whether the entry call's client declared the tasks extension
+    /// capability. A client without it runs the entry call as a
+    /// blocking fallback, so the call's end — a client timeout, a
+    /// give-up — is not a cancel of the work: the implementation stops
+    /// and waits for the entry call that resumes it with a new prompt.
+    task_capable: bool,
+    /// Set when the workflow stopped because its blocking entry call
+    /// died: the stop's turn interruption is still in flight, and the
+    /// turn's end prompts the session's continuation.
+    resume_owed: bool,
+    /// The entry tool's arguments the request carried: the
+    /// fingerprint the announced tool call is bound to the workflow
+    /// with, so the call's death settles the workflow it started: a
+    /// task-capable client's dead call abandons it, a blocking
+    /// client's dead call stops it for its resume.
+    entry: serde_json::Value,
     /// The implement session's turn, while one is in flight. The
     /// session lives across turns until the completion tool ends it,
     /// so the slot parks between turns.
@@ -4185,6 +5802,10 @@ impl<From> Implementation<From> {
             id: self.id,
             directory: self.directory,
             verdict: self.verdict,
+            cancelled: self.cancelled,
+            task_capable: self.task_capable,
+            resume_owed: self.resume_owed,
+            entry: self.entry,
             turn: self.turn,
             implement_server: self.implement_server,
             fs_read_server: self.fs_read_server,
@@ -4243,6 +5864,10 @@ impl Implementation<Implementing> {
             id,
             directory,
             verdict,
+            cancelled,
+            task_capable,
+            resume_owed,
+            entry,
             turn,
             implement_server,
             fs_read_server,
@@ -4261,6 +5886,10 @@ impl Implementation<Implementing> {
                     id,
                     directory,
                     verdict,
+                    cancelled,
+                    task_capable,
+                    resume_owed,
+                    entry,
                     turn,
                     implement_server,
                     fs_read_server,
@@ -4276,6 +5905,10 @@ impl Implementation<Implementing> {
                 id,
                 directory,
                 verdict,
+                cancelled,
+                task_capable,
+                resume_owed,
+                entry,
                 turn,
                 implement_server,
                 fs_read_server,
@@ -4381,8 +6014,35 @@ struct Verification<Phase> {
     /// The directory the review runs in, for logs and presentation.
     directory: Directory,
     /// The entry request's verdict channel, answered once the workflow
-    /// reaches its finite state. `None` once answered.
+    /// reaches its finite state. `None` once answered, and once the
+    /// workflow stopped for its dead blocking entry call — nobody is
+    /// listening anymore; the entry call that resumes it brings a new
+    /// one.
     verdict: Option<oneshot::Sender<VerifyVerdict>>,
+    /// The entry call's watch: fires once the call's client cancelled
+    /// the workflow — the workflow is abandoned and its session
+    /// stopped — and closes without a signal when the call ends any
+    /// other way. `None` while no call watches: after the workflow's
+    /// verdict was answered, and after a client without the task
+    /// capability gave up on its blocking call and the workflow
+    /// stopped, waiting for the entry call that resumes it.
+    cancelled: Option<oneshot::Receiver<()>>,
+    /// Whether the entry call's client declared the tasks extension
+    /// capability. A client without it runs the entry call as a
+    /// blocking fallback, so the call's end — a client timeout, a
+    /// give-up — is not a cancel of the work: the verification stops
+    /// and waits for the entry call that resumes it with a new prompt.
+    task_capable: bool,
+    /// Set when the workflow stopped because its blocking entry call
+    /// died: the stop's turn interruption is still in flight, and the
+    /// turn's end prompts the session's continuation.
+    resume_owed: bool,
+    /// The entry tool's arguments the request carried: the
+    /// fingerprint the announced tool call is bound to the workflow
+    /// with, so the call's death settles the workflow it started: a
+    /// task-capable client's dead call abandons it, a blocking
+    /// client's dead call stops it for its resume.
+    entry: serde_json::Value,
     /// The verify session's turn, while one is in flight. The session
     /// lives across turns until the completion tool ends it, so the
     /// slot parks between turns.
@@ -4454,6 +6114,10 @@ impl<From> Verification<From> {
             id: self.id,
             directory: self.directory,
             verdict: self.verdict,
+            cancelled: self.cancelled,
+            task_capable: self.task_capable,
+            resume_owed: self.resume_owed,
+            entry: self.entry,
             turn: self.turn,
             verify_server: self.verify_server,
             fs_read_server: self.fs_read_server,
@@ -4511,6 +6175,10 @@ impl Verification<Verifying> {
             id,
             directory,
             verdict,
+            cancelled,
+            task_capable,
+            resume_owed,
+            entry,
             turn,
             verify_server,
             fs_read_server,
@@ -4528,6 +6196,10 @@ impl Verification<Verifying> {
                     id,
                     directory,
                     verdict,
+                    cancelled,
+                    task_capable,
+                    resume_owed,
+                    entry,
                     turn,
                     verify_server,
                     fs_read_server,
@@ -4542,6 +6214,10 @@ impl Verification<Verifying> {
                 id,
                 directory,
                 verdict,
+                cancelled,
+                task_capable,
+                resume_owed,
+                entry,
                 turn,
                 verify_server,
                 fs_read_server,
@@ -4646,8 +6322,35 @@ struct SpecReview<Phase> {
     /// The directory the review runs in, for logs and presentation.
     directory: Directory,
     /// The entry request's verdict channel, answered once the workflow
-    /// reaches its finite state. `None` once answered.
+    /// reaches its finite state. `None` once answered, and once the
+    /// workflow stopped for its dead blocking entry call — nobody is
+    /// listening anymore; the entry call that resumes it brings a new
+    /// one.
     verdict: Option<oneshot::Sender<ReviewVerdict>>,
+    /// The entry call's watch: fires once the call's client cancelled
+    /// the workflow — the workflow is abandoned and its session
+    /// stopped — and closes without a signal when the call ends any
+    /// other way. `None` while no call watches: after the workflow's
+    /// verdict was answered, and after a client without the task
+    /// capability gave up on its blocking call and the workflow
+    /// stopped, waiting for the entry call that resumes it.
+    cancelled: Option<oneshot::Receiver<()>>,
+    /// Whether the entry call's client declared the tasks extension
+    /// capability. A client without it runs the entry call as a
+    /// blocking fallback, so the call's end — a client timeout, a
+    /// give-up — is not a cancel of the work: the review stops
+    /// and waits for the entry call that resumes it with a new prompt.
+    task_capable: bool,
+    /// Set when the workflow stopped because its blocking entry call
+    /// died: the stop's turn interruption is still in flight, and the
+    /// turn's end prompts the session's continuation.
+    resume_owed: bool,
+    /// The entry tool's arguments the request carried: the
+    /// fingerprint the announced tool call is bound to the workflow
+    /// with, so the call's death settles the workflow it started: a
+    /// task-capable client's dead call abandons it, a blocking
+    /// client's dead call stops it for its resume.
+    entry: serde_json::Value,
     /// The review session's turn, while one is in flight. The session
     /// lives across turns until the completion tool ends it, so the
     /// slot parks between turns.
@@ -4704,6 +6407,10 @@ impl<From> SpecReview<From> {
             id: self.id,
             directory: self.directory,
             verdict: self.verdict,
+            cancelled: self.cancelled,
+            task_capable: self.task_capable,
+            resume_owed: self.resume_owed,
+            entry: self.entry,
             turn: self.turn,
             review_server: self.review_server,
             fs_read_server: self.fs_read_server,
@@ -4760,6 +6467,10 @@ impl SpecReview<Reviewing> {
             id,
             directory,
             verdict,
+            cancelled,
+            task_capable,
+            resume_owed,
+            entry,
             turn,
             review_server,
             fs_read_server,
@@ -4776,6 +6487,10 @@ impl SpecReview<Reviewing> {
                     id,
                     directory,
                     verdict,
+                    cancelled,
+                    task_capable,
+                    resume_owed,
+                    entry,
                     turn,
                     review_server,
                     fs_read_server,
@@ -4789,6 +6504,10 @@ impl SpecReview<Reviewing> {
                 id,
                 directory,
                 verdict,
+                cancelled,
+                task_capable,
+                resume_owed,
+                entry,
                 turn,
                 review_server,
                 fs_read_server,
@@ -4894,8 +6613,35 @@ struct Specification<Phase> {
     /// presentation.
     directory: Directory,
     /// The entry request's verdict channel, answered once the workflow
-    /// reaches its finite state. `None` once answered.
+    /// reaches its finite state. `None` once answered, and once the
+    /// workflow stopped for its dead blocking entry call — nobody is
+    /// listening anymore; the entry call that resumes it brings a new
+    /// one.
     verdict: Option<oneshot::Sender<SpecifyVerdict>>,
+    /// The entry call's watch: fires once the call's client cancelled
+    /// the workflow — the workflow is abandoned and its session
+    /// stopped — and closes without a signal when the call ends any
+    /// other way. `None` while no call watches: after the workflow's
+    /// verdict was answered, and after a client without the task
+    /// capability gave up on its blocking call and the workflow
+    /// stopped, waiting for the entry call that resumes it.
+    cancelled: Option<oneshot::Receiver<()>>,
+    /// Whether the entry call's client declared the tasks extension
+    /// capability. A client without it runs the entry call as a
+    /// blocking fallback, so the call's end — a client timeout, a
+    /// give-up — is not a cancel of the work: the specification stops
+    /// and waits for the entry call that resumes it with a new prompt.
+    task_capable: bool,
+    /// Set when the workflow stopped because its blocking entry call
+    /// died: the stop's turn interruption is still in flight, and the
+    /// turn's end prompts the session's continuation.
+    resume_owed: bool,
+    /// The entry tool's arguments the request carried: the
+    /// fingerprint the announced tool call is bound to the workflow
+    /// with, so the call's death settles the workflow it started: a
+    /// task-capable client's dead call abandons it, a blocking
+    /// client's dead call stops it for its resume.
+    entry: serde_json::Value,
     /// The specify session's turn, while one is in flight. The
     /// session lives across turns until the completion tool ends it,
     /// so the slot parks between turns — the interview's rounds are
@@ -4946,6 +6692,10 @@ impl<From> Specification<From> {
             id: self.id,
             directory: self.directory,
             verdict: self.verdict,
+            cancelled: self.cancelled,
+            task_capable: self.task_capable,
+            resume_owed: self.resume_owed,
+            entry: self.entry,
             turn: self.turn,
             specify_server: self.specify_server,
             question_server: self.question_server,
@@ -5001,6 +6751,10 @@ impl Specification<Specifying> {
             id,
             directory,
             verdict,
+            cancelled,
+            task_capable,
+            resume_owed,
+            entry,
             turn,
             specify_server,
             question_server,
@@ -5016,6 +6770,10 @@ impl Specification<Specifying> {
                     id,
                     directory,
                     verdict,
+                    cancelled,
+                    task_capable,
+                    resume_owed,
+                    entry,
                     turn,
                     specify_server,
                     question_server,
@@ -5028,6 +6786,10 @@ impl Specification<Specifying> {
                 id,
                 directory,
                 verdict,
+                cancelled,
+                task_capable,
+                resume_owed,
+                entry,
                 turn,
                 specify_server,
                 question_server,
@@ -5133,6 +6895,9 @@ enum Control {
     SpecifyEntry(Option<OpenSpecifyRequest>),
     /// A finished specify tool, or the specify tools channel closed.
     SpecifyTool(Option<specify_tools::ToolFinished>),
+    /// A workflow-entry tool call's lifecycle event from the main
+    /// session, or the entry-call channel closed.
+    EntryCall(Option<EntryCall>),
     /// A tool event from the adapter, or the tool channel closed.
     Tool(Option<ToolEvent>),
     /// A session id whose running turn the user wants stopped, or the
@@ -5144,6 +6909,441 @@ enum Control {
     /// A user prompt, or the prompt channel closed. The session is the
     /// tab the prompt was typed in; `None` targets the main session.
     Prompt(Option<(Option<SessionId>, String)>),
+    /// An entry task's `tasks/cancel` fired: the named workflow is
+    /// aborted from outside.
+    Cancelled(Cancel),
+}
+
+/// The workflow an entry task's cancellation names: the fix by its
+/// repository, the keyed workflows by the id the runner assigned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Cancel {
+    Fix(Directory),
+    Explore(u64),
+    Implement(u64),
+    Verify(u64),
+    Review(u64),
+    Specify(u64),
+}
+
+/// The lifecycle of a workflow-entry tool call the main session runs,
+/// as its observations report it: the correlation an agent that gives
+/// up on its entry call without `tasks/cancel` — interrupted, failed
+/// — needs, so the workflow it started is abandoned from outside all
+/// the same.
+#[derive(Debug)]
+pub enum EntryCall {
+    /// The call was announced while still running; `input` carries the
+    /// arguments it was announced with — the fingerprint the runner
+    /// binds it to the workflow it started with, when the agent
+    /// reported them at all.
+    Announced {
+        call: String,
+        tool: Tool,
+        input: Option<serde_json::Value>,
+    },
+    /// The call reached a terminal status and is over, whatever the
+    /// workflow it started is still doing.
+    Ended { call: String, failed: bool },
+}
+
+/// The workflow-entry or continuation tool a main session's tool call
+/// announced, if the call is one of the twelve.
+fn entry_tool(name: &str) -> Option<Tool> {
+    const ENTRY_TOOLS: &[&str] = &[
+        commit_fix_open::COMMIT_FIX_TOOL,
+        commit_fix_open::COMMIT_FIX_CONTINUE_TOOL,
+        explore_open::EXPLORE_TOOL,
+        explore_open::EXPLORE_CONTINUE_TOOL,
+        implement_open::IMPLEMENT_TOOL,
+        implement_open::IMPLEMENT_CONTINUE_TOOL,
+        verify_open::VERIFY_TOOL,
+        verify_open::VERIFY_CONTINUE_TOOL,
+        review_open::REVIEW_TOOL,
+        review_open::REVIEW_CONTINUE_TOOL,
+        specify_open::SPECIFY_TOOL,
+        specify_open::SPECIFY_CONTINUE_TOOL,
+    ];
+    ENTRY_TOOLS.contains(&name).then(|| Tool::new(name))
+}
+
+/// The entry tool call lifecycle one adapter observation carries, if
+/// any. Only entry tool calls are tracked, and only those announced
+/// under a name the adapter knows: a terminal update is recognized by
+/// the call's id, which the finished fact alone does not carry.
+fn entry_call(event: &AgentEvent, pending: &mut HashMap<String, Tool>) -> Option<EntryCall> {
+    let AgentEvent::Observation { observation, .. } = event else {
+        return None;
+    };
+    match observation {
+        Observation::ToolCall {
+            id,
+            title,
+            status,
+            parameters,
+            ..
+        } => {
+            let tool = entry_tool(title)?;
+            match status {
+                ToolStatus::Done | ToolStatus::Failed => {
+                    pending.remove(id);
+                    Some(EntryCall::Ended {
+                        call: id.clone(),
+                        failed: *status == ToolStatus::Failed,
+                    })
+                }
+                ToolStatus::Pending | ToolStatus::Running => {
+                    pending.insert(id.clone(), tool.clone());
+                    Some(EntryCall::Announced {
+                        call: id.clone(),
+                        tool,
+                        input: parameters
+                            .as_deref()
+                            .and_then(|input| serde_json::from_str(input).ok()),
+                    })
+                }
+            }
+        }
+        Observation::ToolCallUpdate {
+            id,
+            status,
+            parameters,
+            ..
+        } => {
+            let tool = pending.get(id).cloned()?;
+            match status {
+                Some(ToolStatus::Done | ToolStatus::Failed) => {
+                    pending.remove(id);
+                    Some(EntryCall::Ended {
+                        call: id.clone(),
+                        failed: *status == Some(ToolStatus::Failed),
+                    })
+                }
+                _ => Some(EntryCall::Announced {
+                    call: id.clone(),
+                    tool,
+                    input: parameters
+                        .as_deref()
+                        .and_then(|input| serde_json::from_str(input).ok()),
+                }),
+            }
+        }
+        Observation::ToolFinished { .. } => None,
+        _ => None,
+    }
+}
+
+/// Whether a call's arguments carry every field the entry request's
+/// fingerprint holds, with equal values: agents may send fields the
+/// entry schema ignores, and a fingerprint never does.
+fn entry_input_matches(call: &serde_json::Value, fingerprint: &serde_json::Value) -> bool {
+    let (Some(call), Some(fingerprint)) = (call.as_object(), fingerprint.as_object()) else {
+        return false;
+    };
+    fingerprint
+        .iter()
+        .all(|(key, value)| call.get(key) == Some(value))
+}
+
+/// Resolves with the cancelled workflow as soon as one of the entry
+/// tasks' cancellation signals fires. A signal that closed instead —
+/// the entry tool call ended without sending one — resolves too: the
+/// entry task is gone either way, so the workflow it watched has
+/// nothing left to answer to.
+///
+/// With an empty `cancels` the future never resolves: nothing is in
+/// flight to cancel.
+async fn any_cancel(cancels: &mut [(Cancel, &mut oneshot::Receiver<()>)]) -> Cancel {
+    poll_fn(|cx| {
+        for (cancelled, receiver) in cancels.iter_mut() {
+            if Pin::new(&mut **receiver).poll(cx).is_ready() {
+                return Poll::Ready(cancelled.clone());
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Cancels the workflows whose entry tool calls were announced in the
+/// main turn that just ended cancelled: an agent that abandons its
+/// pending entry calls with the turn — without `tasks/cancel`, and
+/// without reporting the calls' end — leaves the workflows they
+/// started orphaned, with nobody left to collect their verdicts.
+async fn sweep_cancelled_calls(
+    state: &mut State,
+    turn_generation: u64,
+    reports: &mpsc::Sender<TurnReport>,
+) {
+    for target in state.cancel_targets_of_generation(turn_generation) {
+        tracing::info!("the cancelled main turn orphaned a workflow's entry call");
+        state.release_bound(&target);
+        settle_dead_call(state, target, reports).await;
+    }
+}
+
+/// Aborts the workflow the cancelled entry task started: the
+/// workflow's session is interrupted, the workflow is abandoned, and
+/// the session is closed — now when no turn is in flight, otherwise
+/// when the interrupted turn ends, reusing the turn-end teardown.
+async fn cancel_running(state: &mut State, cancelled: Cancel, reports: &mpsc::Sender<TurnReport>) {
+    const REASON: &str = "the main session cancelled the workflow";
+    state.release_bound(&cancelled);
+    match cancelled {
+        Cancel::Fix(repo) => {
+            let Some(mut fix) = state.running_fixes.remove(&repo) else {
+                return;
+            };
+            let _ = fix.session.cancel().await;
+            let turn = fix.turn.take();
+            let fix = fix.into_phase(Terminal::Abandoned {
+                reason: REASON.to_owned(),
+            });
+            match turn {
+                // The interrupted turn ends soon: the run loop's
+                // turn-end path takes the fix from the finished map
+                // and tears it down, dropping its session's index with
+                // it.
+                Some(_) => state.hold_finished(fix),
+                // No turn is in flight: the fix was awaiting
+                // intervention, so the teardown runs now.
+                None => {
+                    state.fix_sessions.remove(fix.session.id());
+                    shutdown_fix(&fix).await;
+                    let _ = reports
+                        .send(TurnReport::Closed {
+                            session: fix.session.id().clone(),
+                        })
+                        .await;
+                }
+            }
+        }
+        Cancel::Explore(id) => {
+            let Some(mut exploration) = state.running_explores.remove(&id) else {
+                return;
+            };
+            let _ = exploration.session.cancel().await;
+            let turn = exploration.turn.take();
+            let exploration = exploration.into_phase(ExploredTerminal::Abandoned {
+                reason: REASON.to_owned(),
+            });
+            match turn {
+                Some(_) => state.hold_explore_finished(exploration),
+                None => {
+                    state.explore_sessions.remove(exploration.session.id());
+                    shutdown_exploration(&exploration).await;
+                    let _ = reports
+                        .send(TurnReport::Closed {
+                            session: exploration.session.id().clone(),
+                        })
+                        .await;
+                }
+            }
+        }
+        Cancel::Implement(id) => {
+            let Some(mut implementation) = state.running_implements.remove(&id) else {
+                return;
+            };
+            let _ = implementation.session.cancel().await;
+            let turn = implementation.turn.take();
+            let implementation = implementation.into_phase(ImplementedTerminal::Abandoned {
+                reason: REASON.to_owned(),
+            });
+            match turn {
+                Some(_) => state.hold_implement_finished(implementation),
+                None => {
+                    state.implement_sessions.remove(implementation.session.id());
+                    shutdown_implementation(&implementation).await;
+                    let _ = reports
+                        .send(TurnReport::Closed {
+                            session: implementation.session.id().clone(),
+                        })
+                        .await;
+                }
+            }
+        }
+        Cancel::Verify(id) => {
+            let Some(mut verification) = state.running_verifies.remove(&id) else {
+                return;
+            };
+            let _ = verification.session.cancel().await;
+            let turn = verification.turn.take();
+            let verification = verification.into_phase(VerifiedTerminal::Abandoned {
+                reason: REASON.to_owned(),
+            });
+            match turn {
+                Some(_) => state.hold_verify_finished(verification),
+                None => {
+                    state.verify_sessions.remove(verification.session.id());
+                    shutdown_verification(&verification).await;
+                    let _ = reports
+                        .send(TurnReport::Closed {
+                            session: verification.session.id().clone(),
+                        })
+                        .await;
+                }
+            }
+        }
+        Cancel::Review(id) => {
+            let Some(mut review) = state.running_reviews.remove(&id) else {
+                return;
+            };
+            let _ = review.session.cancel().await;
+            let turn = review.turn.take();
+            let review = review.into_phase(ReviewedTerminal::Abandoned {
+                reason: REASON.to_owned(),
+            });
+            match turn {
+                Some(_) => state.hold_review_finished(review),
+                None => {
+                    state.review_sessions.remove(review.session.id());
+                    shutdown_review(&review).await;
+                    let _ = reports
+                        .send(TurnReport::Closed {
+                            session: review.session.id().clone(),
+                        })
+                        .await;
+                }
+            }
+        }
+        Cancel::Specify(id) => {
+            let Some(mut specification) = state.running_specifies.remove(&id) else {
+                return;
+            };
+            let _ = specification.session.cancel().await;
+            let turn = specification.turn.take();
+            let specification = specification.into_phase(SpecifiedTerminal::Abandoned {
+                reason: REASON.to_owned(),
+            });
+            match turn {
+                Some(_) => state.hold_specify_finished(specification),
+                None => {
+                    state.specify_sessions.remove(specification.session.id());
+                    shutdown_specification(&specification).await;
+                    let _ = reports
+                        .send(TurnReport::Closed {
+                            session: specification.session.id().clone(),
+                        })
+                        .await;
+                }
+            }
+        }
+    }
+}
+
+/// Settles the death of the entry call the workflow `target` started.
+///
+/// A task-capable client's dead call ends the workflow: the task
+/// handle was the only contract, and the call — cancelled or failed —
+/// is gone, so the workflow is abandoned and its session stopped. A
+/// client without the tasks capability ran the call as a blocking
+/// fallback instead, and the call's end is not the work's cancel: it
+/// is a give-up — Cursor's tool-call timeout, most commonly — so the
+/// workflow stops and waits for the next entry call, which resumes it
+/// with a new prompt.
+async fn settle_dead_call(state: &mut State, target: Cancel, reports: &mpsc::Sender<TurnReport>) {
+    match state.task_capable(&target) {
+        Some(true) => cancel_running(state, target, reports).await,
+        Some(false) => stop_running(state, target, reports).await,
+        // The workflow is no longer running: the call's death has
+        // nothing left to settle.
+        None => {}
+    }
+}
+
+/// Stops the workflow the dead entry call started, without ending it.
+///
+/// The in-flight turn is interrupted and the dead call's watch and
+/// verdict are dropped — nobody is listening on them anymore — but the
+/// workflow keeps running and the session stays alive, exactly as it
+/// does after a turn ended without its completion tool: the workflow
+/// awaits intervention, and the entry call that resumes it sends the
+/// prompt that continues it.
+async fn stop_running(state: &mut State, target: Cancel, reports: &mpsc::Sender<TurnReport>) {
+    tracing::info!("the entry call died without a task; the workflow stops and awaits its resume");
+    state.release_bound(&target);
+    let session = match &target {
+        Cancel::Fix(repo) => state.running_fixes.get(repo).map(|fix| fix.session.clone()),
+        Cancel::Explore(id) => state
+            .running_explores
+            .get(id)
+            .map(|exploration| exploration.session.clone()),
+        Cancel::Implement(id) => state
+            .running_implements
+            .get(id)
+            .map(|implementation| implementation.session.clone()),
+        Cancel::Verify(id) => state
+            .running_verifies
+            .get(id)
+            .map(|verification| verification.session.clone()),
+        Cancel::Review(id) => state
+            .running_reviews
+            .get(id)
+            .map(|review| review.session.clone()),
+        Cancel::Specify(id) => state
+            .running_specifies
+            .get(id)
+            .map(|specification| specification.session.clone()),
+    };
+    let Some(session) = session else {
+        // The workflow is no longer running: there is nothing to stop.
+        return;
+    };
+    // The transcript shows the call the agent reported as done; the
+    // notice carries the runner's verdict: the call gave up, the
+    // workflow stopped and awaits the resume the next entry call
+    // brings.
+    let _ = reports
+        .send(TurnReport::Notice {
+            session: session.id().clone(),
+            text: "The entry call gave up — the workflow stopped and awaits its resume.".to_owned(),
+        })
+        .await;
+    let _ = session.cancel().await;
+    match target {
+        Cancel::Fix(repo) => {
+            if let Some(fix) = state.running_fixes.get_mut(&repo) {
+                fix.verdict = None;
+                fix.cancelled = None;
+                fix.resume_owed = true;
+            }
+        }
+        Cancel::Explore(id) => {
+            if let Some(exploration) = state.running_explores.get_mut(&id) {
+                exploration.verdict = None;
+                exploration.cancelled = None;
+                exploration.resume_owed = true;
+            }
+        }
+        Cancel::Implement(id) => {
+            if let Some(implementation) = state.running_implements.get_mut(&id) {
+                implementation.verdict = None;
+                implementation.cancelled = None;
+                implementation.resume_owed = true;
+            }
+        }
+        Cancel::Verify(id) => {
+            if let Some(verification) = state.running_verifies.get_mut(&id) {
+                verification.verdict = None;
+                verification.cancelled = None;
+                verification.resume_owed = true;
+            }
+        }
+        Cancel::Review(id) => {
+            if let Some(review) = state.running_reviews.get_mut(&id) {
+                review.verdict = None;
+                review.cancelled = None;
+                review.resume_owed = true;
+            }
+        }
+        Cancel::Specify(id) => {
+            if let Some(specification) = state.running_specifies.get_mut(&id) {
+                specification.verdict = None;
+                specification.cancelled = None;
+                specification.resume_owed = true;
+            }
+        }
+    }
 }
 
 /// The drive state of a workflow run: the first prompt goes through the
@@ -5343,16 +7543,29 @@ pub struct RunChannels {
     /// The fanout's tool-fact target, reused for the fix client's
     /// events.
     pub tool_facts: mpsc::Sender<ToolEvent>,
+    /// The main session's workflow-entry tool calls' lifecycle, the
+    /// correlation a dead entry call needs to abandon the workflow it
+    /// started.
+    pub entry_calls: mpsc::Receiver<EntryCall>,
 }
 
-/// Fans the adapter's events out: the raw events go to the presentation,
-/// the finished tool facts to the runner.
+/// Fans the adapter's events out: the raw events go to the
+/// presentation, the finished tool facts to the runner, and the
+/// workflow-entry tool calls' lifecycle to the runner's correlation —
+/// when the fanout watches the main session; the delegated sessions'
+/// fanouts carry no entry-call target, their sessions never call the
+/// entry tools.
 pub fn spawn_event_fanout(
     mut events: mpsc::Receiver<AgentEvent>,
     view: mpsc::Sender<AgentEvent>,
     tools: mpsc::Sender<ToolEvent>,
+    entry_calls: Option<mpsc::Sender<EntryCall>>,
 ) {
     task::spawn(async move {
+        // The entry tool calls announced and not finished yet: id ->
+        // entry tool. Their terminal updates are recognized by the id,
+        // which the finished fact alone does not carry.
+        let mut announced: HashMap<String, Tool> = HashMap::new();
         while let Some(event) = events.recv().await {
             let result = if let AgentEvent::Observation {
                 observation: Observation::ToolFinished { name, outcome },
@@ -5366,12 +7579,18 @@ pub fn spawn_event_fanout(
             } else {
                 None
             };
+            let entry_call = entry_call(&event, &mut announced);
             if view.send(event).await.is_err() {
                 // The presentation is gone; the run is over.
                 break;
             }
             if let Some(result) = result
                 && tools.send(ToolEvent::Result(result)).await.is_err()
+            {
+                break;
+            }
+            if let (Some(entry_calls), Some(entry_call)) = (&entry_calls, entry_call)
+                && entry_calls.send(entry_call).await.is_err()
             {
                 break;
             }
@@ -5497,5 +7716,168 @@ mod tests {
             drive.completion_text().as_deref(),
             Some("Workflow 'programming' completed: tool `git_commit` succeeded")
         );
+    }
+
+    /// A call's arguments as an agent sends them on the wire.
+    fn call_input(cwd: &str, question: &str) -> serde_json::Value {
+        serde_json::from_str(&format!(r#"{{"cwd": "{cwd}", "question": "{question}"}}"#))
+            .expect("the call input parses")
+    }
+
+    /// An explore request's fingerprint for the same arguments.
+    fn explore_fingerprint(cwd: &str, question: &str) -> serde_json::Value {
+        serde_json::from_str(&format!(r#"{{"cwd": "{cwd}", "question": "{question}"}}"#))
+            .expect("the fingerprint parses")
+    }
+
+    #[test]
+    fn an_entry_call_matches_the_fingerprint_fields_it_carries() {
+        let fingerprint = explore_fingerprint("/repo", "find the parser");
+
+        assert!(entry_input_matches(
+            &call_input("/repo", "find the parser"),
+            &fingerprint
+        ));
+        // The call may carry fields the entry schema ignores.
+        assert!(entry_input_matches(
+            &serde_json::from_str::<serde_json::Value>(
+                r#"{"cwd": "/repo", "question": "find the parser", "extra": 1}"#
+            )
+            .expect("the call input parses"),
+            &fingerprint
+        ));
+        // A different value, a missing field, or a non-object input
+        // never matches.
+        assert!(!entry_input_matches(
+            &call_input("/other", "find the parser"),
+            &fingerprint
+        ));
+        assert!(!entry_input_matches(
+            &call_input("/repo", "find the types"),
+            &fingerprint
+        ));
+        assert!(!entry_input_matches(
+            &serde_json::from_str::<serde_json::Value>(r#"{"cwd": "/repo"}"#)
+                .expect("the call input parses"),
+            &fingerprint
+        ));
+        assert!(!entry_input_matches(
+            &serde_json::from_str::<serde_json::Value>(r#""explore""#)
+                .expect("the call input parses"),
+            &fingerprint
+        ));
+    }
+
+    #[test]
+    fn the_entry_tools_are_recognized_by_name() {
+        assert!(entry_tool("explore_repo").is_some());
+        assert!(entry_tool("specify_task").is_some());
+        assert!(entry_tool("git_commit_with_fix").is_some());
+        assert!(entry_tool("implement_task").is_some());
+        assert!(entry_tool("verify_change").is_some());
+        assert!(entry_tool("review_spec").is_some());
+        assert!(entry_tool("fs_read").is_none());
+        assert!(entry_tool("explore_summary").is_none());
+    }
+
+    #[test]
+    fn an_announced_entry_call_binds_to_the_workflow_it_started() {
+        let mut state = State {
+            system_prompt: None,
+            main_turn: None,
+            running_fixes: HashMap::new(),
+            finished_fixes: HashMap::new(),
+            fix_sessions: HashMap::new(),
+            running_explores: HashMap::new(),
+            finished_explores: HashMap::new(),
+            explore_sessions: HashMap::new(),
+            running_implements: HashMap::new(),
+            finished_implements: HashMap::new(),
+            implement_sessions: HashMap::new(),
+            running_verifies: HashMap::new(),
+            finished_verifies: HashMap::new(),
+            verify_sessions: HashMap::new(),
+            running_reviews: HashMap::new(),
+            finished_reviews: HashMap::new(),
+            review_sessions: HashMap::new(),
+            running_specifies: HashMap::new(),
+            finished_specifies: HashMap::new(),
+            specify_sessions: HashMap::new(),
+            entry_calls: HashMap::new(),
+            bound_calls: HashMap::new(),
+            main_turn_generation: 3,
+            next_exploration_id: 0,
+            next_implementation_id: 0,
+            next_verification_id: 0,
+            next_review_id: 0,
+            next_specification_id: 0,
+        };
+
+        // The call was announced before its workflow started: nothing
+        // runs yet, so the call waits for the entry request.
+        state.announce_entry_call(
+            "call-1".to_owned(),
+            Tool::new("explore_repo"),
+            Some(call_input("/repo", "find the parser")),
+            3,
+        );
+        assert_eq!(state.entry_calls.len(), 1);
+        assert!(state.bound_calls.is_empty());
+
+        // The entry request arrives: the announced call binds to the
+        // workflow it started.
+        state.bind_entry_call(
+            &Tool::new("explore_repo"),
+            &explore_fingerprint("/repo", "find the parser"),
+            Cancel::Explore(7),
+        );
+        assert!(state.entry_calls.is_empty());
+        assert_eq!(
+            state
+                .bound_calls
+                .get("call-1")
+                .map(|(target, generation)| (target.clone(), *generation)),
+            Some((Cancel::Explore(7), 3))
+        );
+
+        // A re-announcement of a bound call is ignored.
+        state.announce_entry_call(
+            "call-1".to_owned(),
+            Tool::new("explore_repo"),
+            Some(call_input("/repo", "find the parser")),
+            3,
+        );
+        assert!(state.entry_calls.is_empty());
+        assert_eq!(state.bound_calls.len(), 1);
+
+        // The binding is released when the workflow's finite state is
+        // taken: a later report about the call binds nothing.
+        state.release_bound(&Cancel::Explore(7));
+        assert!(state.bound_calls.is_empty());
+        assert_eq!(state.cancel_target_of_call("call-1"), None);
+
+        // Two announced calls and no arguments to tell them apart: the
+        // entry request binds neither.
+        state.announce_entry_call("call-2".to_owned(), Tool::new("explore_repo"), None, 3);
+        state.announce_entry_call("call-3".to_owned(), Tool::new("explore_repo"), None, 3);
+        state.bind_entry_call(
+            &Tool::new("explore_repo"),
+            &explore_fingerprint("/repo", "find the parser"),
+            Cancel::Explore(8),
+        );
+        assert_eq!(state.entry_calls.len(), 2);
+        assert!(state.bound_calls.is_empty());
+
+        // A single announced call without arguments binds as the only
+        // candidate.
+        state.entry_calls.clear();
+        state.announce_entry_call("call-4".to_owned(), Tool::new("explore_repo"), None, 3);
+        state.bind_entry_call(
+            &Tool::new("explore_repo"),
+            &explore_fingerprint("/repo", "find the types"),
+            Cancel::Explore(9),
+        );
+        assert!(state.entry_calls.is_empty());
+        assert!(state.bound_calls.contains_key("call-4"));
     }
 }

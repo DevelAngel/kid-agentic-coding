@@ -25,8 +25,16 @@ async fn the_open_server_exposes_the_entry_tool_over_http() {
 
     let client = connect(&server.url).await;
     let tools = client.list_tools(None).await.expect("tools list");
-    assert_eq!(tools.tools.len(), 1);
-    assert_eq!(tools.tools[0].name, "verify_change");
+    // The test client declares no tasks capability, so the
+    // continuation tool is advertised next to the entry tool.
+    let names: Vec<String> = tools
+        .tools
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.contains(&"verify_change".to_owned()));
+    assert!(names.contains(&"verify_continue".to_owned()));
     client.cancel().await.expect("client cancels");
 }
 

@@ -459,7 +459,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // reuse the same targets through their own client and fanout.
     let (view_tx, view_rx) = mpsc::channel(32);
     let (tools_tx, tools_rx) = mpsc::channel(32);
-    spawn_event_fanout(events_rx, view_tx.clone(), tools_tx.clone());
+    let (entry_calls_tx, entry_calls_rx) = mpsc::channel(32);
+    spawn_event_fanout(
+        events_rx,
+        view_tx.clone(),
+        tools_tx.clone(),
+        Some(entry_calls_tx),
+    );
     // The question tool forwards its questions as the main session's
     // own elicitation request; the server lives for the whole run.
     let _question_server = question.forward(session.id().clone(), view_tx.clone());
@@ -488,6 +494,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let channels = RunChannels {
         prompts: prompts_rx,
         tools: tools_rx,
+        entry_calls: entry_calls_rx,
         entry: entry_rx,
         git: git_rx,
         explore_entry: explore_entry_rx,
@@ -853,6 +860,9 @@ async fn run_headless(
                 }
             },
             TurnReport::Closed { .. } => {}
+            TurnReport::Notice { text, .. } => {
+                println!("{text}");
+            }
             TurnReport::Ended(text) => {
                 println!("{text}");
                 break;
