@@ -85,7 +85,9 @@ const BLANK_STEM: &str = "    ";
 /// The lines of a tool entry: a short header — icon, the tool's name,
 /// the status icon — with the call's important details hanging on rows
 /// below, each named by its parameter, open before any expansion: the
-/// identifying value, and every tool's `path` and `cwd`. Expanded, the
+/// identifying value — for an MCP call, the server and tool its
+/// envelope names — and every tool's `path` and `cwd`, at the top
+/// level or inside an MCP call's `args` envelope. Expanded, the
 /// rest of the input joins them
 /// on the tree connectors; the detail rows are not repeated. The
 /// output stays out of the display; the record keeps it.
@@ -156,9 +158,9 @@ pub fn tool_text(
     // rows close the branch with a blank stem. A value that itself
     // carries JSON hangs its entries as a listing one level deeper.
     let details = tool_details(kind, parameters);
-    let covered: Vec<&str> = details
+    let covered: Vec<String> = details
         .iter()
-        .flat_map(|(_, keys)| keys.iter().copied())
+        .flat_map(|(_, keys)| keys.iter().cloned())
         .collect();
     let mut children: Vec<(Detail, Style)> = details
         .into_iter()
@@ -288,10 +290,13 @@ pub(crate) fn tool_header(kind: ToolKind, title: &str) -> String {
 /// by its parameter: the value that identifies the call (the file a
 /// read, edit or write acts on, the command an execute runs, the
 /// pattern a search looks for, the URL a fetch retrieves, the files a
-/// patch's text touches) and, for every tool, the input's `path` and
-/// `cwd` values. The keys of a row are the input keys it covers: the
-/// expanded details do not repeat them.
-fn tool_details(kind: ToolKind, parameters: Option<&str>) -> Vec<(String, Vec<&'static str>)> {
+/// patch's text touches, an MCP call's server and tool, whose title
+/// names neither) and, for every tool, the input's `path` and `cwd`
+/// values — at the input's top level, or, wrapped in an MCP call's
+/// `args` envelope, inside it. The keys of a row are the input paths
+/// it covers — a nested one as `args.key`: the expanded details do not
+/// repeat them.
+fn tool_details(kind: ToolKind, parameters: Option<&str>) -> Vec<(String, Vec<String>)> {
     let Some(input) = parameters
         .and_then(|parameters| serde_json::from_str::<Value>(parameters).ok())
         .and_then(|value| value.as_object().cloned())
@@ -300,12 +305,36 @@ fn tool_details(kind: ToolKind, parameters: Option<&str>) -> Vec<(String, Vec<&'
     };
     let mut rows = kind_details(kind, &input);
     for key in ["path", "cwd"] {
-        let covered = rows.iter().any(|(_, keys)| keys.contains(&key));
-        if !covered && let Some((key, value)) = string_entry(&input, &[key]) {
-            rows.push((format!("{key}: {value}"), vec![key]));
+        let covered = rows.iter().any(|(_, keys)| {
+            keys.iter()
+                .any(|path| path.as_str() == key || *path == args_path(key))
+        });
+        if covered {
+            continue;
+        }
+        if let Some((key, value)) = string_entry(&input, &[key]) {
+            rows.push((format!("{key}: {value}"), vec![key.to_owned()]));
+        } else if let Some((key, value)) = args_entry(&input, &[key]) {
+            rows.push((format!("{key}: {value}"), vec![args_path(key)]));
         }
     }
     rows
+}
+
+/// The covered path of a value an MCP call wraps in its `args`
+/// envelope.
+fn args_path(key: &str) -> String {
+    format!("args.{key}")
+}
+
+/// The first `(key, value)` pair among the `args` envelope's `keys`:
+/// the location values an MCP call carries one level deeper.
+fn args_entry<'a>(
+    input: &'a serde_json::Map<String, Value>,
+    keys: &[&'static str],
+) -> Option<(&'static str, &'a str)> {
+    let args = input.get("args")?.as_object()?;
+    string_entry(args, keys)
 }
 
 /// The kind's own identifying values, if its input carries them yet:
@@ -313,8 +342,9 @@ fn tool_details(kind: ToolKind, parameters: Option<&str>) -> Vec<(String, Vec<&'
 fn kind_details(
     kind: ToolKind,
     input: &serde_json::Map<String, Value>,
-) -> Vec<(String, Vec<&'static str>)> {
-    let named = |(key, value): (&'static str, &str)| (format!("{key}: {value}"), vec![key]);
+) -> Vec<(String, Vec<String>)> {
+    let named =
+        |(key, value): (&'static str, &str)| (format!("{key}: {value}"), vec![key.to_owned()]);
     match kind {
         ToolKind::Execute => string_entry(input, &["command"])
             .map(named)
@@ -326,7 +356,7 @@ fn kind_details(
             .collect(),
         ToolKind::Edit => {
             if let Some(files) = patch_files(input) {
-                return vec![(format!("patchText: {files}"), vec!["patchText"])];
+                return vec![(format!("patchText: {files}"), vec!["patchText".to_owned()])];
             }
             string_entry(input, &["path", "filePath"])
                 .map(named)
@@ -336,7 +366,7 @@ fn kind_details(
         ToolKind::Search => {
             let mut rows = Vec::new();
             if let Some((key, value)) = string_entry(input, &["pattern"]) {
-                rows.push((format!("{key}: \"{value}\""), vec![key]));
+                rows.push((format!("{key}: \"{value}\""), vec![key.to_owned()]));
             }
             if let Some((key, value)) = string_entry(input, &["path"]) {
                 rows.push(named((key, value)));
@@ -346,6 +376,12 @@ fn kind_details(
         ToolKind::Fetch => string_entry(input, &["url"])
             .map(named)
             .into_iter()
+            .collect(),
+        // An MCP call arrives under a generic title ("MCP: tool"): the
+        // envelope's values name the server and the tool it addresses.
+        ToolKind::Other => ["providerIdentifier", "toolName"]
+            .into_iter()
+            .filter_map(|key| string_entry(input, &[key]).map(named))
             .collect(),
         _ => Vec::new(),
     }
@@ -383,22 +419,26 @@ fn string_entry<'a>(
 }
 
 /// The rows of an expanded tool entry's tree: one per input value not
-/// already covered by the detail row. A value that itself carries JSON
+/// already covered by the detail rows. A value that itself carries JSON
 /// — an object or array, or a string whose content parses as one —
 /// becomes a listing whose entries hang under its row. The output
 /// stays in the record; the details carry the input only.
-fn input_rows(parameters: Option<&str>, covered: &[&str]) -> Vec<Detail> {
+fn input_rows(parameters: Option<&str>, covered: &[String]) -> Vec<Detail> {
     let mut rows = Vec::new();
     if let Some(input) = parameters
         .and_then(|parameters| serde_json::from_str::<Value>(parameters).ok())
         .and_then(|value| value.as_object().cloned())
     {
         for (key, value) in input {
-            if covered.contains(&key.as_str()) {
+            if covered.contains(&key) {
                 // The detail row already shows this value.
                 continue;
             }
-            rows.push(detail_row(&key, &value));
+            if value.is_null() {
+                // A null says nothing; it stays out of the display.
+                continue;
+            }
+            rows.push(detail_row(&key, &value, &key, covered));
         }
     }
     rows
@@ -406,9 +446,11 @@ fn input_rows(parameters: Option<&str>, covered: &[&str]) -> Vec<Detail> {
 
 /// One tree row for an input value: a plain `key: value` row, or — for
 /// a value that carries JSON — a `key: N entries` row with the JSON's
-/// entries hanging under it.
-fn detail_row(key: &str, value: &Value) -> Detail {
-    if let Some(entries) = listing_of(value) {
+/// entries hanging under it. The `path` names the entry within the
+/// input; the listing leaves out the entries a detail row already
+/// shows.
+fn detail_row(key: &str, value: &Value, path: &str, covered: &[String]) -> Detail {
+    if let Some(entries) = listing_of(value, path, covered) {
         let count = entries.len();
         return Detail::Listing {
             row: format!(
@@ -428,14 +470,15 @@ fn detail_row(key: &str, value: &Value) -> Detail {
 }
 
 /// The JSON listing a value carries: an object or array directly, or a
-/// string whose content parses as one.
-fn listing_of(value: &Value) -> Option<Vec<Detail>> {
+/// string whose content parses as one. The `path` names the value
+/// within the input; its entries' paths hang under it.
+fn listing_of(value: &Value, path: &str, covered: &[String]) -> Option<Vec<Detail>> {
     match value {
-        Value::Object(_) | Value::Array(_) => Some(listing_entries(value)),
+        Value::Object(_) | Value::Array(_) => Some(listing_entries(value, path, covered)),
         Value::String(text) => {
             let parsed = serde_json::from_str::<Value>(text).ok()?;
             match parsed {
-                Value::Object(_) | Value::Array(_) => Some(listing_entries(&parsed)),
+                Value::Object(_) | Value::Array(_) => Some(listing_entries(&parsed, path, covered)),
                 _ => None,
             }
         }
@@ -444,17 +487,33 @@ fn listing_of(value: &Value) -> Option<Vec<Detail>> {
 }
 
 /// The entries of a JSON listing: an object's `key: value` rows, an
-/// array's indexed rows. Nested values follow the same rule again.
-fn listing_entries(value: &Value) -> Vec<Detail> {
+/// array's indexed rows. Nested values follow the same rule again. An
+/// entry whose path a detail row already covers stays out, and so does
+/// a null value — it says nothing.
+fn listing_entries(value: &Value, path: &str, covered: &[String]) -> Vec<Detail> {
     match value {
         Value::Object(map) => map
             .iter()
-            .map(|(key, value)| detail_row(key, value))
+            .filter(|(key, _)| {
+                !covered
+                    .iter()
+                    .any(|covered| *covered == format!("{path}.{key}"))
+            })
+            .filter(|(_, value)| !value.is_null())
+            .map(|(key, value)| detail_row(key, value, &format!("{path}.{key}"), covered))
             .collect(),
         Value::Array(items) => items
             .iter()
             .enumerate()
-            .map(|(index, item)| detail_row(&index.to_string(), item))
+            .filter(|(_, item)| !item.is_null())
+            .map(|(index, item)| {
+                detail_row(
+                    &index.to_string(),
+                    item,
+                    &format!("{path}.{index}"),
+                    covered,
+                )
+            })
             .collect(),
         _ => Vec::new(),
     }
@@ -1021,6 +1080,120 @@ mod tests {
                 format!("{TOOL_ICON} execute ✓"),
                 "├── command: cargo test".to_owned(),
                 "╰── cwd: /repo".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_mcp_entry_hangs_its_server_and_tool_below_the_header() {
+        let lines = tool_text(
+            ToolKind::Other,
+            "MCP: tool",
+            Status::Running,
+            Some(
+                r#"{"providerIdentifier": "kid", "toolName": "cargo_test", "args": {"cwd": "/repo"}}"#,
+            ),
+            None,
+            false,
+            false,
+            80,
+        );
+
+        let rows: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(
+            rows,
+            vec![
+                format!("{TOOL_ICON} MCP: tool ⧖"),
+                "├── providerIdentifier: kid".to_owned(),
+                "├── toolName: cargo_test".to_owned(),
+                "╰── cwd: /repo".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_mcp_entry_carries_its_cwd_out_of_the_args_envelope() {
+        let lines = tool_text(
+            ToolKind::Other,
+            "MCP: tool",
+            Status::Running,
+            Some(r#"{"toolName": "cargo_test", "args": {"cwd": "/repo"}}"#),
+            None,
+            false,
+            false,
+            80,
+        );
+
+        // The envelope's cwd hangs openly, named by its parameter like
+        // a top-level one.
+        let rows: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(
+            rows,
+            vec![
+                format!("{TOOL_ICON} MCP: tool ⧖"),
+                "├── toolName: cargo_test".to_owned(),
+                "╰── cwd: /repo".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_expanded_mcp_entry_repeats_not_its_important_rows() {
+        let lines = tool_text(
+            ToolKind::Other,
+            "MCP: tool",
+            Status::Done,
+            Some(
+                r#"{"providerIdentifier": "kid", "toolName": "cargo_test", "args": {"cwd": "/repo", "test_name": "explore_workflow"}}"#,
+            ),
+            None,
+            true,
+            false,
+            80,
+        );
+
+        // The envelope's names and the args' cwd hang openly already;
+        // the expanded args listing shows the rest of the args only.
+        let rows: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(
+            rows,
+            vec![
+                format!("{TOOL_ICON} MCP: tool ✓"),
+                "├── providerIdentifier: kid".to_owned(),
+                "├── toolName: cargo_test".to_owned(),
+                "├── cwd: /repo".to_owned(),
+                "╰── args: 1 entry".to_owned(),
+                "    ╰── test_name: explore_workflow".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_null_value_stays_out_of_the_expanded_input() {
+        let lines = tool_text(
+            ToolKind::Other,
+            "MCP: tool",
+            Status::Done,
+            Some(
+                r#"{"providerIdentifier": "kid", "toolName": "cargo_test", "path": null, "args": {"cwd": null, "operation": "check"}}"#,
+            ),
+            None,
+            true,
+            false,
+            80,
+        );
+
+        // A null says nothing: the path and the args' cwd carry no
+        // detail row, and the expanded listing leaves both out.
+        let rows: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(
+            rows,
+            vec![
+                format!("{TOOL_ICON} MCP: tool ✓"),
+                "├── providerIdentifier: kid".to_owned(),
+                "├── toolName: cargo_test".to_owned(),
+                "╰── args: 1 entry".to_owned(),
+                "    ╰── operation: check".to_owned(),
             ]
         );
     }
