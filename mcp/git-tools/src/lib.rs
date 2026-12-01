@@ -26,10 +26,16 @@ pub use http::RunningServer;
 use paths::Directory;
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock,
+    CreateTaskResult, GetTaskParams, GetTaskResult, Implementation, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Task, UpdateTaskParams,
+};
 use rmcp::schemars::JsonSchema;
 use rmcp::serde::Deserialize;
-use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router};
+use rmcp::service::{MaybeSendFuture, RequestContext, RoleServer};
+use rmcp::task_manager::{TaskExit, TaskManager, TaskOptions};
+use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_router};
 use serde::Serialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -96,6 +102,11 @@ impl fmt::Display for ToolName {
 pub struct GitServer {
     events: mpsc::Sender<ToolFinished>,
     workspace: Directory,
+    /// The MCP task manager backing the `git_commit` task: pre-commit
+    /// hooks can run for minutes, so clients with the tasks extension
+    /// capability receive a task handle and poll `tasks/get` while the
+    /// hooks run.
+    tasks: TaskManager,
     #[allow(
         dead_code,
         reason = "rmcp keeps the router in the struct; dispatch goes through the macro-generated handler"
@@ -113,8 +124,36 @@ impl GitServer {
         Self {
             events,
             workspace,
+            tasks: TaskManager::new(),
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Spawns the commit as an MCP task (SEP-2663): the command runs
+    /// in the background — pre-commit hooks included — and the
+    /// completion fact is reported when the command ends, not when the
+    /// call is accepted. The client polls `tasks/get` for the result.
+    fn spawn_commit_task(&self, message: String, amend: bool) -> Task {
+        let workspace = self.workspace.clone();
+        let events = self.events.clone();
+        self.tasks.spawn(
+            TaskOptions::new().with_status_message("running git commit".to_owned()),
+            move |ctx| {
+                Box::pin(async move {
+                    tokio::select! {
+                        _ = ctx.cancelled() => Err(TaskExit::Cancelled),
+                        result = commit_once(workspace, events, &message, amend) => {
+                            ctx.set_status_message(if result.is_ok() {
+                                "git commit succeeded".to_owned()
+                            } else {
+                                "git commit failed".to_owned()
+                            });
+                            result.map_err(TaskExit::from)
+                        }
+                    }
+                })
+            },
+        )
     }
 }
 
@@ -280,7 +319,7 @@ impl GitServer {
     }
 
     #[tool(
-        description = "Creates a Git commit with the given message, optionally amending the previous commit",
+        description = "Creates a Git commit with the given message, optionally amending the previous commit. Clients that declare the tasks extension capability receive a task handle while pre-commit hooks run in the background",
         annotations(
             title = "Git Commit",
             read_only_hint = false,
@@ -305,25 +344,48 @@ impl GitServer {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(text)]));
             }
         };
-        let args: Vec<String> = if params.amend {
-            ["commit", "--amend", "-m", &commit_message]
-                .map(ToString::to_string)
-                .to_vec()
-        } else {
-            ["commit", "-m", &commit_message]
-                .map(ToString::to_string)
-                .to_vec()
-        };
-        let operation = if params.amend {
-            "git commit (amend)"
-        } else {
-            "git commit"
-        };
-        let result = command_result_args(self.workspace.as_path(), "git", &args, operation).await;
-        self.report(ToolName::new(COMMIT_TOOL), result.is_ok())
-            .await;
-        result
+        commit_once(
+            self.workspace.clone(),
+            self.events.clone(),
+            &commit_message,
+            params.amend,
+        )
+        .await
     }
+}
+
+/// Runs the commit command in `workspace` and reports the fact to the
+/// runner: a `git_commit` success is the commit-fix workflow's
+/// completion fact, so the event carries the command's outcome, not
+/// the call's acceptance.
+async fn commit_once(
+    workspace: Directory,
+    events: mpsc::Sender<ToolFinished>,
+    message: &str,
+    amend: bool,
+) -> Result<CallToolResult, McpError> {
+    let args: Vec<String> = if amend {
+        ["commit", "--amend", "-m", message]
+            .map(ToString::to_string)
+            .to_vec()
+    } else {
+        ["commit", "-m", message].map(ToString::to_string).to_vec()
+    };
+    let operation = if amend {
+        "git commit (amend)"
+    } else {
+        "git commit"
+    };
+    let result = command_result_args(workspace.as_path(), "git", &args, operation).await;
+    let _ = events
+        .send(ToolFinished {
+            repo: workspace,
+            tool: ToolName::new(COMMIT_TOOL),
+            success: result.is_ok(),
+            abort_reason: None,
+        })
+        .await;
+    result
 }
 
 impl GitServer {
@@ -351,13 +413,97 @@ impl GitServer {
     }
 }
 
-#[tool_handler]
 impl ServerHandler for GitServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tasks()
+                .build(),
+        )
+        .with_server_info(
             Implementation::new("kid-agentic-coding-git", env!("CARGO_PKG_VERSION"))
                 .with_title("Git Tools"),
         )
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        // SEP-2663: the server decides per-request whether to
+        // materialize a task, but MUST NOT return one unless the
+        // request declared the tasks extension capability. Pre-commit
+        // hooks can run for minutes, so clients with task support get
+        // a task handle and poll `tasks/get` while the hooks run.
+        let client_supports_tasks = context
+            .client_capabilities()
+            .is_some_and(|caps| caps.supports_tasks());
+        if client_supports_tasks && request.name.as_ref() == COMMIT_TOOL {
+            let params: CommitParams = serde_json::from_value(serde_json::Value::Object(
+                request.arguments.clone().unwrap_or_default(),
+            ))
+            .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+            let commit_message = match build_commit_message(&params) {
+                Ok(message) => message,
+                Err(errors) => {
+                    let text = errors
+                        .into_iter()
+                        .map(|error| format!("- {error}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    // A message that does not validate never runs: the
+                    // commit fact is the failure.
+                    self.report(ToolName::new(COMMIT_TOOL), false).await;
+                    return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                        ContentBlock::text(text),
+                    ])));
+                }
+            };
+            let task = self.spawn_commit_task(commit_message, params.amend);
+            return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
+        }
+
+        let tool_call_context =
+            rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(tool_call_context).await
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult::with_all_items(self.tool_router.list_all()))
+    }
+
+    fn get_task(
+        &self,
+        request: GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<GetTaskResult, McpError>> + MaybeSendFuture + '_ {
+        let result = self.tasks.get_task(&request.task_id);
+        std::future::ready(result.map(GetTaskResult::new))
+    }
+
+    fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<(), McpError>> + MaybeSendFuture + '_ {
+        std::future::ready(
+            self.tasks
+                .update_task(&request.task_id, request.input_responses),
+        )
+    }
+
+    fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<(), McpError>> + MaybeSendFuture + '_ {
+        std::future::ready(self.tasks.cancel_task(&request.task_id))
     }
 }
 
@@ -682,5 +828,116 @@ mod tests {
         assert_eq!(crate::SERVER_NAME, "git-commit-fix-close-tools");
         assert_eq!(COMMIT_TOOL, "git_commit");
         assert_eq!(ABORT_TOOL, "commit_fix_abort");
+    }
+
+    #[tokio::test]
+    async fn commit_as_task_completes_and_reports_the_fact() {
+        let directory = temp_git_repo("commit-task");
+        fs::write(directory.join("file.txt"), "content").expect("write file");
+        let _ = Command::new("git")
+            .args(["add", "file.txt"])
+            .current_dir(&directory)
+            .output();
+        let (events, mut receiver) = mpsc::channel::<ToolFinished>(8);
+        let server = GitServer::new(
+            events,
+            Directory::new(directory.clone()).expect("the temp repo is a directory"),
+        );
+
+        // Pre-commit hooks can run for minutes: the task handle comes
+        // back immediately, while the command runs in the background.
+        let task = server.spawn_commit_task(
+            build_commit_message(&CommitParams {
+                commit_type: CommitType::new("feat").expect("a valid commit type"),
+                scope: None,
+                description: "Add a file".to_owned(),
+                body: "Add the file.".to_owned(),
+                breaking_change_note: None,
+                amend: false,
+            })
+            .expect("a valid commit message"),
+            false,
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "the fact waits for the command, not for the task handle"
+        );
+
+        let mut detailed = None;
+        for _ in 0..100 {
+            let state = server
+                .tasks
+                .get_task(&task.task_id)
+                .expect("the task exists");
+            if state.status().is_terminal() {
+                detailed = Some(state);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let detailed = detailed.expect("the task reached a terminal state");
+        assert_eq!(rmcp::model::TaskStatus::Completed, detailed.status());
+
+        // The completion fact travels only once the command ended: the
+        // runner learns the commit succeeded, hooks included.
+        let event = receiver.recv().await.expect("the commit fact arrives");
+        assert_git_finished(event, COMMIT_TOOL, true);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_commit_task_reports_no_fact() {
+        let directory = temp_git_repo("commit-task-cancelled");
+        // A pre-commit hook that sleeps: the commit blocks in the hook,
+        // the way long-running hooks block, and the cancellation wins
+        // the race against the command's outcome deterministically.
+        let hook = directory.join(".git/hooks/pre-commit");
+        fs::write(&hook, "#!/bin/sh\nsleep 5\n").expect("write hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))
+                .expect("make the hook executable");
+        }
+        fs::write(directory.join("file.txt"), "content").expect("write file");
+        let _ = Command::new("git")
+            .args(["add", "file.txt"])
+            .current_dir(&directory)
+            .output();
+        let (events, mut receiver) = mpsc::channel::<ToolFinished>(8);
+        let server = GitServer::new(
+            events,
+            Directory::new(directory.clone()).expect("the temp repo is a directory"),
+        );
+
+        let task = server.spawn_commit_task("feat: a slow commit".to_owned(), false);
+        server
+            .tasks
+            .cancel_task(&task.task_id)
+            .expect("the task is cancelled");
+
+        let mut cancelled = false;
+        for _ in 0..100 {
+            let state = server
+                .tasks
+                .get_task(&task.task_id)
+                .expect("the task exists");
+            if state.status().is_terminal() {
+                assert_eq!(rmcp::model::TaskStatus::Cancelled, state.status());
+                cancelled = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(cancelled, "the cancelled task reaches a terminal state");
+
+        // A commit that never ran is not a completion fact: the runner
+        // observes nothing, and the entry tool stays pending.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "a cancelled commit reports no fact"
+        );
+        let _ = fs::remove_dir_all(directory);
     }
 }
