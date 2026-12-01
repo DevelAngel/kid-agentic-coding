@@ -747,6 +747,14 @@ pub trait InitialWorkflow {
     fn initial() -> Self;
 }
 
+/// The prompt a continuation tool sends into a stopped workflow's
+/// session: the session's history holds the task and the progress, so
+/// the continuation stays bare.
+#[must_use]
+pub fn continuation_prompt() -> WorkflowPrompt {
+    WorkflowPrompt::new("Continue.".to_owned())
+}
+
 pub trait WorkflowPromptProvider {
     fn prompt(&self, prompt: String) -> WorkflowPrompt;
 }
@@ -1015,8 +1023,24 @@ impl Workflow<Explore, Started> {
     /// ([`system_prompt`](Self::system_prompt)); the request varies per
     /// exploration and is all that is left here.
     pub fn initial_prompt(&self) -> WorkflowPrompt {
-        let ExploreRequest { cwd, question } = &self.kind.request;
+        Self::entry_prompt(&self.kind.request)
+    }
+
+    /// The explore session's data prompt for `request`: the entry
+    /// request's data, as a first start and a resumed run alike carry
+    /// it.
+    pub fn entry_prompt(request: &ExploreRequest) -> WorkflowPrompt {
+        let ExploreRequest { cwd, question } = request;
         WorkflowPrompt::new(format!("Explore {cwd}.\n\nQuestion: {question}"))
+    }
+}
+
+impl Workflow<Explore, Running> {
+    /// The prompt a stopped explore session resumes with: the new
+    /// entry request's data, as a first start would carry it — the
+    /// session's history holds the progress so far.
+    pub fn resume_prompt(request: &ExploreRequest) -> WorkflowPrompt {
+        Workflow::<Explore, Started>::entry_prompt(request)
     }
 }
 
@@ -1064,8 +1088,24 @@ impl Workflow<Implement, Started> {
     /// ([`system_prompt`](Self::system_prompt)); the request varies per
     /// task and is all that is left here.
     pub fn initial_prompt(&self) -> WorkflowPrompt {
-        let ImplementRequest { cwd, task } = &self.kind.request;
+        Self::entry_prompt(&self.kind.request)
+    }
+
+    /// The implement session's data prompt for `request`: the entry
+    /// request's data, as a first start and a resumed run alike carry
+    /// it.
+    pub fn entry_prompt(request: &ImplementRequest) -> WorkflowPrompt {
+        let ImplementRequest { cwd, task } = request;
         WorkflowPrompt::new(format!("Implement in {cwd}.\n\nTask: {task}"))
+    }
+}
+
+impl Workflow<Implement, Running> {
+    /// The prompt a stopped implement session resumes with: the new
+    /// entry request's data, as a first start would carry it — the
+    /// session's history holds the progress so far.
+    pub fn resume_prompt(request: &ImplementRequest) -> WorkflowPrompt {
+        Workflow::<Implement, Started>::entry_prompt(request)
     }
 }
 
@@ -1117,15 +1157,31 @@ impl Workflow<Verify, Started> {
     /// ([`system_prompt`](Self::system_prompt)); the request varies per
     /// review and is all that is left here.
     pub fn initial_prompt(&self) -> WorkflowPrompt {
+        Self::entry_prompt(&self.kind.request)
+    }
+
+    /// The verify session's data prompt for `request`: the entry
+    /// request's data, as a first start and a resumed run alike carry
+    /// it.
+    pub fn entry_prompt(request: &VerifyRequest) -> WorkflowPrompt {
         let VerifyRequest {
             cwd,
             tldr,
             why,
             what,
-        } = &self.kind.request;
+        } = request;
         WorkflowPrompt::new(format!(
             "Verify the change in {cwd}.\n\nTL;DR: {tldr}\nWhy: {why}\nWhat: {what}"
         ))
+    }
+}
+
+impl Workflow<Verify, Running> {
+    /// The prompt a stopped verify session resumes with: the new
+    /// entry request's data, as a first start would carry it — the
+    /// session's history holds the progress so far.
+    pub fn resume_prompt(request: &VerifyRequest) -> WorkflowPrompt {
+        Workflow::<Verify, Started>::entry_prompt(request)
     }
 }
 
@@ -1176,10 +1232,26 @@ impl Workflow<Review, Started> {
     /// ([`system_prompt`](Self::system_prompt)); the request varies per
     /// review and is all that is left here.
     pub fn initial_prompt(&self) -> WorkflowPrompt {
-        let ReviewRequest { cwd, spec, what } = &self.kind.request;
+        Self::entry_prompt(&self.kind.request)
+    }
+
+    /// The review session's data prompt for `request`: the entry
+    /// request's data, as a first start and a resumed run alike carry
+    /// it.
+    pub fn entry_prompt(request: &ReviewRequest) -> WorkflowPrompt {
+        let ReviewRequest { cwd, spec, what } = request;
         WorkflowPrompt::new(format!(
             "Review the change in {cwd} against the spec.\n\nSpec: {spec}\nChange: {what}"
         ))
+    }
+}
+
+impl Workflow<Review, Running> {
+    /// The prompt a stopped review session resumes with: the new
+    /// entry request's data, as a first start would carry it — the
+    /// session's history holds the progress so far.
+    pub fn resume_prompt(request: &ReviewRequest) -> WorkflowPrompt {
+        Workflow::<Review, Started>::entry_prompt(request)
     }
 }
 
@@ -1260,8 +1332,24 @@ impl Workflow<Specify, Started> {
     /// ([`system_prompt`](Self::system_prompt)); the request varies per
     /// task and is all that is left here.
     pub fn initial_prompt(&self) -> WorkflowPrompt {
-        let SpecifyRequest { cwd, task } = &self.kind.request;
+        Self::entry_prompt(&self.kind.request)
+    }
+
+    /// The specify session's data prompt for `request`: the entry
+    /// request's data, as a first start and a resumed run alike carry
+    /// it.
+    pub fn entry_prompt(request: &SpecifyRequest) -> WorkflowPrompt {
+        let SpecifyRequest { cwd, task } = request;
         WorkflowPrompt::new(format!("Specify {cwd}.\n\nTask: {task}"))
+    }
+}
+
+impl Workflow<Specify, Running> {
+    /// The prompt a stopped specify session resumes with: the new
+    /// entry request's data, as a first start would carry it — the
+    /// session's history holds the progress so far.
+    pub fn resume_prompt(request: &SpecifyRequest) -> WorkflowPrompt {
+        Workflow::<Specify, Started>::entry_prompt(request)
     }
 }
 
@@ -1298,13 +1386,20 @@ impl Workflow<CommitFix, Started> {
     /// ([`system_prompt`](Self::system_prompt)); the request varies per
     /// fix and is all that is left here.
     pub fn initial_prompt(&self) -> WorkflowPrompt {
+        Self::entry_prompt(&self.kind.request)
+    }
+
+    /// The fix session's data prompt for `request`: the entry
+    /// request's data, as a first start and a resumed run alike carry
+    /// it.
+    pub fn entry_prompt(request: &CommitFixRequest) -> WorkflowPrompt {
         let CommitFixRequest {
             cwd,
             tldr,
             why,
             what,
             amend,
-        } = &self.kind.request;
+        } = request;
         let commit = if *amend {
             "amend the previous commit"
         } else {
@@ -1314,6 +1409,15 @@ impl Workflow<CommitFix, Started> {
             "Commit the changes in {cwd}.\n\n\
              TL;DR: {tldr}\nWhy: {why}\nWhat: {what}\nCommit: {commit}"
         ))
+    }
+}
+
+impl Workflow<CommitFix, Running> {
+    /// The prompt a stopped fix session resumes with: the new entry
+    /// request's data, as a first start would carry it — the session's
+    /// history holds the progress so far.
+    pub fn resume_prompt(request: &CommitFixRequest) -> WorkflowPrompt {
+        Workflow::<CommitFix, Started>::entry_prompt(request)
     }
 }
 
@@ -2180,5 +2284,51 @@ mod tests {
                 definition.name()
             );
         }
+    }
+
+    #[test]
+    fn the_resume_prompt_composes_the_entry_requests_data() {
+        // The resume prompt of a stopped session is the new entry
+        // request's data, composed as a first start would compose it.
+        let explore =
+            ExploreRequest::new("/docs", "Where does the parser live?").expect("valid parameters");
+        assert_eq!(
+            Workflow::<Explore, Running>::resume_prompt(&explore).into_inner(),
+            "Explore /docs.\n\nQuestion: Where does the parser live?"
+        );
+
+        let implement =
+            ImplementRequest::new("/src", "Add a cache behind a trait.").expect("valid parameters");
+        assert_eq!(
+            Workflow::<Implement, Running>::resume_prompt(&implement).into_inner(),
+            "Implement in /src.\n\nTask: Add a cache behind a trait."
+        );
+
+        let verify = VerifyRequest::new("/src", "Summary", "Motivation", "Change")
+            .expect("valid parameters");
+        assert_eq!(
+            Workflow::<Verify, Running>::resume_prompt(&verify).into_inner(),
+            "Verify the change in /src.\n\nTL;DR: Summary\nWhy: Motivation\nWhat: Change"
+        );
+
+        let review = ReviewRequest::new("/src", "The requirements.", "The change.")
+            .expect("valid parameters");
+        assert_eq!(
+            Workflow::<Review, Running>::resume_prompt(&review).into_inner(),
+            "Review the change in /src against the spec.\n\nSpec: The requirements.\nChange: The change."
+        );
+
+        let specify = SpecifyRequest::new("/docs", "Specify the cache.").expect("valid parameters");
+        assert_eq!(
+            Workflow::<Specify, Running>::resume_prompt(&specify).into_inner(),
+            "Specify /docs.\n\nTask: Specify the cache."
+        );
+
+        let fix = CommitFixRequest::new("/repo", "Summary", "Motivation", "Change", true)
+            .expect("valid parameters");
+        assert_eq!(
+            Workflow::<CommitFix, Running>::resume_prompt(&fix).into_inner(),
+            "Commit the changes in /repo.\n\nTL;DR: Summary\nWhy: Motivation\nWhat: Change\nCommit: amend the previous commit"
+        );
     }
 }

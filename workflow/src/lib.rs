@@ -21,5 +21,5 @@ pub use workflow::{
     Implement, ImplementRequest, InitialWorkflow, ParameterError, Planning, Programming, Question,
     RepoLocation, Review, ReviewRequest, Running, SessionContract, Spec, Specify, SpecifyRequest,
     Started, Task, Tldr, Verify, VerifyRequest, What, Why, Workflow, WorkflowCompletionReason,
-    WorkflowDefinition, WorkflowName, WorkflowPrompt, WorkflowPromptProvider,
+    WorkflowDefinition, WorkflowName, WorkflowPrompt, WorkflowPromptProvider, continuation_prompt,
 };

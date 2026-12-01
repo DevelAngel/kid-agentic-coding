@@ -1931,6 +1931,7 @@ dependencies = [
  "kid-agentic-coding-verify-open-mcp",
  "kid-agentic-coding-verify-tools-mcp",
  "kid-agentic-coding-workflow",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

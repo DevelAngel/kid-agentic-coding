@@ -131,6 +131,17 @@ pub enum TurnReport {
         /// The closed session.
         session: SessionId,
     },
+    /// A workflow's entry call gave up without its task — a blocking
+    /// client's tool-call timeout, most commonly — and the runner
+    /// stopped the workflow: the session stays alive and awaits the
+    /// resume the next entry call brings. The text is a notice on the
+    /// workflow's tab.
+    Notice {
+        /// The workflow session the notice names.
+        session: SessionId,
+        /// The notice's text.
+        text: String,
+    },
     /// The run has ended (for example the workflow completed); the input
     /// is locked and the text is a notice for the main tab.
     Ended(String),
@@ -889,6 +900,11 @@ impl State {
                     self.transcript.activate_index(0);
                 }
             }
+            TurnReport::Notice { session, text } => {
+                let index = self.ensure_tab(&session);
+                self.scrolls[index] = Scroll::default();
+                self.transcript.notice_on(&session, text);
+            }
             TurnReport::Ended(text) => {
                 self.acting.fill(false);
                 self.ended = true;
@@ -1362,6 +1378,26 @@ mod tests {
 
         assert!(!state.acting());
         assert!(!state.ended);
+    }
+
+    #[test]
+    fn a_notice_report_notices_the_session() {
+        let mut state = state_with_fix_tab();
+        state.apply_report(TurnReport::Notice {
+            session: SessionId::from("verify-1"),
+            text: "The entry call gave up".to_owned(),
+        });
+
+        // The notice lands on the workflow's tab, not the main tab.
+        let index = state
+            .transcript
+            .tab_of(&SessionId::from("verify-1"))
+            .expect("the notice opened the workflow's tab");
+        state.transcript.activate_index(index);
+        let Some(Entry::Notice(notice)) = state.transcript.entries().last() else {
+            panic!("the notice shows on the workflow's tab");
+        };
+        assert_eq!(notice, "The entry call gave up");
     }
 
     fn state_with_fix_tab() -> State {
