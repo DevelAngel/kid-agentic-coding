@@ -47,7 +47,7 @@ async fn the_rust_server_exposes_the_rust_tools_over_http() {
             "cargo_clippy",
             "cargo_deny_check",
             "cargo_fmt",
-            "cargo_test",
+            "cargo_nextest",
             "cargo_test_target",
         ]
     );

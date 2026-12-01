@@ -221,11 +221,11 @@ impl RustServer {
             open_world_hint = false
         )
     )]
-    async fn cargo_test(
+    async fn cargo_nextest(
         &self,
         _params: Parameters<RustToolParams>,
     ) -> Result<Json<RustToolResult>, McpError> {
-        self.run_named("cargo_test").await
+        self.run_named("cargo_nextest").await
     }
 
     #[tool(
@@ -301,7 +301,7 @@ fn cargo_operation(tool: &str) -> Option<(Vec<String>, &'static str, Option<&'st
             Some("cargo"),
         )),
         "cargo_clippy" => Some((args(&["clippy"]), "cargo clippy", Some("clippy"))),
-        "cargo_test" => Some((
+        "cargo_nextest" => Some((
             args(&["nextest", "run", "--cargo-quiet"]),
             "cargo nextest",
             Some("cargo-nextest"),
@@ -543,7 +543,7 @@ mod tests {
             "cargo_fmt",
             "cargo_check",
             "cargo_clippy",
-            "cargo_test",
+            "cargo_nextest",
             "cargo_deny_check",
         ] {
             assert!(
