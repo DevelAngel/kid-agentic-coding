@@ -1,5 +1,5 @@
-//! The rust workspace tools as their own MCP library: check, lint,
-//! and test.
+//! The rust workspace tools as their own MCP library: format, check,
+//! lint, and test.
 //!
 //! The server is bound to a validated directory and runs `cargo` in
 //! it without re-checking. The ADE attaches it to a session only when
@@ -130,6 +130,13 @@ mod wire {
     #[derive(Default, Deserialize, JsonSchema)]
     pub(crate) struct RustToolParams {}
 
+    #[derive(Default, Deserialize, JsonSchema)]
+    pub(crate) struct RustTestTargetParams {
+        /// Name of the test target (the file in `tests/` without `.rs`).
+        /// Defaults to `integration`.
+        pub(crate) test_name: Option<String>,
+    }
+
     #[derive(Serialize, JsonSchema)]
     pub(crate) struct RustToolResult {
         pub(crate) status: i32,
@@ -137,7 +144,7 @@ mod wire {
         pub(crate) stderr: String,
     }
 }
-use wire::{RustToolParams, RustToolResult};
+use wire::{RustTestTargetParams, RustToolParams, RustToolResult};
 
 #[derive(Serialize)]
 struct RustToolError {
@@ -154,7 +161,24 @@ impl RustToolError {
 #[tool_router]
 impl RustServer {
     #[tool(
-        description = "Check the whole Rust workspace, including test targets. Clients that declare the tasks extension capability receive a task handle while the command runs in the background",
+        description = "Format the rust code. Clients that declare the tasks extension capability receive a task handle while the command runs in the background",
+        annotations(
+            title = "Rust Formatting",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn cargo_fmt(
+        &self,
+        _params: Parameters<RustToolParams>,
+    ) -> Result<Json<RustToolResult>, McpError> {
+        self.run_named("cargo_fmt").await
+    }
+
+    #[tool(
+        description = "Check that the whole project still compiles, including tests. Clients that declare the tasks extension capability receive a task handle while the command runs in the background",
         annotations(
             title = "Rust Check",
             read_only_hint = true,
@@ -163,25 +187,15 @@ impl RustServer {
             open_world_hint = false
         )
     )]
-    async fn rust_check(
+    async fn cargo_check(
         &self,
         _params: Parameters<RustToolParams>,
     ) -> Result<Json<RustToolResult>, McpError> {
-        run_cargo(
-            self.workspace.as_path(),
-            &[
-                "check".to_owned(),
-                "--quiet".to_owned(),
-                "--all-targets".to_owned(),
-            ],
-            "cargo check",
-            None,
-        )
-        .await
+        self.run_named("cargo_check").await
     }
 
     #[tool(
-        description = "Run Clippy and report style/correctness issues. Clients that declare the tasks extension capability receive a task handle while the command runs in the background",
+        description = "Run the linter (Clippy) and report style/correctness issues. Clients that declare the tasks extension capability receive a task handle while the command runs in the background",
         annotations(
             title = "Rust Lint",
             read_only_hint = true,
@@ -190,42 +204,84 @@ impl RustServer {
             open_world_hint = false
         )
     )]
-    async fn rust_lint(
+    async fn cargo_clippy(
         &self,
         _params: Parameters<RustToolParams>,
     ) -> Result<Json<RustToolResult>, McpError> {
-        run_cargo(
-            self.workspace.as_path(),
-            &["clippy".to_owned()],
-            "cargo clippy",
-            None,
-        )
-        .await
+        self.run_named("cargo_clippy").await
     }
 
     #[tool(
-        description = "Run the full Rust test suite. Clients that declare the tasks extension capability receive a task handle while the tests run in the background",
+        description = "Run the test suite with nextest (all libtest-harness targets: unit and integration tests). Nextest cannot run targets with `harness = false` (e.g. Cucumber BDD tests) — use cargo_test_target for those. Clients that declare the tasks extension capability receive a task handle while the tests run in the background",
         annotations(
-            title = "Rust Test",
+            title = "Rust Test (Nextest)",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
             open_world_hint = false
         )
     )]
-    async fn rust_test(
+    async fn cargo_test(
         &self,
         _params: Parameters<RustToolParams>,
     ) -> Result<Json<RustToolResult>, McpError> {
+        self.run_named("cargo_test").await
+    }
+
+    #[tool(
+        description = "Run a single named test target (e.g. the integration tests) with all features enabled: `cargo test --all-features --test <name>`. The test target name defaults to `integration` but can be overridden per project via `test_name`. Unlike nextest, plain cargo test also runs `harness = false` targets (e.g. Cucumber BDD tests). Clients that declare the tasks extension capability receive a task handle while the tests run in the background",
+        annotations(
+            title = "Rust Test (Target)",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn cargo_test_target(
+        &self,
+        Parameters(params): Parameters<RustTestTargetParams>,
+    ) -> Result<Json<RustToolResult>, McpError> {
+        let (args, operation, missing_dependency) = target_operation(&params.test_name);
         run_cargo(
             self.workspace.as_path(),
-            &[
-                "nextest".to_owned(),
-                "run".to_owned(),
-                "--cargo-quiet".to_owned(),
-            ],
-            "cargo nextest",
-            Some("cargo-nextest"),
+            &args,
+            operation,
+            missing_dependency,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Check dependency bans/licences with `cargo deny check bans`. Clients that declare the tasks extension capability receive a task handle while the command runs in the background",
+        annotations(
+            title = "Rust Deny (Bans)",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn cargo_deny_check(
+        &self,
+        _params: Parameters<RustToolParams>,
+    ) -> Result<Json<RustToolResult>, McpError> {
+        self.run_named("cargo_deny_check").await
+    }
+
+    /// Runs the cargo operation `tool` names, in the bound workspace.
+    async fn run_named(&self, tool: &str) -> Result<Json<RustToolResult>, McpError> {
+        let Some((args, operation, missing_dependency)) = cargo_operation(tool) else {
+            return Err(McpError::invalid_params(
+                format!("`{tool}` names no cargo operation"),
+                None,
+            ));
+        };
+        run_cargo(
+            self.workspace.as_path(),
+            &args,
+            operation,
+            missing_dependency,
         )
         .await
     }
@@ -233,23 +289,49 @@ impl RustServer {
 
 /// The cargo operation a tool name names, as its arguments, its
 /// operation label, and the missing-dependency hint a failed spawn
-/// reports.
+/// reports. The `cargo_test_target` operation is not covered here: its
+/// arguments depend on the call's `test_name` parameter.
 fn cargo_operation(tool: &str) -> Option<(Vec<String>, &'static str, Option<&'static str>)> {
     let args = |values: &[&str]| values.iter().map(ToString::to_string).collect();
     match tool {
-        "rust_check" => Some((
+        "cargo_fmt" => Some((args(&["fmt"]), "cargo fmt", Some("rustfmt"))),
+        "cargo_check" => Some((
             args(&["check", "--quiet", "--all-targets"]),
             "cargo check",
-            None,
+            Some("cargo"),
         )),
-        "rust_lint" => Some((args(&["clippy"]), "cargo clippy", None)),
-        "rust_test" => Some((
+        "cargo_clippy" => Some((args(&["clippy"]), "cargo clippy", Some("clippy"))),
+        "cargo_test" => Some((
             args(&["nextest", "run", "--cargo-quiet"]),
             "cargo nextest",
             Some("cargo-nextest"),
         )),
+        "cargo_deny_check" => Some((
+            args(&["deny", "check", "bans"]),
+            "cargo deny check bans",
+            Some("cargo-deny"),
+        )),
         _ => None,
     }
+}
+
+/// The `cargo_test_target` operation for `test_name`, which defaults
+/// to the integration tests. Unlike nextest, plain cargo test also
+/// runs `harness = false` targets, the cucumber suites among them.
+fn target_operation(
+    test_name: &Option<String>,
+) -> (Vec<String>, &'static str, Option<&'static str>) {
+    let test_name = test_name.as_deref().unwrap_or("integration").to_owned();
+    (
+        vec![
+            "test".to_owned(),
+            "--all-features".to_owned(),
+            "--test".to_owned(),
+            test_name,
+        ],
+        "cargo test --all-features",
+        Some("cargo"),
+    )
 }
 
 /// The typed result's model-facing shape: the payload as JSON text.
@@ -286,12 +368,25 @@ impl ServerHandler for RustServer {
         let client_supports_tasks = context
             .client_capabilities()
             .is_some_and(|caps| caps.supports_tasks());
-        if client_supports_tasks
-            && let Some((args, operation, missing_dependency)) =
-                cargo_operation(request.name.as_ref())
-        {
-            let task = self.spawn_cargo_task(args, operation.to_owned(), missing_dependency);
-            return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
+        if client_supports_tasks {
+            let operation = if request.name.as_ref() == "cargo_test_target" {
+                let params: RustTestTargetParams = serde_json::from_value(
+                    serde_json::Value::Object(request.arguments.clone().unwrap_or_default()),
+                )
+                .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+                let (args, operation, missing_dependency) = target_operation(&params.test_name);
+                Some((args, operation.to_owned(), missing_dependency))
+            } else {
+                cargo_operation(request.name.as_ref()).map(
+                    |(args, operation, missing_dependency)| {
+                        (args, operation.to_owned(), missing_dependency)
+                    },
+                )
+            };
+            if let Some((args, operation, missing_dependency)) = operation {
+                let task = self.spawn_cargo_task(args, operation, missing_dependency);
+                return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
+            }
         }
 
         let tool_call_context =
@@ -444,13 +539,40 @@ mod tests {
 
     #[test]
     fn every_tool_names_a_cargo_operation() {
-        for tool in ["rust_check", "rust_lint", "rust_test"] {
+        for tool in [
+            "cargo_fmt",
+            "cargo_check",
+            "cargo_clippy",
+            "cargo_test",
+            "cargo_deny_check",
+        ] {
             assert!(
                 cargo_operation(tool).is_some(),
                 "{tool} runs as a cargo task"
             );
         }
+        // The target operation depends on the call's test_name, so it
+        // is not part of the static mapping.
+        assert!(cargo_operation("cargo_test_target").is_none());
         assert!(cargo_operation("unknown").is_none());
+    }
+
+    #[test]
+    fn the_target_operation_defaults_to_the_integration_tests() {
+        let (args, operation, missing_dependency) = target_operation(&None);
+
+        assert_eq!(
+            args,
+            ["test", "--all-features", "--test", "integration"]
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(operation, "cargo test --all-features");
+        assert_eq!(missing_dependency, Some("cargo"));
+
+        let (args, ..) = target_operation(&Some("explore_workflow".to_owned()));
+        assert!(args.contains(&"explore_workflow".to_owned()));
     }
 
     #[test]
