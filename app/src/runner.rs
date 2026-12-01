@@ -1267,6 +1267,49 @@ async fn open_fix(
             }
         }
     }
+    // The fix session's file tools start now, bound to the chosen
+    // repository: reading is nothing to approve; the writes are — the
+    // fix is one of the sessions a human approved for writes.
+    let fs_workspace =
+        match fs_tools::Workspace::new(repo.clone(), fs_tools::Workspace::ignore_for(&repo)) {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                let _ = request.verdict.send(CommitFixVerdict::Rejected {
+                    reason: format!(
+                        "the fix session's file tools could not be bound to the repository: {error}"
+                    ),
+                });
+                return None;
+            }
+        };
+    let fs_read_server = match fs_tools::read::serve(fs_workspace.clone()).await {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = request.verdict.send(CommitFixVerdict::Rejected {
+                reason: format!("the fix session's file tools could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    fix_servers.push(HttpServer {
+        name: fs_tools::read::SERVER_NAME.to_owned(),
+        url: ServerUrl::new(fs_read_server.url.clone())
+            .expect("the bound fs read tools server advertises a loopback http URL"),
+    });
+    let fs_write_server = match fs_tools::write::serve(fs_workspace).await {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = request.verdict.send(CommitFixVerdict::Rejected {
+                reason: format!("the fix session's file tools could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    fix_servers.push(HttpServer {
+        name: fs_tools::write::SERVER_NAME.to_owned(),
+        url: ServerUrl::new(fs_write_server.url.clone())
+            .expect("the bound fs write tools server advertises a loopback http URL"),
+    });
     // The fix session's question tool starts with it: the agent can
     // ask the user questions whatever workflow runs.
     let question = match QuestionTools::start().await {
@@ -1401,7 +1444,9 @@ async fn open_fix(
         verdict: Some(request.verdict),
         turn: Some(turn),
         git_server,
+        fs_read_server,
         rust_server,
+        fs_write_server,
         question_server,
         phase: Ongoing(started.run()),
     })
@@ -1491,6 +1536,31 @@ async fn open_explore(
                 return None;
             }
         };
+    // The exploration session's file-read tools start now, bound to
+    // the chosen directory: reading is nothing to approve.
+    let fs_workspace = match fs_tools::Workspace::new(
+        directory.clone(),
+        fs_tools::Workspace::ignore_for(&directory),
+    ) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            let _ = request.verdict.send(ExploreVerdict::Rejected {
+                reason: format!(
+                    "the explore session's file tools could not be bound to the directory: {error}"
+                ),
+            });
+            return None;
+        }
+    };
+    let fs_read_server = match fs_tools::read::serve(fs_workspace).await {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = request.verdict.send(ExploreVerdict::Rejected {
+                reason: format!("the explore session's file tools could not be started: {error}"),
+            });
+            return None;
+        }
+    };
     // The exploration session's question tool starts with it: the
     // agent can ask the user questions whatever workflow runs.
     let question = match QuestionTools::start().await {
@@ -1559,6 +1629,12 @@ async fn open_explore(
                         name: explore_tools::SERVER_NAME.to_owned(),
                         url: ServerUrl::new(explore_server.url.clone()).expect(
                             "the bound explore tools server advertises a loopback http URL",
+                        ),
+                    },
+                    HttpServer {
+                        name: fs_tools::read::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(fs_read_server.url.clone()).expect(
+                            "the bound fs read tools server advertises a loopback http URL",
                         ),
                     },
                     question.http(),
@@ -1639,6 +1715,7 @@ async fn open_explore(
         verdict: Some(request.verdict),
         turn: Some(turn),
         explore_server,
+        fs_read_server,
         question_server,
         phase: Exploring(started.run()),
     })
@@ -1773,6 +1850,51 @@ async fn open_implement(
             }
         }
     }
+    // The task session's file tools start now, bound to the chosen
+    // directory: reading is nothing to approve; the writes are — the
+    // task is one of the sessions a human approved for writes.
+    let fs_workspace = match fs_tools::Workspace::new(
+        directory.clone(),
+        fs_tools::Workspace::ignore_for(&directory),
+    ) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            let _ = request.verdict.send(ImplementVerdict::Rejected {
+                reason: format!(
+                    "the implement session's file tools could not be bound to the directory: {error}"
+                ),
+            });
+            return None;
+        }
+    };
+    let fs_read_server = match fs_tools::read::serve(fs_workspace.clone()).await {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = request.verdict.send(ImplementVerdict::Rejected {
+                reason: format!("the implement session's file tools could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    servers.push(HttpServer {
+        name: fs_tools::read::SERVER_NAME.to_owned(),
+        url: ServerUrl::new(fs_read_server.url.clone())
+            .expect("the bound fs read tools server advertises a loopback http URL"),
+    });
+    let fs_write_server = match fs_tools::write::serve(fs_workspace).await {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = request.verdict.send(ImplementVerdict::Rejected {
+                reason: format!("the implement session's file tools could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    servers.push(HttpServer {
+        name: fs_tools::write::SERVER_NAME.to_owned(),
+        url: ServerUrl::new(fs_write_server.url.clone())
+            .expect("the bound fs write tools server advertises a loopback http URL"),
+    });
     // The task runs in its own agent process: OpenCode registers the
     // MCP servers of a session for the whole instance, so a session on
     // the main process would also see the entry tools — and the
@@ -1897,7 +2019,9 @@ async fn open_implement(
         verdict: Some(request.verdict),
         turn: Some(turn),
         implement_server,
+        fs_read_server,
         rust_server,
+        fs_write_server,
         question_server,
         phase: Implementing(started.run()),
     })
@@ -2000,6 +2124,36 @@ async fn open_verify(
         url: ServerUrl::new(verify_server.url.clone())
             .expect("the bound verify tools server advertises a loopback http URL"),
     }];
+    // The verification session's file-read tools start now, bound to
+    // the chosen directory: reading is nothing to approve.
+    let fs_workspace = match fs_tools::Workspace::new(
+        directory.clone(),
+        fs_tools::Workspace::ignore_for(&directory),
+    ) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            let _ = request.verdict.send(VerifyVerdict::Rejected {
+                reason: format!(
+                    "the verify session's file tools could not be bound to the directory: {error}"
+                ),
+            });
+            return None;
+        }
+    };
+    let fs_read_server = match fs_tools::read::serve(fs_workspace).await {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = request.verdict.send(VerifyVerdict::Rejected {
+                reason: format!("the verify session's file tools could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    servers.push(HttpServer {
+        name: fs_tools::read::SERVER_NAME.to_owned(),
+        url: ServerUrl::new(fs_read_server.url.clone())
+            .expect("the bound fs read tools server advertises a loopback http URL"),
+    });
     // The verify session's question tool starts with it: the agent can
     // ask the user questions whatever workflow runs.
     let question = match QuestionTools::start().await {
@@ -2160,6 +2314,7 @@ async fn open_verify(
         verdict: Some(request.verdict),
         turn: Some(turn),
         verify_server,
+        fs_read_server,
         rust_server,
         question_server,
         phase: Verifying(started.run()),
@@ -2249,6 +2404,31 @@ async fn open_review(
                 return None;
             }
         };
+    // The review session's file-read tools start now, bound to the
+    // chosen directory: reading is nothing to approve.
+    let fs_workspace = match fs_tools::Workspace::new(
+        directory.clone(),
+        fs_tools::Workspace::ignore_for(&directory),
+    ) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            let _ = request.verdict.send(ReviewVerdict::Rejected {
+                reason: format!(
+                    "the review session's file tools could not be bound to the directory: {error}"
+                ),
+            });
+            return None;
+        }
+    };
+    let fs_read_server = match fs_tools::read::serve(fs_workspace).await {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = request.verdict.send(ReviewVerdict::Rejected {
+                reason: format!("the review session's file tools could not be started: {error}"),
+            });
+            return None;
+        }
+    };
     // The spec check reads and judges; it builds and runs nothing,
     // so no rust tools attach here — the review stays purely read-only.
     // The review session's question tool starts with it: the agent can
@@ -2318,6 +2498,12 @@ async fn open_review(
                         name: review_tools::SERVER_NAME.to_owned(),
                         url: ServerUrl::new(review_server.url.clone())
                             .expect("the bound review tools server advertises a loopback http URL"),
+                    },
+                    HttpServer {
+                        name: fs_tools::read::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(fs_read_server.url.clone()).expect(
+                            "the bound fs read tools server advertises a loopback http URL",
+                        ),
                     },
                     question.http(),
                 ],
@@ -2394,6 +2580,7 @@ async fn open_review(
         verdict: Some(request.verdict),
         turn: Some(turn),
         review_server,
+        fs_read_server,
         question_server,
         phase: Reviewing(started.run()),
     })
@@ -3439,11 +3626,25 @@ struct Fix<Phase> {
         reason = "the running server must outlive the turn to keep serving the fix session"
     )]
     git_server: git_tools::RunningServer,
+    /// Keeps the fix session's file-read tools alive; dropped with
+    /// the fix.
+    #[allow(
+        dead_code,
+        reason = "the fs read tools server lives as long as the fix session"
+    )]
+    fs_read_server: fs_tools::RunningServer,
     #[allow(
         dead_code,
         reason = "the rust tools server lives as long as the fix session"
     )]
     rust_server: Option<rust_tools::RunningServer>,
+    /// Keeps the fix session's file-write tools alive; dropped with
+    /// the fix.
+    #[allow(
+        dead_code,
+        reason = "the fs write tools server lives as long as the fix session"
+    )]
+    fs_write_server: fs_tools::RunningServer,
     /// Keeps the fix session's question tool alive; dropped with the
     /// fix.
     #[allow(
@@ -3478,7 +3679,9 @@ impl<From> Fix<From> {
             verdict: self.verdict,
             turn: self.turn,
             git_server: self.git_server,
+            fs_read_server: self.fs_read_server,
             rust_server: self.rust_server,
+            fs_write_server: self.fs_write_server,
             question_server: self.question_server,
             phase,
         }
@@ -3530,7 +3733,9 @@ impl Fix<Ongoing> {
             verdict,
             turn,
             git_server,
+            fs_read_server,
             rust_server,
+            fs_write_server,
             question_server,
             phase: Ongoing(running),
         } = self;
@@ -3544,7 +3749,9 @@ impl Fix<Ongoing> {
                     verdict,
                     turn,
                     git_server,
+                    fs_read_server,
                     rust_server,
+                    fs_write_server,
                     question_server,
                     phase: Terminal::Committed(completed),
                 })
@@ -3556,7 +3763,9 @@ impl Fix<Ongoing> {
                 verdict,
                 turn,
                 git_server,
+                fs_read_server,
                 rust_server,
+                fs_write_server,
                 question_server,
                 phase: Ongoing(running),
             }),
@@ -3640,6 +3849,13 @@ struct Exploration<Phase> {
         reason = "the running server must outlive the turn to keep serving the explore session"
     )]
     explore_server: explore_tools::RunningServer,
+    /// Keeps the exploration session's file-read tools alive; dropped
+    /// with the exploration.
+    #[allow(
+        dead_code,
+        reason = "the fs read tools server lives as long as the exploration"
+    )]
+    fs_read_server: fs_tools::RunningServer,
     /// Keeps the explore session's question tool alive; dropped with
     /// the exploration.
     #[allow(
@@ -3678,6 +3894,7 @@ impl<From> Exploration<From> {
             verdict: self.verdict,
             turn: self.turn,
             explore_server: self.explore_server,
+            fs_read_server: self.fs_read_server,
             question_server: self.question_server,
             phase,
         }
@@ -3733,6 +3950,7 @@ impl Exploration<Exploring> {
             verdict,
             turn,
             explore_server,
+            fs_read_server,
             question_server,
             phase: Exploring(running),
         } = self;
@@ -3748,6 +3966,7 @@ impl Exploration<Exploring> {
                     verdict,
                     turn,
                     explore_server,
+                    fs_read_server,
                     question_server,
                     phase: ExploredTerminal::Answered { completed, summary },
                 })
@@ -3760,6 +3979,7 @@ impl Exploration<Exploring> {
                 verdict,
                 turn,
                 explore_server,
+                fs_read_server,
                 question_server,
                 phase: Exploring(running),
             }),
@@ -3906,6 +4126,13 @@ struct Implementation<Phase> {
         reason = "the running server must outlive the turn to keep serving the implement session"
     )]
     implement_server: implement_tools::RunningServer,
+    /// Keeps the implementation session's file-read tools alive;
+    /// dropped with the implementation.
+    #[allow(
+        dead_code,
+        reason = "the fs read tools server lives as long as the implement session"
+    )]
+    fs_read_server: fs_tools::RunningServer,
     /// Keeps the implement session's rust tools alive, when the
     /// directory holds a Rust project; dropped with the
     /// implementation.
@@ -3914,6 +4141,13 @@ struct Implementation<Phase> {
         reason = "the rust tools server lives as long as the implement session"
     )]
     rust_server: Option<rust_tools::RunningServer>,
+    /// Keeps the implementation session's file-write tools alive;
+    /// dropped with the implementation.
+    #[allow(
+        dead_code,
+        reason = "the fs write tools server lives as long as the implement session"
+    )]
+    fs_write_server: fs_tools::RunningServer,
     /// Keeps the implement session's question tool alive; dropped with
     /// the implementation.
     #[allow(
@@ -3953,8 +4187,10 @@ impl<From> Implementation<From> {
             verdict: self.verdict,
             turn: self.turn,
             implement_server: self.implement_server,
+            fs_read_server: self.fs_read_server,
             question_server: self.question_server,
             rust_server: self.rust_server,
+            fs_write_server: self.fs_write_server,
             phase,
         }
     }
@@ -4009,7 +4245,9 @@ impl Implementation<Implementing> {
             verdict,
             turn,
             implement_server,
+            fs_read_server,
             rust_server,
+            fs_write_server,
             question_server,
             phase: Implementing(running),
         } = self;
@@ -4025,7 +4263,9 @@ impl Implementation<Implementing> {
                     verdict,
                     turn,
                     implement_server,
+                    fs_read_server,
                     rust_server,
+                    fs_write_server,
                     question_server,
                     phase: ImplementedTerminal::Implemented { completed, summary },
                 })
@@ -4038,7 +4278,9 @@ impl Implementation<Implementing> {
                 verdict,
                 turn,
                 implement_server,
+                fs_read_server,
                 rust_server,
+                fs_write_server,
                 question_server,
                 phase: Implementing(running),
             }),
@@ -4152,6 +4394,13 @@ struct Verification<Phase> {
         reason = "the running server must outlive the turn to keep serving the verify session"
     )]
     verify_server: verify_tools::RunningServer,
+    /// Keeps the verification session's file-read tools alive; dropped
+    /// with the verification.
+    #[allow(
+        dead_code,
+        reason = "the fs read tools server lives as long as the verify session"
+    )]
+    fs_read_server: fs_tools::RunningServer,
     /// Keeps the verification's rust tools alive, when the directory
     /// holds a Rust project; dropped with the verification.
     #[allow(
@@ -4207,6 +4456,7 @@ impl<From> Verification<From> {
             verdict: self.verdict,
             turn: self.turn,
             verify_server: self.verify_server,
+            fs_read_server: self.fs_read_server,
             question_server: self.question_server,
             rust_server: self.rust_server,
             phase,
@@ -4263,6 +4513,7 @@ impl Verification<Verifying> {
             verdict,
             turn,
             verify_server,
+            fs_read_server,
             rust_server,
             question_server,
             phase: Verifying(running),
@@ -4279,6 +4530,7 @@ impl Verification<Verifying> {
                     verdict,
                     turn,
                     verify_server,
+                    fs_read_server,
                     rust_server,
                     question_server,
                     phase: VerifiedTerminal::Verified { completed, report },
@@ -4292,6 +4544,7 @@ impl Verification<Verifying> {
                 verdict,
                 turn,
                 verify_server,
+                fs_read_server,
                 rust_server,
                 question_server,
                 phase: Verifying(running),
@@ -4406,6 +4659,13 @@ struct SpecReview<Phase> {
         reason = "the running server must outlive the turn to keep serving the review session"
     )]
     review_server: review_tools::RunningServer,
+    /// Keeps the review session's file-read tools alive; dropped with
+    /// the review.
+    #[allow(
+        dead_code,
+        reason = "the fs read tools server lives as long as the review session"
+    )]
+    fs_read_server: fs_tools::RunningServer,
     /// Keeps the review session's question tool alive; dropped with
     /// the review.
     #[allow(
@@ -4446,6 +4706,7 @@ impl<From> SpecReview<From> {
             verdict: self.verdict,
             turn: self.turn,
             review_server: self.review_server,
+            fs_read_server: self.fs_read_server,
             question_server: self.question_server,
             phase,
         }
@@ -4501,6 +4762,7 @@ impl SpecReview<Reviewing> {
             verdict,
             turn,
             review_server,
+            fs_read_server,
             question_server,
             phase: Reviewing(running),
         } = self;
@@ -4516,6 +4778,7 @@ impl SpecReview<Reviewing> {
                     verdict,
                     turn,
                     review_server,
+                    fs_read_server,
                     question_server,
                     phase: ReviewedTerminal::Reviewed { completed, report },
                 })
@@ -4528,6 +4791,7 @@ impl SpecReview<Reviewing> {
                 verdict,
                 turn,
                 review_server,
+                fs_read_server,
                 question_server,
                 phase: Reviewing(running),
             }),
