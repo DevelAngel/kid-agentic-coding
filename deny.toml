@@ -9,7 +9,8 @@
 # Allowed dependency directions (wrapper lists below mirror this table):
 #
 #   paths            <- app, acp, git-tools-mcp, rust-tools-mcp,
-#                       explore-tools-mcp, implement-tools-mcp
+#                       explore-tools-mcp, implement-tools-mcp,
+#                       fs-tools-mcp
 #   log-buffer       <- app, tui
 #   confetti-mcp     <- acp
 #   git-tools-mcp    <- app, workflow
@@ -41,6 +42,7 @@ deny = [
         "kid-agentic-coding-rust-tools-mcp",
         "kid-agentic-coding-explore-tools-mcp",
         "kid-agentic-coding-implement-tools-mcp",
+        "kid-agentic-coding-fs-tools-mcp",
         "kid-agentic-coding-verify-tools-mcp",
         "kid-agentic-coding-review-tools-mcp",
         "kid-agentic-coding-specify-tools-mcp",
@@ -65,6 +67,9 @@ deny = [
     { crate = "kid-agentic-coding-question-tools-mcp", reason = "only app and workflow may wire the question tool server", wrappers = [
         "kid-agentic-coding-app",
         "kid-agentic-coding-workflow",
+    ] },
+    { crate = "kid-agentic-coding-fs-tools-mcp", reason = "only app may wire the fs read and write tool servers", wrappers = [
+        "kid-agentic-coding-app",
     ] },
 
     # Layer 2: domain modules.

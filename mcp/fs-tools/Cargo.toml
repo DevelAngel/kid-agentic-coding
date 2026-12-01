@@ -1,0 +1,25 @@
+[package]
+name = "kid-agentic-coding-fs-tools-mcp"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+glob.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
+nucleo-matcher.workspace = true
+paths.workspace = true
+regex.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+assert_fs.workspace = true
+indoc.workspace = true
