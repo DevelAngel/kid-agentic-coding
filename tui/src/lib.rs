@@ -6,11 +6,13 @@
 //! for the conversation — the initial prompt, the streamed observations,
 //! and interactive follow-up prompts — and restores it when the user quits.
 
+pub(crate) mod clipboard;
 mod layout;
 mod markdown;
 mod question;
 mod render;
 mod repo;
+pub(crate) mod selection;
 mod transcript;
 mod viewer;
 mod widgets;
