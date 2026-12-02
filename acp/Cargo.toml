@@ -12,6 +12,7 @@ agent-client-protocol.workspace = true
 confetti.workspace = true
 paths.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

@@ -5,7 +5,6 @@
 //! [`Directory::new`]: everything that holds a `Directory` — servers,
 //! sessions, tools — can rely on the path without checking again.
 
-use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -63,33 +62,22 @@ impl fmt::Display for Directory {
 }
 
 /// Why a path is not a [`Directory`].
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum DirectoryError {
     /// The path does not exist.
+    #[error("`{path}` does not exist", path = path.display())]
     NotFound { path: PathBuf },
     /// The path exists but is not a directory.
+    #[error("`{path}` is not a directory", path = path.display())]
     NotADirectory { path: PathBuf },
     /// The path could not be inspected.
-    Inaccessible { path: PathBuf, error: io::Error },
+    #[error("`{path}` could not be inspected: {error}", path = path.display())]
+    Inaccessible {
+        path: PathBuf,
+        #[source]
+        error: io::Error,
+    },
 }
-
-impl fmt::Display for DirectoryError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotFound { path } => write!(formatter, "`{}` does not exist", path.display()),
-            Self::NotADirectory { path } => {
-                write!(formatter, "`{}` is not a directory", path.display())
-            }
-            Self::Inaccessible { path, error } => write!(
-                formatter,
-                "`{}` could not be inspected: {error}",
-                path.display()
-            ),
-        }
-    }
-}
-
-impl Error for DirectoryError {}
 
 #[cfg(test)]
 mod tests {

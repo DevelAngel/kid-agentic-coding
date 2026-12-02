@@ -2,8 +2,6 @@ use super::{Defined, Running, Started, Workflow, WorkflowDefinition, WorkflowPro
 use crate::{Tool, ToolCall, ToolSet};
 use derive_more::{Deref, Display};
 use serde_json::Value;
-use std::error::Error;
-use std::fmt;
 
 /// Adds the tools every workflow speaks to `tools`: the question tool
 /// every session's agent asks the user through, whatever workflow the
@@ -162,18 +160,11 @@ const SPECIFY_OPEN_SERVER: &str = "specify-open-tools";
 const SPECIFY_SESSION_SERVER: &str = "specify-session-tools";
 
 /// Why a parameter value is not acceptable.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("`{name}` must be a non-empty string")]
 pub struct ParameterError {
     name: &'static str,
 }
-
-impl Display for ParameterError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "`{}` must be a non-empty string", self.name)
-    }
-}
-
-impl Error for ParameterError {}
 
 /// Declares a parameter newtype: a trimmed, non-empty string that
 /// validates itself on construction and on deserialization — its

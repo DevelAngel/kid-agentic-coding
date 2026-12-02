@@ -63,7 +63,6 @@ pub use agent_client_protocol::v1::schema::{
     StringMultiSelectItems, StringPropertySchema, TitledMultiSelectItems, ToolCallId,
 };
 use agent_client_protocol::v1::schema::{RequestPermissionOutcome, RequestPermissionRequest};
-use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use tokio::sync::oneshot;
 
@@ -130,16 +129,9 @@ impl Display for ServerUrl {
 }
 
 /// Why a string is not a [`ServerUrl`].
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("`{0}` is not a usable `http://` URL")]
 pub struct ServerUrlError(String);
-
-impl Display for ServerUrlError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "`{}` is not a usable `http://` URL", self.0)
-    }
-}
-
-impl Error for ServerUrlError {}
 
 /// A system prompt a session is opened with.
 ///
@@ -175,16 +167,9 @@ impl Display for SystemPrompt {
 }
 
 /// Why a string is not a [`SystemPrompt`].
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("the system prompt must be a non-empty string")]
 pub struct SystemPromptError;
-
-impl Display for SystemPromptError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "the system prompt must be a non-empty string")
-    }
-}
-
-impl Error for SystemPromptError {}
 
 /// The command that starts the agent process, e.g. `opencode acp`.
 ///
@@ -217,16 +202,9 @@ impl Display for AgentCommand {
 }
 
 /// Why a string is not an [`AgentCommand`].
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("the agent command must be a non-empty string")]
 pub struct AgentCommandError;
-
-impl Display for AgentCommandError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "the agent command must be a non-empty string")
-    }
-}
-
-impl Error for AgentCommandError {}
 
 /// A runtime observation from the agent during a session.
 ///
