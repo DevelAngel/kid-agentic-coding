@@ -248,7 +248,9 @@ struct State {
     questions: HashMap<SessionId, PendingQuestion>,
     /// The context-window usage each session last reported, by the
     /// session: the used and the total token counts, latest wins. The
-    /// status line below the prompt shows the shown session's usage.
+    /// status line below the prompt shows the shown session's usage;
+    /// a session that has not reported yet shows the fresh-session
+    /// zero of [`State::shown_usage`].
     context_usage: HashMap<SessionId, (u64, u64)>,
 }
 
@@ -352,6 +354,13 @@ impl State {
             return false;
         }
         self.shown_is_acting() || self.transcript.closed(active)
+    }
+
+    /// The usage the status line shows for the session: the last
+    /// reported usage, or the fresh-session zero — no tokens used and
+    /// a window of unknown size — before the session's first report.
+    fn shown_usage(&self, session: &SessionId) -> (u64, u64) {
+        self.context_usage.get(session).copied().unwrap_or((0, 0))
     }
 
     /// Makes sure the transcript's tabs and the viewer's per-tab state
@@ -1052,8 +1061,8 @@ fn draw(frame: &mut Frame, state: &mut State) {
         Constraint::Min(0),
         Constraint::Length(1),
         Constraint::Length(height),
-        // The context-usage status line below the prompt; the row is
-        // reserved even before the session reports a usage.
+        // The context-usage status line below the prompt; from the
+        // start it shows the fresh-session zero of `shown_usage`.
         Constraint::Length(1),
     ])
     .areas(frame.area());
@@ -1211,11 +1220,10 @@ fn draw(frame: &mut Frame, state: &mut State) {
     }
 
     // The context-usage status line of the shown session, below the
-    // prompt; before the session reports a usage, the reserved row
-    // stays empty.
-    if let Some((used, size)) = state.context_usage.get(state.transcript.active_session()) {
-        frame.render_widget(ContextBar::new(*used, *size), status_area);
-    }
+    // prompt: the session's last reported usage, or the fresh-session
+    // zero before the session's first report.
+    let (used, size) = state.shown_usage(state.transcript.active_session());
+    frame.render_widget(ContextBar::new(used, size), status_area);
 
     frame.render_widget(TabBar::new(state.tab_titles(), active), tab_area);
 
@@ -2238,6 +2246,18 @@ mod tests {
             Some(&(53_000, 200_000))
         );
         assert_eq!(state.transcript.entries().len(), entries_before);
+    }
+
+    #[test]
+    fn a_fresh_session_shows_the_zero_usage_until_its_first_report() {
+        let mut state = State::new("programming", None, None, LogBuffer::default());
+        state
+            .transcript
+            .open(&SessionId::from("main"), "programming");
+
+        // Before the session's first report, the status line shows the
+        // fresh-session zero: no tokens used, window unknown.
+        assert_eq!(state.shown_usage(&SessionId::from("main")), (0, 0));
     }
 
     #[test]
