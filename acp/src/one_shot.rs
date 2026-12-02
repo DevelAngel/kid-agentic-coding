@@ -1,7 +1,7 @@
 //! One-shot usage of the state machine.
 //!
 //! [`run_one_shot`] is a convenience composition of the transitions
-//! `connect` → `new_session` → `prompt` → `close` for callers that send
+//! `connect` → `new_session` → `configured` → `prompt` → `close` for callers that send
 //! exactly one prompt and then disconnect. It hides the state machine;
 //! callers that want to observe or control the transitions use
 //! [`crate::Client`] and [`crate::session::Session`] directly.
@@ -38,7 +38,14 @@ pub async fn run_one_shot(
         .connect(events)
         .await?
         .new_session(cwd.into_path_buf(), McpServers::default(), None)
-        .await?;
+        .await?
+        .configured(None, &[])
+        .await
+        .map_err(|error| {
+            Error::internal_error().data(format!(
+                "the one-shot session could not be configured: {error}"
+            ))
+        })?;
     let outcome = session.prompt(prompt).await?;
     session.close().await?;
     Ok(outcome)

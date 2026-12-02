@@ -4,8 +4,8 @@
 //! the previous state and yields the next one:
 //!
 //! ```text
-//! Client<Disconnected> --connect--> Client<Connected> --new_session--> Session<Active> --prompt*--> TurnOutcome
-//! Session<Active> --close--> Session<Closed> --delete--> Session<Deleted>
+//! Client<Disconnected> --connect--> Client<Connected> --new_session--> Session<Active> --configured--> Session<Configured> --prompt*--> TurnOutcome
+//! Session<Active> --close--> Session<Closed> --delete--> Session<Deleted>, and Session<Configured> likewise
 //! Client<Connected> --disconnect--> Client<Disconnected>
 //! ```
 //!

@@ -33,7 +33,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use acp::session::{Active, Session};
 use acp::{AgentCommand, AgentEvent, Client, HttpServer, McpServers, ServerUrl, SessionId};
 use clap::Parser;
 use clap_verbosity_flag::{InfoLevel, Verbosity};
@@ -400,59 +399,60 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // startup error, not a panic.
     let system_prompt = acp::SystemPrompt::new(programming.system_prompt().as_str())
         .map_err(|_| "the programming workflow's system prompt is empty")?;
-    let session = Arc::new(
-        client
-            .new_session(
-                cwd.as_path().to_owned(),
-                McpServers {
-                    confetti: true,
-                    http: vec![
-                        HttpServer {
-                            name: commit_fix_open::SERVER_NAME.to_owned(),
-                            url: ServerUrl::new(entry_server.url.clone())
-                                .expect("the bound entry server advertises a loopback http URL"),
-                        },
-                        HttpServer {
-                            name: explore_open::SERVER_NAME.to_owned(),
-                            url: ServerUrl::new(explore_entry_server.url.clone())
-                                .expect("the bound entry server advertises a loopback http URL"),
-                        },
-                        HttpServer {
-                            name: implement_open::SERVER_NAME.to_owned(),
-                            url: ServerUrl::new(implement_entry_server.url.clone())
-                                .expect("the bound entry server advertises a loopback http URL"),
-                        },
-                        HttpServer {
-                            name: verify_open::SERVER_NAME.to_owned(),
-                            url: ServerUrl::new(verify_entry_server.url.clone())
-                                .expect("the bound entry server advertises a loopback http URL"),
-                        },
-                        HttpServer {
-                            name: review_open::SERVER_NAME.to_owned(),
-                            url: ServerUrl::new(review_entry_server.url.clone())
-                                .expect("the bound entry server advertises a loopback http URL"),
-                        },
-                        HttpServer {
-                            name: specify_open::SERVER_NAME.to_owned(),
-                            url: ServerUrl::new(specify_entry_server.url.clone())
-                                .expect("the bound entry server advertises a loopback http URL"),
-                        },
-                        question.http(),
-                    ],
-                },
-                supports_system_prompt.then(|| system_prompt.clone()),
-            )
-            .await?,
-    );
+    let session = client
+        .new_session(
+            cwd.as_path().to_owned(),
+            McpServers {
+                confetti: true,
+                http: vec![
+                    HttpServer {
+                        name: commit_fix_open::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(entry_server.url.clone())
+                            .expect("the bound entry server advertises a loopback http URL"),
+                    },
+                    HttpServer {
+                        name: explore_open::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(explore_entry_server.url.clone())
+                            .expect("the bound entry server advertises a loopback http URL"),
+                    },
+                    HttpServer {
+                        name: implement_open::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(implement_entry_server.url.clone())
+                            .expect("the bound entry server advertises a loopback http URL"),
+                    },
+                    HttpServer {
+                        name: verify_open::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(verify_entry_server.url.clone())
+                            .expect("the bound entry server advertises a loopback http URL"),
+                    },
+                    HttpServer {
+                        name: review_open::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(review_entry_server.url.clone())
+                            .expect("the bound entry server advertises a loopback http URL"),
+                    },
+                    HttpServer {
+                        name: specify_open::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(specify_entry_server.url.clone())
+                            .expect("the bound entry server advertises a loopback http URL"),
+                    },
+                    question.http(),
+                ],
+            },
+            supports_system_prompt.then(|| system_prompt.clone()),
+        )
+        .await?;
     // The programming workflow's model and session options are a
-    // startup matter: the session fails here when the agent does not
-    // offer them, before any prompt.
-    if let Some(model) = &agents.programming.model {
-        apply_model(&session, model, "programming")?;
-    }
-    if !agents.programming.options.is_empty() {
-        apply_options(&session, &agents.programming.options, "programming").await?;
-    }
+    // startup matter: `configured` applies them — an unconfigured
+    // session cannot be prompted, so the model cannot be forgotten.
+    let session = Arc::new(
+        session
+            .configured(
+                agents.programming.model.as_deref(),
+                &agents.programming.options,
+            )
+            .await
+            .map_err(|error| config_error("programming", &agents.programming, error))?,
+    );
 
     // Fan the adapter's events out: the raw events go to the
     // presentation, the tool results to the runner. The fix sessions
@@ -674,93 +674,66 @@ impl fmt::Display for ConfigError {
 
 impl Error for ConfigError {}
 
-/// Applies `model` to the session, failing with the agent's model menu
-/// when the agent does not offer it.
-///
-/// A session without a model selection — the agent reported no model
-/// config option — is an error, too: the requested model cannot be
-/// honored.
-fn apply_model(
-    session: &Session<Active>,
-    model: &str,
+/// Maps a failed session configuration to the startup error. The
+/// requested model travels along: the configuration error knows only
+/// what the agent offered, not what was asked for.
+fn config_error(
     workflow: &'static str,
-) -> Result<(), ConfigError> {
-    let Some(selection) = session.model_selection() else {
-        return Err(ConfigError::NoModelSelection {
-            workflow,
-            model: model.to_owned(),
-        });
+    requested: &AgentOptions,
+    error: acp::session::ConfigureError,
+) -> ConfigError {
+    let model = || {
+        requested
+            .model
+            .clone()
+            .expect("the model errors imply a requested model")
     };
-    if !selection.contains(model) {
-        return Err(ConfigError::ModelNotOffered {
+    match error {
+        acp::session::ConfigureError::NoModelSelection => ConfigError::NoModelSelection {
             workflow,
-            model: model.to_owned(),
-            offered: selection.values().map(str::to_owned).collect(),
-        });
-    }
-    Ok(())
-}
-
-/// Applies the session options to the session, failing with the agent's
-/// reported options when one is unknown, or with the option's menu when
-/// the value is not offered.
-///
-/// The key matches the option's id or its name, whichever the agent
-/// reports (see `kid-agentic-coding-info models`).
-async fn apply_options(
-    session: &Session<Active>,
-    options: &[(String, String)],
-    workflow: &'static str,
-) -> Result<(), ConfigError> {
-    for (key, value) in options {
-        let reported = session.config_options();
-        let Some(option) = reported
-            .iter()
-            .find(|option| option.id == *key || option.name == *key)
-        else {
-            return Err(ConfigError::UnknownOption {
+            model: model(),
+        },
+        acp::session::ConfigureError::ModelNotOffered { offered } => ConfigError::ModelNotOffered {
+            workflow,
+            model: model(),
+            offered,
+        },
+        acp::session::ConfigureError::ModelRejected(error) => ConfigError::ModelRejected {
+            workflow,
+            model: model(),
+            error: error.to_string(),
+        },
+        acp::session::ConfigureError::UnknownOption { key, offered } => {
+            ConfigError::UnknownOption {
                 workflow,
-                key: key.clone(),
-                offered: reported
-                    .iter()
-                    .map(|option| option.name.as_str().to_owned())
-                    .collect(),
-            });
-        };
-        if !option
-            .values
-            .iter()
-            .any(|(candidate, _)| candidate == value)
-        {
-            return Err(ConfigError::ValueNotOffered {
-                workflow,
-                key: key.clone(),
-                value: value.clone(),
-                offered: option
-                    .values
-                    .iter()
-                    .map(|(candidate, _)| candidate.as_str().to_owned())
-                    .collect(),
-            });
+                key,
+                offered,
+            }
         }
-        session
-            .set_config_option(key, value)
-            .await
-            .map_err(|error| ConfigError::Rejected {
-                workflow,
-                key: key.clone(),
-                value: value.clone(),
-                error: error.to_string(),
-            })?;
+        acp::session::ConfigureError::ValueNotOffered {
+            key,
+            value,
+            offered,
+        } => ConfigError::ValueNotOffered {
+            workflow,
+            key,
+            value,
+            offered,
+        },
+        acp::session::ConfigureError::Rejected { key, value, error } => ConfigError::Rejected {
+            workflow,
+            key,
+            value,
+            error: error.to_string(),
+        },
     }
-    Ok(())
 }
 
 /// Probes a delegated workflow's agent: the workflow runs in its own
 /// process that only starts when a run begins, so a broken command
 /// would fail the first real entry, mid-conversation. The probe starts
 /// the process once up front — with a model or session options
-/// configured, it also opens a throwaway session and selects them — so
+/// configured, it also opens a throwaway session and configures it — so
 /// a misconfiguration fails at startup, binary, model, and options
 /// alike.
 ///
@@ -796,20 +769,10 @@ async fn validate_delegated_agent(
                 workflow,
                 error: error.to_string(),
             })?;
-        if let Some(model) = &agent.model {
-            apply_model(&session, model, workflow)?;
-            // The model is selectable: select it once, so an agent that
-            // advertises the value but rejects the set fails here, too.
-            session
-                .set_model(model)
-                .await
-                .map_err(|error| ConfigError::ModelRejected {
-                    workflow,
-                    model: model.clone(),
-                    error: error.to_string(),
-                })?;
-        }
-        apply_options(&session, &agent.options, workflow).await?;
+        let session = session
+            .configured(agent.model.as_deref(), &agent.options)
+            .await
+            .map_err(|error| config_error(workflow, agent, error))?;
         let _ = session.close().await;
         Ok(())
     };
@@ -1016,6 +979,21 @@ mod tests {
         assert_eq!(agents.commit_fix.command.as_str(), "cursor-agent --acp");
         assert_eq!(agents.programming.model.as_deref(), Some("m"));
         assert_eq!(agents.commit_fix.model.as_deref(), Some("cf-model"));
+    }
+
+    #[test]
+    fn the_programming_command_overrides_the_global_one() {
+        let args = Cli::parse_from([
+            "app3",
+            "--command",
+            "global-agent",
+            "--command-programming",
+            "programming-agent",
+        ]);
+
+        let agents = args.agent_options().expect("the options resolve");
+        assert_eq!(agents.programming.command.as_str(), "programming-agent");
+        assert_eq!(agents.commit_fix.command.as_str(), "global-agent");
     }
 
     #[test]
