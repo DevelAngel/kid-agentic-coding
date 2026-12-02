@@ -127,21 +127,17 @@ pub enum StartedTab {
     Reused(usize),
     /// A fresh tab was opened for the run.
     Fresh(usize),
-    /// A tab of the same workflow in the same directory is already
-    /// open: the runner should have rejected the second fix at the
-    /// entry tool. The run still gets its own tab, reported here.
-    Collided(usize),
 }
 
 /// The append-only transcript of a run, one tab per workflow session.
 #[derive(Debug)]
 pub struct Transcript {
     tabs: Vec<Tab>,
-    /// The open keyed tabs, by their key: at most one per key, by
-    /// construction.
-    open: HashMap<TabKey, usize>,
-    /// The closed tabs waiting for reuse, by their key.
-    closed: HashMap<TabKey, usize>,
+    /// The closed tabs waiting for reuse, by their key. Several runs
+    /// of one workflow can be in flight in one directory, so several
+    /// keyed tabs of a key can exist; each closed one waits here for
+    /// the next run of its key to reuse it.
+    closed: HashMap<TabKey, Vec<usize>>,
     /// The tab the viewer shows.
     active: usize,
     /// The directory the main session runs in, shown in its opening
@@ -181,7 +177,6 @@ impl Transcript {
                 tool_ids: HashMap::new(),
                 model: None,
             }],
-            open: HashMap::new(),
             closed: HashMap::new(),
             active: 0,
             main_workspace: None,
@@ -239,11 +234,10 @@ impl Transcript {
     /// tab, a reused closed tab of the same workflow in the same
     /// directory, or a fresh tab.
     ///
-    /// The open keyed tabs are a map: two open tabs of one key cannot
-    /// exist. A started run whose key is already open is a protocol
-    /// violation (the runner should have rejected the second fix at
-    /// the entry tool) and is reported as [`StartedTab::Collided`],
-    /// never resolved silently.
+    /// Several runs of one workflow can be in flight in one directory
+    /// — the explore, implement, verify, and review workflows allow it
+    /// — so each run gets its own open tab, keyed the same. A run whose
+    /// key has a closed tab reopens that tab.
     pub fn start(
         &mut self,
         session: &SessionId,
@@ -258,32 +252,18 @@ impl Transcript {
             return StartedTab::Fresh(self.open_run(session, workflow, None, None, model));
         };
         let key = (workflow.to_owned(), repo);
-        if let Some(index) = self.closed.remove(&key) {
+        if let Some(index) = self.closed.get_mut(&key).and_then(Vec::pop) {
             let directory = key.1.clone();
             self.rebind(index, session, Some(directory), model);
-            self.open.insert(key, index);
             return StartedTab::Reused(index);
         }
-        if self.open.contains_key(&key) {
-            // Unkeyed: a stray run holds no key, so closing it later
-            // cannot collide with the open tab it duplicates.
-            return StartedTab::Collided(self.open_run(
-                session,
-                workflow,
-                Some(key.1.clone()),
-                None,
-                model,
-            ));
-        }
-        let index = self.open_run(
+        StartedTab::Fresh(self.open_run(
             session,
             workflow,
             Some(key.1.clone()),
             Some(key.clone()),
             model,
-        );
-        self.open.insert(key, index);
-        StartedTab::Fresh(index)
+        ))
     }
 
     /// Closes the tab at `index`: its session has ended, and the tab
@@ -291,8 +271,7 @@ impl Transcript {
     /// carries no key and is never reused.
     pub fn close(&mut self, index: usize) {
         if let Some(key) = self.tabs[index].key.clone() {
-            self.open.remove(&key);
-            self.closed.insert(key, index);
+            self.closed.entry(key).or_default().push(index);
         }
     }
 
@@ -300,10 +279,11 @@ impl Transcript {
     /// session has ended and the tab awaits reuse.
     #[must_use]
     pub fn closed(&self, index: usize) -> bool {
-        self.tabs[index]
-            .key
-            .as_ref()
-            .is_some_and(|key| self.closed.contains_key(key))
+        self.tabs[index].key.as_ref().is_some_and(|key| {
+            self.closed
+                .get(key)
+                .is_some_and(|tabs| tabs.contains(&index))
+        })
     }
 
     /// Rebinds a reused tab to a new session of the same workflow in
@@ -1066,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn a_started_run_while_its_tab_is_still_open_is_reported_as_a_collision() {
+    fn concurrent_runs_of_one_workflow_get_their_own_keyed_tabs() {
         let mut transcript = Transcript::new("programming");
         assert!(matches!(
             transcript.start(
@@ -1078,9 +1058,9 @@ mod tests {
             StartedTab::Fresh(1)
         ));
 
-        // The runner should have rejected a second fix for the same
-        // repository; the collision is reported, never resolved
-        // silently, and the stray run gets an unkeyed tab.
+        // The explore, implement, verify, and review workflows allow
+        // several runs in one directory: the second run opens its own
+        // keyed tab beside the first.
         assert!(matches!(
             transcript.start(
                 &session("fix-2"),
@@ -1088,11 +1068,11 @@ mod tests {
                 Some(RepoPath::for_tests("/repo")),
                 None,
             ),
-            StartedTab::Collided(2)
+            StartedTab::Fresh(2)
         ));
         assert!(transcript.tab_of(&session("fix-2")) == Some(2));
 
-        // A closed tab of the key is reused; the collision tab is not.
+        // A closed tab of the key is reused; the still-open one is not.
         transcript.close(1);
         assert!(matches!(
             transcript.start(
@@ -1103,5 +1083,49 @@ mod tests {
             ),
             StartedTab::Reused(1)
         ));
+    }
+
+    #[test]
+    fn every_concurrent_tab_of_a_key_closes_and_is_reusable() {
+        let mut transcript = Transcript::new("programming");
+        let StartedTab::Fresh(first) = transcript.start(
+            &session("explore-1"),
+            "explore",
+            Some(RepoPath::for_tests("/repo")),
+            None,
+        ) else {
+            panic!("the first run opens a fresh tab");
+        };
+        let StartedTab::Fresh(second) = transcript.start(
+            &session("explore-2"),
+            "explore",
+            Some(RepoPath::for_tests("/repo")),
+            None,
+        ) else {
+            panic!("the concurrent run opens its own fresh tab");
+        };
+        assert_ne!(first, second, "the concurrent runs have their own tabs");
+
+        // Each run's tab closes on its own and is marked closed.
+        transcript.close(first);
+        assert!(transcript.closed(first));
+        assert!(!transcript.closed(second), "the sibling still runs");
+
+        // The second run's tab closes too; both wait for reuse.
+        transcript.close(second);
+        assert!(transcript.closed(second));
+
+        // The next run reopens the latest closed tab of the key.
+        assert!(matches!(
+            transcript.start(
+                &session("explore-3"),
+                "explore",
+                Some(RepoPath::for_tests("/repo")),
+                None,
+            ),
+            StartedTab::Reused(index) if index == second
+        ));
+        assert!(!transcript.closed(second));
+        assert!(transcript.closed(first), "the older tab stays closed");
     }
 }

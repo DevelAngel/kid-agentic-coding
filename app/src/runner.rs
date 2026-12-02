@@ -4214,6 +4214,11 @@ fn carry_system_prompt(
 
 /// Spawns a prompt turn on the session, reporting its result tagged
 /// with `id` to the run loop.
+///
+/// The task drops its session handle before it reports the result: the
+/// report wakes the run loop, which tears a finished workflow's session
+/// down on the strength of being its last handle — a handle the task
+/// still held would make that teardown skip the session's close.
 fn spawn_turn(
     session: &Arc<Session<Configured>>,
     text: Prompt,
@@ -4224,8 +4229,14 @@ fn spawn_turn(
     let turns = turns.clone();
     task::spawn(async move {
         // The inner task captures a panic as a `JoinError`, so a
-        // panicking turn is reported as a failed turn.
-        let joined = task::spawn(async move { session.prompt(text.0).await }).await;
+        // panicking turn is reported as a failed turn. The inner task
+        // owns its own handle: the outer one is dropped below, before
+        // the result is reported.
+        let joined = {
+            let session = session.clone();
+            task::spawn(async move { session.prompt(text.0).await }).await
+        };
+        drop(session);
         let _ = turns.send((id, joined)).await;
     })
 }
