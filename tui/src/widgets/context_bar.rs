@@ -1,17 +1,18 @@
 //! The context bar: the context-window usage status line — a bar of
-//! full and empty cells, the usage as a percentage, and the used and
-//! total token counts.
+//! filled cells over a dimmed track, the usage as a percentage, and
+//! the used and total token counts.
 //!
 //! The bar's color carries the usage state: a bright green while the
 //! context window is at most 40% used, a dark orange above. The two
 //! colors are chosen for strong luminance separation, so the states
 //! stay distinguishable for colorblind users — green and orange alone
-//! are not.
+//! are not. The track carries the state color too, dimmed: the whole
+//! bar stays visible, so the fill's share of it shows how far the
+//! usage is from the 40% mark where the color switches.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
-use ratatui::symbols;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
@@ -22,15 +23,18 @@ use super::theme::{MUTED, USAGE_OK, USAGE_WARN};
 const WARN_PERCENT: u64 = 40;
 /// The bar's width in cells.
 const BAR_CELLS: u64 = 16;
-/// The bar's full and empty symbols.
-const BAR: symbols::bar::Set<'_> = symbols::bar::NINE_LEVELS;
+/// The symbol of a filled cell: a full block.
+const BAR_FILL: &str = "█";
+/// The symbol of a track cell: a light shade, dimmed, so the unused
+/// part of the window stays visible without outshining the fill.
+const BAR_TRACK: &str = "░";
 
 /// The context-window usage status line of a session.
 ///
-/// One row, left-aligned: a fixed-width bar, two spaces, the usage as
-/// an integer percentage, two spaces, and the used/total token counts
-/// with thousands separators. A usage without a known size — a zero
-/// window — renders nothing.
+/// One row, left-aligned: a fixed-width bar of filled cells over a
+/// dimmed track, two spaces, the usage as an integer percentage, two
+/// spaces, and the used/total token counts with thousands separators.
+/// A usage without a known size — a zero window — renders nothing.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ContextBar {
     /// The tokens currently in context.
@@ -103,10 +107,10 @@ impl Widget for ContextBar {
         let empty = BAR_CELLS.saturating_sub(u64::from(filled)) as usize;
         let line = Line::from(vec![
             Span::styled(
-                BAR.full.repeat(usize::from(filled)),
+                BAR_FILL.repeat(usize::from(filled)),
                 Style::default().fg(color),
             ),
-            Span::raw(BAR.empty.repeat(empty)),
+            Span::styled(BAR_TRACK.repeat(empty), Style::default().fg(color).dim()),
             Span::raw("  "),
             Span::styled(format!("{percent}%"), Style::default().fg(color)),
             Span::raw("  "),
@@ -123,6 +127,7 @@ impl Widget for ContextBar {
 mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
 
     use super::*;
 
@@ -147,13 +152,19 @@ mod tests {
             .expect("the draw succeeds");
         let text = buffer_text(&terminal);
 
-        // 23% of 16 cells rounds to 4 filled cells, then the empty
+        // 23% of 16 cells rounds to 4 filled cells, then the dimmed
         // track, the percentage, and the token counts.
-        assert!(text.starts_with("████            "), "{text}");
+        assert!(text.starts_with("████░░░░░░░░░░░░"), "{text}");
         assert!(text.contains("23%"), "{text}");
         assert!(text.contains("46,000/200,000"), "{text}");
         let cell = &terminal.backend().buffer().content()[0];
         assert_eq!(cell.fg, USAGE_OK, "a low usage is green");
+        let track = &terminal.backend().buffer().content()[10];
+        assert_eq!(track.fg, USAGE_OK, "the track carries the state color");
+        assert!(
+            track.modifier.contains(Modifier::DIM),
+            "the track is dimmed"
+        );
         let tokens = &terminal.backend().buffer().content()[23];
         assert_eq!(tokens.fg, MUTED, "the token counts are muted");
     }
