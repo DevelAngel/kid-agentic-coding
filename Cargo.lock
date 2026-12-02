@@ -1900,6 +1900,7 @@ dependencies = [
  "kid-agentic-coding-confetti-mcp",
  "kid-agentic-coding-paths",
  "serde_json",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -1932,6 +1933,7 @@ dependencies = [
  "kid-agentic-coding-verify-tools-mcp",
  "kid-agentic-coding-workflow",
  "serde_json",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2081,6 +2083,9 @@ dependencies = [
 [[package]]
 name = "kid-agentic-coding-paths"
 version = "0.2.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "kid-agentic-coding-question-tools-mcp"
@@ -2232,6 +2237,7 @@ dependencies = [
  "kid-agentic-coding-question-tools-mcp",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]

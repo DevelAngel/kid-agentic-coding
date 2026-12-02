@@ -27,7 +27,6 @@
 use std::cmp;
 use std::env;
 use std::error::Error;
-use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -548,42 +547,61 @@ async fn main() -> Result<(), Box<dyn Error>> {
 /// Why a workflow's agent could not be configured as requested: a
 /// menu the agent reported did not include the requested selection,
 /// or the agent rejected it.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum ConfigError {
     /// The probe could not start the agent.
+    #[error("the {workflow} agent could not be started: {error}")]
     Start {
         workflow: &'static str,
         error: String,
     },
     /// The probe's throwaway session failed.
+    #[error("the {workflow} probe session failed: {error}")]
     ProbeSession {
         workflow: &'static str,
         error: String,
     },
     /// The agent reports no model selection to configure.
+    #[error(
+        "the {workflow} agent does not offer a model selection, \
+         so the model `{model}` cannot be selected"
+    )]
     NoModelSelection {
         workflow: &'static str,
         model: String,
     },
     /// The agent's model menu does not offer the model.
+    #[error(
+        "the {workflow} agent offers the models [{}], not `{model}`",
+        offered_list(offered, "no known values")
+    )]
     ModelNotOffered {
         workflow: &'static str,
         model: String,
         offered: Vec<String>,
     },
     /// The agent rejected the model selection.
+    #[error("the {workflow} agent rejected the model `{model}`: {error}")]
     ModelRejected {
         workflow: &'static str,
         model: String,
         error: String,
     },
     /// The agent reports no option with the key.
+    #[error(
+        "the {workflow} agent reports the options [{}], not `{key}`",
+        offered_list(offered, "none")
+    )]
     UnknownOption {
         workflow: &'static str,
         key: String,
         offered: Vec<String>,
     },
     /// The option's menu does not offer the value.
+    #[error(
+        "the {workflow} option `{key}` offers the values [{}], not `{value}`",
+        offered.join(", ")
+    )]
     ValueNotOffered {
         workflow: &'static str,
         key: String,
@@ -591,6 +609,7 @@ enum ConfigError {
         offered: Vec<String>,
     },
     /// The agent rejected the selection.
+    #[error("the {workflow} agent rejected `{key}={value}`: {error}")]
     Rejected {
         workflow: &'static str,
         key: String,
@@ -607,72 +626,6 @@ fn offered_list(offered: &[String], none: &str) -> String {
         offered.join(", ")
     }
 }
-
-impl fmt::Display for ConfigError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Start { workflow, error } => write!(
-                formatter,
-                "the {workflow} agent could not be started: {error}"
-            ),
-            Self::ProbeSession { workflow, error } => {
-                write!(formatter, "the {workflow} probe session failed: {error}")
-            }
-            Self::NoModelSelection { workflow, model } => write!(
-                formatter,
-                "the {workflow} agent does not offer a model selection, \
-                 so the model `{model}` cannot be selected"
-            ),
-            Self::ModelNotOffered {
-                workflow,
-                model,
-                offered,
-            } => write!(
-                formatter,
-                "the {workflow} agent offers the models [{}], not `{model}`",
-                offered_list(offered, "no known values")
-            ),
-            Self::ModelRejected {
-                workflow,
-                model,
-                error,
-            } => write!(
-                formatter,
-                "the {workflow} agent rejected the model `{model}`: {error}"
-            ),
-            Self::UnknownOption {
-                workflow,
-                key,
-                offered,
-            } => write!(
-                formatter,
-                "the {workflow} agent reports the options [{}], not `{key}`",
-                offered_list(offered, "none")
-            ),
-            Self::ValueNotOffered {
-                workflow,
-                key,
-                value,
-                offered,
-            } => write!(
-                formatter,
-                "the {workflow} option `{key}` offers the values [{}], not `{value}`",
-                offered.join(", ")
-            ),
-            Self::Rejected {
-                workflow,
-                key,
-                value,
-                error,
-            } => write!(
-                formatter,
-                "the {workflow} agent rejected `{key}={value}`: {error}"
-            ),
-        }
-    }
-}
-
-impl Error for ConfigError {}
 
 /// Maps a failed session configuration to the startup error. The
 /// requested model travels along: the configuration error knows only

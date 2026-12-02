@@ -16,7 +16,6 @@
 //! sends `session/delete` — rejected when the agent did not advertise
 //! support — and yields the terminal [`Deleted`] state.
 
-use std::fmt;
 use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::RwLock;
@@ -178,18 +177,28 @@ impl Session<Active> {
 ///
 /// The variants carry the menu the agent reported, so the caller can
 /// say what *is* offered, not only what failed.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ConfigureError {
     /// The agent reports no model selection to configure.
+    #[error("the agent does not offer a model selection, so no model can be selected")]
     NoModelSelection,
     /// The agent's model menu does not offer the model.
+    #[error(
+        "the agent offers the models [{}], not the requested one",
+        offered_list(offered, "no known values")
+    )]
     ModelNotOffered {
         /// The model ids the agent offers.
         offered: Vec<String>,
     },
     /// The agent rejected the model selection.
+    #[error("the agent rejected the model: {0}")]
     ModelRejected(Error),
     /// The agent reports no option with the key.
+    #[error(
+        "the agent reports the options [{offered}], not `{key}`",
+        offered = offered_list(offered, "none")
+    )]
     UnknownOption {
         /// The requested key.
         key: String,
@@ -197,6 +206,10 @@ pub enum ConfigureError {
         offered: Vec<String>,
     },
     /// The option's menu does not offer the value.
+    #[error(
+        "the option `{key}` offers the values [{}], not `{value}`",
+        offered_list(offered, "no known values")
+    )]
     ValueNotOffered {
         /// The requested key.
         key: String,
@@ -206,6 +219,7 @@ pub enum ConfigureError {
         offered: Vec<String>,
     },
     /// The agent rejected the option selection.
+    #[error("the agent rejected `{key}={value}`: {error}")]
     Rejected {
         /// The requested key.
         key: String,
@@ -224,44 +238,6 @@ fn offered_list(offered: &[String], none: &str) -> String {
         offered.join(", ")
     }
 }
-
-impl fmt::Display for ConfigureError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoModelSelection => write!(
-                formatter,
-                "the agent does not offer a model selection, so no model can be selected"
-            ),
-            Self::ModelNotOffered { offered } => write!(
-                formatter,
-                "the agent offers the models [{}], not the requested one",
-                offered_list(offered, "no known values")
-            ),
-            Self::ModelRejected(error) => {
-                write!(formatter, "the agent rejected the model: {error}")
-            }
-            Self::UnknownOption { key, offered } => write!(
-                formatter,
-                "the agent reports the options [{offered}], not `{key}`",
-                offered = offered_list(offered, "none")
-            ),
-            Self::ValueNotOffered {
-                key,
-                value,
-                offered,
-            } => write!(
-                formatter,
-                "the option `{key}` offers the values [{}], not `{value}`",
-                offered_list(offered, "no known values")
-            ),
-            Self::Rejected { key, value, error } => {
-                write!(formatter, "the agent rejected `{key}={value}`: {error}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ConfigureError {}
 
 impl Session<Active> {
     /// Applies the session's requested configuration — the model and
