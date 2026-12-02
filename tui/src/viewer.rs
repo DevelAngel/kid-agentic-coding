@@ -45,7 +45,7 @@ use std::error::Error;
 use std::io::{self, Stdout};
 use std::time::Duration;
 
-use acp::{AgentEvent, SessionId, StopKind, ToolKind, TurnOutcome, yolo_permission};
+use acp::{AgentEvent, Observation, SessionId, StopKind, ToolKind, TurnOutcome, yolo_permission};
 use log_buffer::LogBuffer;
 use paths::Directory;
 use ratatui::backend::CrosstermBackend;
@@ -73,6 +73,7 @@ use super::render;
 use super::transcript::{Entry, StartedTab, Status, Transcript};
 use super::widgets::agent_entry::AgentEntry;
 use super::widgets::confetti::Confetti;
+use super::widgets::context_bar::ContextBar;
 use super::widgets::plain_entry::PlainEntry;
 use super::widgets::popup::PopupPanel;
 use super::widgets::prompt::{self, Prompt};
@@ -245,6 +246,10 @@ struct State {
     /// The agent's questions waiting for the user's answer, by the
     /// session that asked.
     questions: HashMap<SessionId, PendingQuestion>,
+    /// The context-window usage each session last reported, by the
+    /// session: the used and the total token counts, latest wins. The
+    /// status line below the prompt shows the shown session's usage.
+    context_usage: HashMap<SessionId, (u64, u64)>,
 }
 
 /// The scroll state of a tab's view onto its transcript.
@@ -316,6 +321,7 @@ impl State {
             hit: None,
             expanded: vec![Expanded::default()],
             questions: HashMap::new(),
+            context_usage: HashMap::new(),
         }
     }
 
@@ -782,7 +788,14 @@ impl State {
                 observation,
             } => {
                 self.ensure_tab(&session);
-                self.transcript.apply(&session, observation);
+                // The context usage is a status-line concern, not a
+                // transcript entry: it lives per session, latest wins.
+                match observation {
+                    Observation::ContextUsage { used, size } => {
+                        self.context_usage.insert(session, (used, size));
+                    }
+                    observation => self.transcript.apply(&session, observation),
+                }
             }
             AgentEvent::PermissionRequested { request, reply, .. } => {
                 let _ = reply.send(yolo_permission(&request.options));
@@ -1011,7 +1024,7 @@ async fn run_app(
 }
 
 /// The whole screen: a tab bar at the top edge, the transcript, a blank
-/// row, and the prompt area.
+/// row, the prompt area, and the context-usage status line.
 fn draw(frame: &mut Frame, state: &mut State) {
     let active = state.transcript.active();
     // The shown tab's pending question turns the prompt panel into the
@@ -1034,11 +1047,14 @@ fn draw(frame: &mut Frame, state: &mut State) {
     // The tab bar sits at the top edge of the screen, above the
     // transcript, so the tabs are visible from the start.
     let tab_bar_height = 1;
-    let [tab_area, log_area, _blank_area, prompt_area] = Layout::vertical([
+    let [tab_area, log_area, _blank_area, prompt_area, status_area] = Layout::vertical([
         Constraint::Length(tab_bar_height),
         Constraint::Min(0),
         Constraint::Length(1),
         Constraint::Length(height),
+        // The context-usage status line below the prompt; the row is
+        // reserved even before the session reports a usage.
+        Constraint::Length(1),
     ])
     .areas(frame.area());
     state.tab_area = Some(tab_area);
@@ -1192,6 +1208,13 @@ fn draw(frame: &mut Frame, state: &mut State) {
         if let Some(position) = position {
             frame.set_cursor_position(position);
         }
+    }
+
+    // The context-usage status line of the shown session, below the
+    // prompt; before the session reports a usage, the reserved row
+    // stays empty.
+    if let Some((used, size)) = state.context_usage.get(state.transcript.active_session()) {
+        frame.render_widget(ContextBar::new(*used, *size), status_area);
     }
 
     frame.render_widget(TabBar::new(state.tab_titles(), active), tab_area);
@@ -2190,6 +2213,31 @@ mod tests {
         // The agent entry sits on content row 2.
         state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3));
         assert!(!state.expanded[0].contains(0));
+    }
+
+    #[test]
+    fn a_context_usage_observation_lands_in_the_status_line_state() {
+        let mut state = State::new("programming", None, None, LogBuffer::default());
+        state
+            .transcript
+            .open(&SessionId::from("main"), "programming");
+        let entries_before = state.transcript.entries().len();
+
+        state.apply_event(AgentEvent::Observation {
+            session: SessionId::from("main"),
+            observation: Observation::ContextUsage {
+                used: 53_000,
+                size: 200_000,
+            },
+        });
+
+        // The usage is a status-line concern: it is kept per session,
+        // latest wins, and never becomes a transcript entry.
+        assert_eq!(
+            state.context_usage.get(&SessionId::from("main")),
+            Some(&(53_000, 200_000))
+        );
+        assert_eq!(state.transcript.entries().len(), entries_before);
     }
 
     #[test]
