@@ -83,9 +83,12 @@ impl ServerHandler for ReadServer {
             )
             .with_instructions(
                 "Read-only file tools scoped to a single workspace. \
-                All paths (relative or absolute) are resolved \
-                against the workspace root; ignored names are \
-                treated as nonexistent.",
+                Relative paths are resolved against the workspace root; \
+                absolute paths are used as real filesystem paths and may \
+                point anywhere except forbidden paths (by default \
+                ~/.netrc, ~/.config and ~/.local/share/containers), \
+                which are treated as nonexistent. Ignored names inside \
+                the workspace are treated as nonexistent.",
             )
     }
 

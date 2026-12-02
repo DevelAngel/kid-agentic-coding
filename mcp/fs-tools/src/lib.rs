@@ -12,12 +12,17 @@
 //! its agent never sees the write tools at all.
 //!
 //! Both servers are bound to one workspace directory the caller has
-//! validated (a [`Directory`]). Every path a tool receives, relative
-//! or absolute, is resolved against that root and rejected if it would
-//! escape it or name an ignored entry — see [`IgnorePattern`]. A
-//! [`serve`] function starts each server over Streamable HTTP on an
-//! ephemeral loopback port, the same transport every session-bound
-//! server in this workspace uses.
+//! validated (a [`Directory`]). A relative path is resolved against
+//! that root and may not escape it or name an ignored entry; an
+//! absolute path is taken as the real filesystem path. The read server
+//! accepts absolute paths anywhere except a short list of forbidden
+//! directories ([`Workspace::default_read_deny`]) — reading elsewhere
+//! outside the workspace is allowed. The write server confines every
+//! write to the workspace: a path is only writable when it resolves
+//! inside the root — see [`IgnorePattern`]. A [`serve`] function
+//! starts each server over Streamable HTTP on an ephemeral loopback
+//! port, the same transport every session-bound server in this
+//! workspace uses.
 
 mod http;
 mod line_address;
@@ -31,14 +36,19 @@ pub use http::RunningServer;
 pub use workspace_path::IgnorePattern;
 
 use paths::Directory;
-use std::path::PathBuf;
+use rmcp::model::ErrorData as McpError;
+use std::path::{Path, PathBuf};
+
+use crate::workspace_path::{UnresolvedPath, WorkspacePath};
 
 /// The workspace both servers are bound to.
 ///
 /// The caller validates the directory once ([`Directory`]) and passes
-/// the ignore list it wants honored; every tool resolves the paths it
-/// receives against the root and refuses everything outside it or
-/// under an ignored name.
+/// the ignore list it wants honored; every tool resolves relative paths
+/// against the root and refuses everything outside it or under an
+/// ignored name. Absolute paths are taken as real filesystem paths: the
+/// read tools may read anywhere, while every write must land inside
+/// the root.
 #[derive(Clone, Debug)]
 pub struct Workspace {
     /// The canonicalized workspace root: the base every tool resolves
@@ -48,17 +58,71 @@ pub struct Workspace {
     /// just hidden from `fs_tree` and `fs_search`, but unreadable,
     /// unwritable, and invisible everywhere a path is resolved.
     pub(crate) ignore: Vec<IgnorePattern>,
+    /// Canonicalized paths no tool may read outside the workspace:
+    /// credentials and configuration land there, and container storage
+    /// holds images an agent has no business browsing.
+    pub(crate) read_deny: Vec<PathBuf>,
 }
 
 impl Workspace {
-    /// Binds the servers' sandbox to `directory` under `ignore`.
+    /// The paths no tool may read outside the workspace, by default:
+    /// `~/.netrc` (plain-text credentials), `~/.config` (configuration,
+    /// potentially holding credentials), and
+    /// `~/.local/share/containers` (container image and layer storage).
+    /// Entries that do not exist are skipped.
+    #[must_use]
+    pub fn default_read_deny() -> Vec<PathBuf> {
+        match std::env::home_dir() {
+            Some(home) => Self::default_read_deny_for(&home),
+            None => Vec::new(),
+        }
+    }
+
+    /// [`Workspace::default_read_deny`] for an explicit home directory —
+    /// the testable core of the env-reading wrapper above.
+    #[must_use]
+    pub fn default_read_deny_for(home: &Path) -> Vec<PathBuf> {
+        [".netrc", ".config", ".local/share/containers"]
+            .into_iter()
+            .map(|entry| home.join(entry))
+            .filter(|entry| entry.exists())
+            .collect()
+    }
+
+    /// Binds the servers' sandbox to `directory` under `ignore`,
+    /// with [`Workspace::default_read_deny`] as the read-deny list.
     ///
     /// The root is canonicalized here, once, so every later path
     /// resolution compares against the real location, not whatever
     /// spelling the caller used.
     pub fn new(directory: Directory, ignore: Vec<IgnorePattern>) -> Result<Self, std::io::Error> {
+        Self::with_read_deny(directory, ignore, Self::default_read_deny())
+    }
+
+    /// Like [`Workspace::new`], but with an explicit `read_deny` list —
+    /// the escape hatch for tests and deployments that need different
+    /// forbidden territory.
+    pub fn with_read_deny(
+        directory: Directory,
+        ignore: Vec<IgnorePattern>,
+        read_deny: Vec<PathBuf>,
+    ) -> Result<Self, std::io::Error> {
         let root = directory.as_path().canonicalize()?;
-        Ok(Self { root, ignore })
+        let read_deny = read_deny
+            .into_iter()
+            .filter_map(|entry| entry.canonicalize().ok())
+            .collect();
+        Ok(Self {
+            root,
+            ignore,
+            read_deny,
+        })
+    }
+
+    /// Resolves a client-supplied path against this workspace: the
+    /// single place every tool's path goes through.
+    pub(crate) fn resolve(&self, path: UnresolvedPath) -> Result<WorkspacePath, McpError> {
+        path.resolve(&self.root, &self.ignore, &self.read_deny)
     }
 
     /// The ignore list a workspace's servers start with: `.git` always,
@@ -155,5 +219,80 @@ pub(crate) mod tests {
         let ignore = Workspace::ignore_for(&directory);
         let names: Vec<_> = ignore.iter().map(|pattern| pattern.to_string()).collect();
         assert_eq!(names, vec![".git"]);
+    }
+
+    #[test]
+    fn the_read_deny_list_skips_directories_that_do_not_exist() {
+        let dir = assert_fs::TempDir::new().expect("a temp directory");
+        let forbidden = dir.path().join("forbidden");
+        fs::create_dir(&forbidden).expect("create the forbidden directory");
+
+        let workspace = Workspace::with_read_deny(
+            Directory::new(dir.path()).expect("the temp directory exists"),
+            Vec::new(),
+            vec![forbidden.clone(), dir.path().join("absent")],
+        )
+        .expect("the temp directory canonicalizes");
+
+        assert_eq!(
+            workspace.read_deny,
+            vec![fs::canonicalize(&forbidden).expect("the forbidden directory canonicalizes")]
+        );
+    }
+
+    #[test]
+    fn the_default_read_deny_list_names_netrc_config_and_container_storage() {
+        let home = assert_fs::TempDir::new().expect("a temp home directory");
+        fs::write(home.path().join(".netrc"), "").expect("create ~/.netrc");
+        fs::create_dir(home.path().join(".config")).expect("create ~/.config");
+        fs::create_dir_all(home.path().join(".local/share/containers"))
+            .expect("create ~/.local/share/containers");
+
+        let deny = Workspace::default_read_deny_for(home.path());
+        assert_eq!(
+            deny,
+            vec![
+                home.path().join(".netrc"),
+                home.path().join(".config"),
+                home.path().join(".local/share/containers"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_default_read_deny_list_skips_missing_defaults() {
+        let home = assert_fs::TempDir::new().expect("a temp home directory");
+        fs::create_dir(home.path().join(".config")).expect("create ~/.config");
+
+        let deny = Workspace::default_read_deny_for(home.path());
+        assert_eq!(deny, vec![home.path().join(".config")]);
+    }
+
+    #[test]
+    fn the_default_read_deny_list_is_empty_without_the_defaults() {
+        let home = assert_fs::TempDir::new().expect("a temp home directory");
+        assert!(Workspace::default_read_deny_for(home.path()).is_empty());
+    }
+
+    #[test]
+    fn a_read_under_a_denied_directory_is_refused() {
+        let dir = assert_fs::TempDir::new().expect("a temp directory");
+        let forbidden = assert_fs::TempDir::new().expect("a temp directory");
+        fs::create_dir_all(forbidden.path().join("deep")).expect("create the forbidden tree");
+
+        let workspace = Workspace::with_read_deny(
+            Directory::new(dir.path()).expect("the temp directory exists"),
+            Vec::new(),
+            vec![forbidden.path().to_path_buf()],
+        )
+        .expect("the temp directory canonicalizes");
+
+        let denied = UnresolvedPath::new(forbidden.path().join("deep/file.txt"));
+        assert!(workspace.resolve(denied).is_err());
+
+        let allowed = UnresolvedPath::new("elsewhere.txt");
+        workspace
+            .resolve(allowed)
+            .expect("an ordinary path resolves");
     }
 }

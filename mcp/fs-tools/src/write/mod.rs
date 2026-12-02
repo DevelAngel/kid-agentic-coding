@@ -91,9 +91,10 @@ impl ServerHandler for WriteServer {
             )
             .with_instructions(
                 "File-writing tools scoped to a single workspace. \
-                All paths (relative or absolute) are resolved \
-                against the workspace root; ignored names are \
-                treated as nonexistent.",
+                Relative paths are resolved against the workspace root; \
+                absolute paths must lie inside it — writes outside the \
+                workspace are refused. Ignored names are treated as \
+                nonexistent.",
             )
     }
 

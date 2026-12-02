@@ -36,9 +36,7 @@ impl WriteServer {
         &self,
         Parameters(input): Parameters<CreateInput>,
     ) -> Result<CallToolResult, McpError> {
-        let path = input
-            .path
-            .resolve(&self.workspace.root, &self.workspace.ignore)?;
+        let path = self.workspace.resolve(input.path)?;
         if path.metadata().is_ok() {
             return Err(McpError::invalid_params(
                 format!(
