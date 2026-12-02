@@ -86,7 +86,7 @@ use std::task::Poll;
 use acp::{
     AgentEvent, Client, Connected, HttpServer, McpServers, Observation, ServerUrl, SessionId,
     StopKind, ToolOutcome, ToolStatus, TurnOutcome,
-    session::{Active, Session},
+    session::{Configured, Session},
 };
 use agent_client_protocol::Error as AcpError;
 use commit_fix_open::{CommitFixRequest, CommitFixVerdict};
@@ -219,7 +219,7 @@ impl Runner {
     /// implement entry requests; `implement_tools` carries the finished
     /// tools of the implement sessions; `interrupts` carries the session
     /// ids whose running turns the user wants stopped.
-    pub async fn run(self, session: Arc<Session<Active>>, channels: RunChannels) {
+    pub async fn run(self, session: Arc<Session<Configured>>, channels: RunChannels) {
         let RunChannels {
             mut prompts,
             mut tools,
@@ -2108,20 +2108,24 @@ async fn open_fix(
         }
     };
     // The fix's model was validated at startup; a failure here is the
-    // agent drifting from its menu, so the fix runs on the agent's
-    // default instead of failing the entry request.
-    if let Some(model) = &commit_fix.model
-        && let Err(error) = session.set_model(model).await
+    // agent drifting from its menu, so the entry request is rejected:
+    // an unconfigured session cannot be prompted.
+    let session = match session
+        .configured(commit_fix.model.as_deref(), &commit_fix.options)
+        .await
     {
-        tracing::warn!(%model, %error, "could not select the commit-fix model; running on the agent's default");
-    }
-    for (key, value) in &commit_fix.options {
-        if let Err(error) = session.set_config_option(key, value).await {
-            tracing::warn!(key = %key, value = %value, %error, "could not select the commit-fix option; running on the agent's default");
+        Ok(session) => Arc::new(session),
+        Err(error) => {
+            if let Ok(client) = Arc::try_unwrap(fix_client) {
+                let _ = client.disconnect().await;
+            }
+            let _ = request.verdict.send(CommitFixVerdict::Rejected {
+                reason: format!("the fix session could not be configured: {error}"),
+            });
+            return None;
         }
-    }
+    };
     let text = started.initial_prompt().into_inner();
-    let session = Arc::new(session);
     // The tab exists before the first event of the new session: the
     // viewer switches to it and sees the turn from the start. The
     // system prompt is reported with the start, so the tab shows it
@@ -2469,20 +2473,24 @@ async fn open_explore(
         }
     };
     // The exploration's model was validated at startup; a failure here
-    // is the agent drifting from its menu, so the exploration runs on
-    // the agent's default instead of failing the entry request.
-    if let Some(model) = &explore.model
-        && let Err(error) = session.set_model(model).await
+    // is the agent drifting from its menu, so the entry request is
+    // rejected: an unconfigured session cannot be prompted.
+    let session = match session
+        .configured(explore.model.as_deref(), &explore.options)
+        .await
     {
-        tracing::warn!(%model, %error, "could not select the explore model; running on the agent's default");
-    }
-    for (key, value) in &explore.options {
-        if let Err(error) = session.set_config_option(key, value).await {
-            tracing::warn!(key = %key, value = %value, %error, "could not select the explore option; running on the agent's default");
+        Ok(session) => Arc::new(session),
+        Err(error) => {
+            if let Ok(client) = Arc::try_unwrap(explore_client) {
+                let _ = client.disconnect().await;
+            }
+            let _ = request.verdict.send(ExploreVerdict::Rejected {
+                reason: format!("the explore session could not be configured: {error}"),
+            });
+            return None;
         }
-    }
+    };
     let text = started.initial_prompt().into_inner();
-    let session = Arc::new(session);
     // The tab exists before the first event of the new session: the
     // viewer switches to it and sees the turn from the start. The
     // system prompt is reported with the start, so the tab shows it
@@ -2868,20 +2876,24 @@ async fn open_implement(
         }
     };
     // The implementation's model was validated at startup; a failure
-    // here is the agent drifting from its menu, so the task runs on the
-    // agent's default instead of failing the entry request.
-    if let Some(model) = &implement.model
-        && let Err(error) = session.set_model(model).await
+    // here is the agent drifting from its menu, so the entry request is
+    // rejected: an unconfigured session cannot be prompted.
+    let session = match session
+        .configured(implement.model.as_deref(), &implement.options)
+        .await
     {
-        tracing::warn!(%model, %error, "could not select the implement model; running on the agent's default");
-    }
-    for (key, value) in &implement.options {
-        if let Err(error) = session.set_config_option(key, value).await {
-            tracing::warn!(key = %key, value = %value, %error, "could not select the implement option; running on the agent's default");
+        Ok(session) => Arc::new(session),
+        Err(error) => {
+            if let Ok(client) = Arc::try_unwrap(implement_client) {
+                let _ = client.disconnect().await;
+            }
+            let _ = request.verdict.send(ImplementVerdict::Rejected {
+                reason: format!("the implement session could not be configured: {error}"),
+            });
+            return None;
         }
-    }
+    };
     let text = started.initial_prompt().into_inner();
-    let session = Arc::new(session);
     // The tab exists before the first event of the new session: the
     // viewer switches to it and sees the turn from the start. The
     // system prompt is reported with the start, so the tab shows it
@@ -3255,20 +3267,24 @@ async fn open_verify(
         }
     };
     // The verification's model was validated at startup; a failure
-    // here is the agent drifting from its menu, so the review runs on
-    // the agent's default instead of failing the entry request.
-    if let Some(model) = &verify.model
-        && let Err(error) = session.set_model(model).await
+    // here is the agent drifting from its menu, so the entry request is
+    // rejected: an unconfigured session cannot be prompted.
+    let session = match session
+        .configured(verify.model.as_deref(), &verify.options)
+        .await
     {
-        tracing::warn!(%model, %error, "could not select the verify model; running on the agent's default");
-    }
-    for (key, value) in &verify.options {
-        if let Err(error) = session.set_config_option(key, value).await {
-            tracing::warn!(key = %key, value = %value, %error, "could not select the verify option; running on the agent's default");
+        Ok(session) => Arc::new(session),
+        Err(error) => {
+            if let Ok(client) = Arc::try_unwrap(verify_client) {
+                let _ = client.disconnect().await;
+            }
+            let _ = request.verdict.send(VerifyVerdict::Rejected {
+                reason: format!("the verify session could not be configured: {error}"),
+            });
+            return None;
         }
-    }
+    };
     let text = started.initial_prompt().into_inner();
-    let session = Arc::new(session);
     // The tab exists before the first event of the new session: the
     // viewer switches to it and sees the turn from the start. The
     // system prompt is reported with the start, so the tab shows it
@@ -3613,20 +3629,24 @@ async fn open_review(
         }
     };
     // The review's model was validated at startup; a failure here is
-    // the agent drifting from its menu, so the review runs on the
-    // agent's default instead of failing the entry request.
-    if let Some(model) = &review.model
-        && let Err(error) = session.set_model(model).await
+    // the agent drifting from its menu, so the entry request is
+    // rejected: an unconfigured session cannot be prompted.
+    let session = match session
+        .configured(review.model.as_deref(), &review.options)
+        .await
     {
-        tracing::warn!(%model, %error, "could not select the review model; running on the agent's default");
-    }
-    for (key, value) in &review.options {
-        if let Err(error) = session.set_config_option(key, value).await {
-            tracing::warn!(key = %key, value = %value, %error, "could not select the review option; running on the agent's default");
+        Ok(session) => Arc::new(session),
+        Err(error) => {
+            if let Ok(client) = Arc::try_unwrap(review_client) {
+                let _ = client.disconnect().await;
+            }
+            let _ = request.verdict.send(ReviewVerdict::Rejected {
+                reason: format!("the review session could not be configured: {error}"),
+            });
+            return None;
         }
-    }
+    };
     let text = started.initial_prompt().into_inner();
-    let session = Arc::new(session);
     // The tab exists before the first event of the new session: the
     // viewer switches to it and sees the turn from the start. The
     // system prompt is reported with the start, so the tab shows it
@@ -3944,20 +3964,24 @@ async fn open_specify(
         }
     };
     // The specification's model was validated at startup; a failure
-    // here is the agent drifting from its menu, so the specify runs
-    // on the agent's default instead of failing the entry request.
-    if let Some(model) = &specify.model
-        && let Err(error) = session.set_model(model).await
+    // here is the agent drifting from its menu, so the entry request is
+    // rejected: an unconfigured session cannot be prompted.
+    let session = match session
+        .configured(specify.model.as_deref(), &specify.options)
+        .await
     {
-        tracing::warn!(%model, %error, "could not select the specify model; running on the agent's default");
-    }
-    for (key, value) in &specify.options {
-        if let Err(error) = session.set_config_option(key, value).await {
-            tracing::warn!(key = %key, value = %value, %error, "could not select the specify option; running on the agent's default");
+        Ok(session) => Arc::new(session),
+        Err(error) => {
+            if let Ok(client) = Arc::try_unwrap(specify_client) {
+                let _ = client.disconnect().await;
+            }
+            let _ = request.verdict.send(SpecifyVerdict::Rejected {
+                reason: format!("the specify session could not be configured: {error}"),
+            });
+            return None;
         }
-    }
+    };
     let text = started.initial_prompt().into_inner();
-    let session = Arc::new(session);
     // The tab exists before the first event of the new session: the
     // viewer switches to it and sees the turn from the start. The
     // system prompt is reported with the start, so the tab shows it
@@ -4144,7 +4168,7 @@ async fn git_repo_root(directory: &Path) -> Result<PathBuf, String> {
 fn start_main_turn(
     state: &mut State,
     drive: Drive<Programming>,
-    session: &Arc<Session<Active>>,
+    session: &Arc<Session<Configured>>,
     prompt: String,
     turns: &mpsc::Sender<(SessionId, TurnJoin)>,
 ) -> (Drive<Programming>, Option<String>) {
@@ -4191,7 +4215,7 @@ fn carry_system_prompt(
 /// Spawns a prompt turn on the session, reporting its result tagged
 /// with `id` to the run loop.
 fn spawn_turn(
-    session: &Arc<Session<Active>>,
+    session: &Arc<Session<Configured>>,
     text: Prompt,
     id: SessionId,
     turns: &mpsc::Sender<(SessionId, TurnJoin)>,
@@ -4847,7 +4871,7 @@ fn apply_specify_fact(state: &mut State, finished: &specify_tools::ToolFinished)
 }
 
 /// The session of the fix whose session is `id`, in either phase.
-fn fix_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
+fn fix_session(state: &State, id: &SessionId) -> Option<Arc<Session<Configured>>> {
     let repo = state.fix_sessions.get(id)?;
     if let Some(fix) = state.running_fixes.get(repo) {
         return Some(fix.session.clone());
@@ -4860,7 +4884,7 @@ fn fix_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
 
 /// The session of the exploration whose session is `id`, in either
 /// phase.
-fn explore_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
+fn explore_session(state: &State, id: &SessionId) -> Option<Arc<Session<Configured>>> {
     let exploration_id = state.explore_sessions.get(id)?;
     if let Some(exploration) = state.running_explores.get(exploration_id) {
         return Some(exploration.session.clone());
@@ -4873,7 +4897,7 @@ fn explore_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>
 
 /// The session of the implementation whose session is `id`, in either
 /// phase.
-fn implement_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
+fn implement_session(state: &State, id: &SessionId) -> Option<Arc<Session<Configured>>> {
     let implementation_id = state.implement_sessions.get(id)?;
     if let Some(implementation) = state.running_implements.get(implementation_id) {
         return Some(implementation.session.clone());
@@ -4886,7 +4910,7 @@ fn implement_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active
 
 /// The session of the verification whose session is `id`, in either
 /// phase.
-fn verify_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
+fn verify_session(state: &State, id: &SessionId) -> Option<Arc<Session<Configured>>> {
     let verification_id = state.verify_sessions.get(id)?;
     if let Some(verification) = state.running_verifies.get(verification_id) {
         return Some(verification.session.clone());
@@ -4898,7 +4922,7 @@ fn verify_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>>
 }
 
 /// The session of the review whose session is `id`, in either phase.
-fn review_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
+fn review_session(state: &State, id: &SessionId) -> Option<Arc<Session<Configured>>> {
     let review_id = state.review_sessions.get(id)?;
     if let Some(review) = state.running_reviews.get(review_id) {
         return Some(review.session.clone());
@@ -4911,7 +4935,7 @@ fn review_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>>
 
 /// The session of the specification whose session is `id`, in either
 /// phase.
-fn specify_session(state: &State, id: &SessionId) -> Option<Arc<Session<Active>>> {
+fn specify_session(state: &State, id: &SessionId) -> Option<Arc<Session<Configured>>> {
     let specification_id = state.specify_sessions.get(id)?;
     if let Some(specification) = state.running_specifies.get(specification_id) {
         return Some(specification.session.clone());
@@ -5113,7 +5137,7 @@ fn park_specify_turn(
 struct Fix<Phase> {
     /// The fix's own agent process; shut down when the fix ends.
     client: Arc<Client<Connected>>,
-    session: Arc<Session<Active>>,
+    session: Arc<Session<Configured>>,
     /// The repository the fix runs in: its identity among the fixes
     /// in flight, and the routing key of its git tools' facts.
     repo: Directory,
@@ -5374,7 +5398,7 @@ struct Exploration<Phase> {
     /// The exploration's own agent process; shut down when the
     /// exploration ends.
     client: Arc<Client<Connected>>,
-    session: Arc<Session<Active>>,
+    session: Arc<Session<Configured>>,
     /// The id the runner assigned to the exploration: its identity
     /// among the explorations in flight, and the routing key of its
     /// tools' facts.
@@ -5695,7 +5719,7 @@ struct Implementation<Phase> {
     /// The implementation's own agent process; shut down when the
     /// implementation ends.
     client: Arc<Client<Connected>>,
-    session: Arc<Session<Active>>,
+    session: Arc<Session<Configured>>,
     /// The id the runner assigned to the implementation: its identity
     /// among the implementations in flight, and the routing key of its
     /// tools' facts.
@@ -6006,7 +6030,7 @@ struct Verification<Phase> {
     /// The verification's own agent process; shut down when the
     /// verification ends.
     client: Arc<Client<Connected>>,
-    session: Arc<Session<Active>>,
+    session: Arc<Session<Configured>>,
     /// The id the runner assigned to the verification: its identity
     /// among the verifications in flight, and the routing key of its
     /// tools' facts.
@@ -6314,7 +6338,7 @@ async fn shutdown_verification<Phase>(verification: &Verification<Phase>) {
 struct SpecReview<Phase> {
     /// The review's own agent process; shut down when the review ends.
     client: Arc<Client<Connected>>,
-    session: Arc<Session<Active>>,
+    session: Arc<Session<Configured>>,
     /// The id the runner assigned to the review: its identity among
     /// the reviews in flight, and the routing key of its tools'
     /// facts.
@@ -6604,7 +6628,7 @@ struct Specification<Phase> {
     /// The specification's own agent process; shut down when the
     /// specification ends.
     client: Arc<Client<Connected>>,
-    session: Arc<Session<Active>>,
+    session: Arc<Session<Configured>>,
     /// The id the runner assigned to the specification: its identity
     /// among the specifications in flight, and the routing key of its
     /// tools' facts.

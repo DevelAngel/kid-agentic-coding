@@ -1,15 +1,22 @@
 //! The session half of the state machine.
 //!
 //! A [`Session`] is created by [`Client::new_session`](crate::Client) and
-//! carries the [`Active`] state while it can be prompted. A prompted
-//! session stays active: further prompts continue the same session.
+//! carries the [`Active`] state while its configuration is still open.
+//! Only [`Active::configured`] — which applies the requested model and
+//! session options — yields a [`Configured`] session, and only a
+//! configured session can be prompted: a session cannot run before its
+//! configuration has been applied.
+//!
+//! A prompted
+//! session stays configured: further prompts continue the same session.
 //!
 //! The session lifecycle mirrors the protocol:
-//! [`close`](Active::close) sends the `session/close` request to the
-//! agent and yields a [`Closed`] session, and [`delete`](Closed::delete)
+//! [`close`](Configured::close) sends the `session/close` request to
+//! the agent and yields a [`Closed`] session, and [`delete`](Closed::delete)
 //! sends `session/delete` — rejected when the agent did not advertise
 //! support — and yields the terminal [`Deleted`] state.
 
+use std::fmt;
 use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::RwLock;
@@ -26,8 +33,20 @@ use super::client::{
 };
 use super::observation::{ConfigOption, ModelSelection, stop_kind};
 
-/// Session state: the session exists and can be prompted.
+/// Session state: the session exists, but its configuration has not
+/// been applied yet.
+///
+/// The session cannot be prompted in this state: only
+/// [`configured`](Active::configured) — which selects the requested
+/// model and session options — moves it on.
 pub struct Active;
+
+/// Session state: the session's model and configuration options have
+/// been applied, and the session can be prompted.
+///
+/// A prompted session stays configured: further prompts continue the
+/// same session.
+pub struct Configured;
 
 /// Session state: the agent has acknowledged `session/close`.
 ///
@@ -155,11 +174,178 @@ impl Session<Active> {
     }
 }
 
+/// Why a session could not be configured as requested.
+///
+/// The variants carry the menu the agent reported, so the caller can
+/// say what *is* offered, not only what failed.
+#[derive(Debug)]
+pub enum ConfigureError {
+    /// The agent reports no model selection to configure.
+    NoModelSelection,
+    /// The agent's model menu does not offer the model.
+    ModelNotOffered {
+        /// The model ids the agent offers.
+        offered: Vec<String>,
+    },
+    /// The agent rejected the model selection.
+    ModelRejected(Error),
+    /// The agent reports no option with the key.
+    UnknownOption {
+        /// The requested key.
+        key: String,
+        /// The option names the agent reports.
+        offered: Vec<String>,
+    },
+    /// The option's menu does not offer the value.
+    ValueNotOffered {
+        /// The requested key.
+        key: String,
+        /// The requested value.
+        value: String,
+        /// The values the option offers.
+        offered: Vec<String>,
+    },
+    /// The agent rejected the option selection.
+    Rejected {
+        /// The requested key.
+        key: String,
+        /// The requested value.
+        value: String,
+        /// The agent's rejection.
+        error: Error,
+    },
+}
+
+/// Joins the offered values, or names their absence.
+fn offered_list(offered: &[String], none: &str) -> String {
+    if offered.is_empty() {
+        none.to_owned()
+    } else {
+        offered.join(", ")
+    }
+}
+
+impl fmt::Display for ConfigureError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoModelSelection => write!(
+                formatter,
+                "the agent does not offer a model selection, so no model can be selected"
+            ),
+            Self::ModelNotOffered { offered } => write!(
+                formatter,
+                "the agent offers the models [{}], not the requested one",
+                offered_list(offered, "no known values")
+            ),
+            Self::ModelRejected(error) => {
+                write!(formatter, "the agent rejected the model: {error}")
+            }
+            Self::UnknownOption { key, offered } => write!(
+                formatter,
+                "the agent reports the options [{offered}], not `{key}`",
+                offered = offered_list(offered, "none")
+            ),
+            Self::ValueNotOffered {
+                key,
+                value,
+                offered,
+            } => write!(
+                formatter,
+                "the option `{key}` offers the values [{}], not `{value}`",
+                offered_list(offered, "no known values")
+            ),
+            Self::Rejected { key, value, error } => {
+                write!(formatter, "the agent rejected `{key}={value}`: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigureError {}
+
 impl Session<Active> {
+    /// Applies the session's requested configuration — the model and
+    /// the configuration options — and yields the session as
+    /// [`Configured`], the only state that can be prompted.
+    ///
+    /// A requested model must be in the selection the agent reported,
+    /// and each option key must match a reported option's id or name
+    /// with an offered value; otherwise the request is rejected without
+    /// touching the wire. A set the agent rejects is an error, too —
+    /// the session stays unconfigured and is dropped.
+    ///
+    /// # Errors
+    /// Errors with [`ConfigureError`] when the model or an option is
+    /// not offered, or when the agent rejects a set.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the error carries the agent's protocol error inline; configuration runs once per session, off the hot path"
+    )]
+    pub async fn configured(
+        self,
+        model: Option<&str>,
+        options: &[(String, String)],
+    ) -> Result<Session<Configured>, ConfigureError> {
+        if let Some(model) = model {
+            let Some(selection) = self.model_selection() else {
+                return Err(ConfigureError::NoModelSelection);
+            };
+            if !selection.contains(model) {
+                return Err(ConfigureError::ModelNotOffered {
+                    offered: selection.values().map(str::to_owned).collect(),
+                });
+            }
+            self.set_model(model)
+                .await
+                .map_err(ConfigureError::ModelRejected)?;
+        }
+        for (key, value) in options {
+            let reported = self.config_options();
+            let Some(option) = reported
+                .iter()
+                .find(|option| option.id == *key || option.name == *key)
+                .cloned()
+            else {
+                return Err(ConfigureError::UnknownOption {
+                    key: key.clone(),
+                    offered: reported
+                        .iter()
+                        .map(|option| option.name.as_str().to_owned())
+                        .collect(),
+                });
+            };
+            if !option
+                .values
+                .iter()
+                .any(|(candidate, _)| candidate == value)
+            {
+                return Err(ConfigureError::ValueNotOffered {
+                    key: key.clone(),
+                    value: value.clone(),
+                    offered: option
+                        .values
+                        .iter()
+                        .map(|(candidate, _)| candidate.clone())
+                        .collect(),
+                });
+            }
+            self.set_config_option(key, value)
+                .await
+                .map_err(|error| ConfigureError::Rejected {
+                    key: key.clone(),
+                    value: value.clone(),
+                    error,
+                })?;
+        }
+        Ok(self.into_state())
+    }
+}
+
+impl Session<Configured> {
     /// Sends a prompt and waits for the turn to complete.
     ///
-    /// The session stays active: further prompts may follow on the same
-    /// session.
+    /// The session stays configured: further prompts may follow on the
+    /// same session.
     pub async fn prompt(&self, text: String) -> Result<TurnOutcome, Error> {
         let response: PromptResponse = request(&self.commands, |reply| SessionCommand::Prompt {
             text,
@@ -181,6 +367,19 @@ impl Session<Active> {
         request(&self.commands, |reply| SessionCommand::Cancel { reply }).await
     }
 
+    /// Sends the `session/close` request to the agent and waits for the
+    /// acknowledgment.
+    ///
+    /// The session becomes [`Closed`]: no further prompts can be sent,
+    /// but a closed session can still be deleted. The connection stays
+    /// open for the other sessions.
+    pub async fn close(self) -> Result<Session<Closed>, Error> {
+        request(&self.commands, |reply| SessionCommand::Close { reply }).await?;
+        Ok(self.into_state())
+    }
+}
+
+impl Session<Active> {
     /// Selects the session's model through the config option the agent
     /// reported with the session.
     ///
