@@ -856,20 +856,6 @@ impl State {
                 }
                 let index = match started {
                     StartedTab::Reused(index) | StartedTab::Fresh(index) => index,
-                    StartedTab::Collided(index) => {
-                        // The runner should have rejected a second fix
-                        // for one repository at the entry tool.
-                        tracing::warn!(
-                            workflow,
-                            "a workflow run started while a tab of the same workflow and \
-                             repository is open"
-                        );
-                        self.transcript.notice(
-                            "Bug: a workflow run started for a repository whose tab is \
-                                     still open; it is shown in a new tab.",
-                        );
-                        index
-                    }
                 };
                 // The system prompt sits above the auto prompt: the
                 // contract the session opened under, then its first
