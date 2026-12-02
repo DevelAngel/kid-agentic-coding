@@ -13,17 +13,17 @@ pub(crate) const QUESTION: Color = Color::Yellow;
 pub(crate) const PANEL_BG: Color = Color::Rgb(30, 30, 38);
 /// The color of secondary details.
 pub(crate) const MUTED: Color = Color::Rgb(118, 118, 118);
-/// The color of the context bar while the context window is at most
-/// 40% used: a bright green.
+/// The color of the context bar's cells for the window's first 40%:
+/// a bright green — the filled cells brightly, the track dimmed.
 ///
 /// The pair of colors is not green and orange alone — which a
 /// colorblind user cannot reliably tell apart — but a bright green
 /// against a dark orange, chosen for strong luminance separation so
 /// the two states stay distinguishable for colorblind users.
 pub(crate) const USAGE_OK: Color = Color::Rgb(126, 224, 126);
-/// The color of the context bar while the context window is more than
-/// 40% used: a dark orange, see [`USAGE_OK`] for why the pair is
-/// bright against dark.
+/// The color of the context bar's cells beyond the window's first
+/// 40%: a dark orange — the filled cells brightly, the track dimmed;
+/// see [`USAGE_OK`] for why the pair is bright against dark.
 pub(crate) const USAGE_WARN: Color = Color::Rgb(233, 116, 18);
 
 /// The accent panel: a left bar in the accent color and a filled

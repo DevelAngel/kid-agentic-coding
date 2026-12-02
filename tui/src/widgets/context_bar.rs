@@ -2,13 +2,14 @@
 //! filled cells over a dimmed track, the usage as a percentage, and
 //! the used and total token counts.
 //!
-//! The bar's color carries the usage state: a bright green while the
-//! context window is at most 40% used, a dark orange above. The two
-//! colors are chosen for strong luminance separation, so the states
-//! stay distinguishable for colorblind users — green and orange alone
-//! are not. The track carries the state color too, dimmed: the whole
-//! bar stays visible, so the fill's share of it shows how far the
-//! usage is from the 40% mark where the color switches.
+//! The bar is two zones: the cells for the window's first 40% carry
+//! the ok color, the cells beyond the warning color — so the color
+//! switch sits visibly inside the bar, and a fill crossing the mark
+//! turns orange cell by cell. The two colors are chosen for strong
+//! luminance separation, so the states stay distinguishable for
+//! colorblind users — green and orange alone are not. The track
+//! carries its zone's color too, dimmed: the whole bar stays visible,
+//! so the fill's share of it shows how far the usage has come.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -18,11 +19,17 @@ use ratatui::widgets::Widget;
 
 use super::theme::{MUTED, USAGE_OK, USAGE_WARN};
 
-/// The context-window usage, in percent, above which the bar turns to
-/// the warning color.
+/// The context-window usage, in percent, above which the usage counts
+/// as warned: the percentage takes the warning color, and the bar's
+/// cells beyond the mark (see [`WARN_CELLS`]) carry it too.
 const WARN_PERCENT: u64 = 40;
 /// The bar's width in cells.
 const BAR_CELLS: u64 = 16;
+/// The bar's cells that stand for the window's first [`WARN_PERCENT`]
+/// percent — where the bar's color switches: the cells before it are
+/// the ok color, the cells from it on the warning color. Rounded from
+/// the mark's share of the cells, (40 × 16 + 50) / 100.
+const WARN_CELLS: u64 = (WARN_PERCENT * BAR_CELLS + 50) / 100;
 /// The symbol of a filled cell: a full block.
 const BAR_FILL: &str = "█";
 /// The symbol of a track cell: a light shade, dimmed, so the unused
@@ -80,9 +87,9 @@ impl ContextBar {
         u16::try_from(cells.min(u128::from(BAR_CELLS))).expect("the cells fit in a u16")
     }
 
-    /// The color the usage state carries: the ok color while the
-    /// window is at most [`WARN_PERCENT`] percent used, the warning
-    /// color above.
+    /// The color the usage state carries for the percentage: the ok
+    /// color while the window is at most [`WARN_PERCENT`] percent
+    /// used, the warning color above.
     fn state_color(&self) -> Color {
         if self.percent().is_some_and(|percent| percent > WARN_PERCENT) {
             USAGE_WARN
@@ -110,9 +117,7 @@ impl Widget for ContextBar {
         let Some(percent) = self.percent() else {
             return;
         };
-        let color = self.state_color();
-        let filled = self.filled_cells();
-        let empty = BAR_CELLS.saturating_sub(u64::from(filled)) as usize;
+        let filled = u64::from(self.filled_cells());
         // The window's size is unknown until the first report names
         // it; the fresh-session zero then renders with a dash.
         let tokens = if self.size == 0 {
@@ -120,18 +125,32 @@ impl Widget for ContextBar {
         } else {
             format!("{}/{}", thousands(self.used), thousands(self.size))
         };
-        let line = Line::from(vec![
-            Span::styled(
-                BAR_FILL.repeat(usize::from(filled)),
-                Style::default().fg(color),
-            ),
-            Span::styled(BAR_TRACK.repeat(empty), Style::default().fg(color).dim()),
-            Span::raw("  "),
-            Span::styled(format!("{percent}%"), Style::default().fg(color)),
-            Span::raw("  "),
-            Span::styled(tokens, Style::default().fg(MUTED)),
-        ]);
-        line.render(area, buf);
+        // The bar's cells: the window's first [`WARN_CELLS`] carry the
+        // ok color and the rest the warning color — the color switch
+        // sits visibly inside the bar — with the filled cells bright
+        // and the track dimmed.
+        let mut spans = (0..BAR_CELLS)
+            .map(|index| {
+                let color = if index < WARN_CELLS {
+                    USAGE_OK
+                } else {
+                    USAGE_WARN
+                };
+                if index < filled {
+                    Span::styled(BAR_FILL, Style::default().fg(color))
+                } else {
+                    Span::styled(BAR_TRACK, Style::default().fg(color).dim())
+                }
+            })
+            .collect::<Vec<_>>();
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            format!("{percent}%"),
+            Style::default().fg(self.state_color()),
+        ));
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(tokens, Style::default().fg(MUTED)));
+        Line::from(spans).render(area, buf);
     }
 }
 
@@ -169,13 +188,22 @@ mod tests {
         assert!(text.starts_with("████░░░░░░░░░░░░"), "{text}");
         assert!(text.contains("23%"), "{text}");
         assert!(text.contains("46,000/200,000"), "{text}");
-        let cell = &terminal.backend().buffer().content()[0];
-        assert_eq!(cell.fg, USAGE_OK, "a low usage is green");
-        let track = &terminal.backend().buffer().content()[10];
-        assert_eq!(track.fg, USAGE_OK, "the track carries the state color");
+        let fill = &terminal.backend().buffer().content()[0];
+        assert_eq!(fill.fg, USAGE_OK, "the fill is green below the mark");
+        assert!(!fill.modifier.contains(Modifier::DIM), "the fill is bright");
+        let track = &terminal.backend().buffer().content()[4];
+        assert_eq!(
+            track.fg, USAGE_OK,
+            "the track before the mark keeps the ok color"
+        );
         assert!(
             track.modifier.contains(Modifier::DIM),
             "the track is dimmed"
+        );
+        let warned = &terminal.backend().buffer().content()[10];
+        assert_eq!(
+            warned.fg, USAGE_WARN,
+            "the track beyond the mark carries the warning color"
         );
         let tokens = &terminal.backend().buffer().content()[23];
         assert_eq!(tokens.fg, MUTED, "the token counts are muted");
@@ -188,6 +216,43 @@ mod tests {
         assert_eq!(bar.percent(), Some(40));
         assert_eq!(bar.state_color(), USAGE_OK);
         assert_eq!(bar.filled_cells(), 6);
+    }
+
+    #[test]
+    fn the_color_switch_sits_at_the_mark_inside_the_bar() {
+        let area = Rect::new(0, 0, 40, 1);
+
+        // Exactly 40%: the six rounded cells at the mark are all
+        // green; the orange zone starts as dimmed track.
+        let bar = ContextBar::new(80_000, 200_000);
+        let mut terminal = Terminal::new(TestBackend::new(40, 1)).expect("a working test terminal");
+        terminal
+            .draw(|frame| frame.render_widget(bar, area))
+            .expect("the draw succeeds");
+        assert_eq!(
+            terminal.backend().buffer().content()[5].fg,
+            USAGE_OK,
+            "the last cell at the mark is green"
+        );
+        assert_eq!(
+            terminal.backend().buffer().content()[6].fg,
+            USAGE_WARN,
+            "the cell beyond the mark is orange"
+        );
+
+        // 45%: the fill crosses the mark, and its first cell beyond
+        // the mark renders bright orange.
+        let bar = ContextBar::new(90_000, 200_000);
+        let mut terminal = Terminal::new(TestBackend::new(40, 1)).expect("a working test terminal");
+        terminal
+            .draw(|frame| frame.render_widget(bar, area))
+            .expect("the draw succeeds");
+        let crossed = &terminal.backend().buffer().content()[6];
+        assert_eq!(crossed.fg, USAGE_WARN, "the crossed cell is orange");
+        assert!(
+            !crossed.modifier.contains(Modifier::DIM),
+            "the crossed cell is filled, so bright"
+        );
     }
 
     #[test]
@@ -230,11 +295,22 @@ mod tests {
             .expect("the draw succeeds");
         let text = buffer_text(&terminal);
 
-        // The whole bar is dimmed track, the percentage is 0, and the
-        // window size is still unknown.
+        // The whole bar is dimmed track — the first cells in the ok
+        // color, the rest in the warning color — the percentage is 0,
+        // and the window size is still unknown.
         assert!(text.starts_with("░░░░░░░░░░░░░░░░"), "{text}");
         assert!(text.contains("0%"), "{text}");
         assert!(text.contains("0/—"), "{text}");
+        assert_eq!(
+            terminal.backend().buffer().content()[0].fg,
+            USAGE_OK,
+            "the fresh track keeps the ok color before the mark"
+        );
+        assert_eq!(
+            terminal.backend().buffer().content()[10].fg,
+            USAGE_WARN,
+            "the fresh track carries the warning color beyond the mark"
+        );
     }
 
     #[test]
