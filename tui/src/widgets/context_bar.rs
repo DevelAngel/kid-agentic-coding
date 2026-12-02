@@ -34,7 +34,9 @@ const BAR_TRACK: &str = "░";
 /// One row, left-aligned: a fixed-width bar of filled cells over a
 /// dimmed track, two spaces, the usage as an integer percentage, two
 /// spaces, and the used/total token counts with thousands separators.
-/// A usage without a known size — a zero window — renders nothing.
+/// A usage with tokens but without a known size — a zero window —
+/// renders nothing; a fresh session with no usage at all renders an
+/// empty bar at 0%, the window still unknown.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ContextBar {
     /// The tokens currently in context.
@@ -50,8 +52,14 @@ impl ContextBar {
     }
 
     /// The usage as an integer percentage of the window, capped at
-    /// 100, or `None` when the window's size is unknown.
+    /// 100, or `None` when the usage cannot be a share of a window:
+    /// tokens used while the window's size is unknown. A session with
+    /// no usage at all — nothing used, no known window — counts as 0%,
+    /// so the status line has a number from the start.
     fn percent(&self) -> Option<u64> {
+        if self.used == 0 {
+            return Some(0);
+        }
         let percent = u128::from(self.used)
             .saturating_mul(100)
             .checked_div(u128::from(self.size))?;
@@ -105,6 +113,13 @@ impl Widget for ContextBar {
         let color = self.state_color();
         let filled = self.filled_cells();
         let empty = BAR_CELLS.saturating_sub(u64::from(filled)) as usize;
+        // The window's size is unknown until the first report names
+        // it; the fresh-session zero then renders with a dash.
+        let tokens = if self.size == 0 {
+            format!("{}/—", thousands(self.used))
+        } else {
+            format!("{}/{}", thousands(self.used), thousands(self.size))
+        };
         let line = Line::from(vec![
             Span::styled(
                 BAR_FILL.repeat(usize::from(filled)),
@@ -114,10 +129,7 @@ impl Widget for ContextBar {
             Span::raw("  "),
             Span::styled(format!("{percent}%"), Style::default().fg(color)),
             Span::raw("  "),
-            Span::styled(
-                format!("{}/{}", thousands(self.used), thousands(self.size)),
-                Style::default().fg(MUTED),
-            ),
+            Span::styled(tokens, Style::default().fg(MUTED)),
         ]);
         line.render(area, buf);
     }
@@ -201,6 +213,28 @@ mod tests {
 
         assert_eq!(bar.percent(), Some(100));
         assert_eq!(bar.filled_cells(), 16);
+    }
+
+    #[test]
+    fn a_fresh_session_renders_an_empty_bar_at_zero_percent() {
+        let bar = ContextBar::new(0, 0);
+        let area = Rect::new(0, 0, 40, 1);
+
+        assert_eq!(bar.percent(), Some(0));
+        assert_eq!(bar.state_color(), USAGE_OK);
+        assert_eq!(bar.filled_cells(), 0);
+
+        let mut terminal = Terminal::new(TestBackend::new(40, 1)).expect("a working test terminal");
+        terminal
+            .draw(|frame| frame.render_widget(bar, area))
+            .expect("the draw succeeds");
+        let text = buffer_text(&terminal);
+
+        // The whole bar is dimmed track, the percentage is 0, and the
+        // window size is still unknown.
+        assert!(text.starts_with("░░░░░░░░░░░░░░░░"), "{text}");
+        assert!(text.contains("0%"), "{text}");
+        assert!(text.contains("0/—"), "{text}");
     }
 
     #[test]
