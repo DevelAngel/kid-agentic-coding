@@ -8,9 +8,6 @@
 //! The visual lines an entry renders to are read back from a scratch
 //! buffer — exactly what the screen shows — so wide characters and
 //! combining clusters are never split.
-//
-// Unused until the transcript wires the selection in.
-#![expect(dead_code, reason = "unused until the transcript wires this in")]
 
 use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;

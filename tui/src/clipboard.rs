@@ -8,9 +8,6 @@
 //! `\x1b]52;c;…\x07` sequences through the terminal, chunked to the
 //! xterm limit of 1024 base64 characters per sequence, with the
 //! continuation part-number on every chunk after the first.
-//
-// Unused until the transcript wires the clipboard in.
-#![expect(dead_code, reason = "unused until the transcript wires this in")]
 
 use std::io;
 use std::io::Write;

@@ -49,6 +49,7 @@ use acp::{AgentEvent, SessionId, StopKind, ToolKind, TurnOutcome, yolo_permissio
 use log_buffer::LogBuffer;
 use paths::Directory;
 use ratatui::backend::CrosstermBackend;
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -78,8 +79,11 @@ use super::widgets::popup::PopupPanel;
 use super::widgets::prompt::{self, Prompt};
 use super::widgets::question_bar::QuestionBar;
 use super::widgets::tab_bar::{TabBar, TabTitle};
+use super::widgets::theme::SELECT_BG;
 use super::widgets::user_panel::UserPanel;
+use crate::clipboard::{ClipboardWriter, Osc52Writer};
 use crate::repo::RepoPath;
+use crate::selection::{self, DocPos, EntryGeometry, RenderedLines, Selection};
 
 /// The icon in front of the user's prompts.
 const USER_ICON: &str = nerdicons_rs::fa::RSUSER;
@@ -245,6 +249,16 @@ struct State {
     /// The agent's questions waiting for the user's answer, by the
     /// session that asked.
     questions: HashMap<SessionId, PendingQuestion>,
+    /// The active text selection over the shown tab's transcript, if
+    /// any. Cleared whenever the shown tab changes or a new press
+    /// begins.
+    selection: Option<Selection>,
+    /// The screen position of the left-button press the current drag
+    /// started from, if any.
+    drag_press: Option<(u16, u16)>,
+    /// The document position the current drag started from, if the
+    /// press landed on transcript text.
+    drag_anchor: Option<DocPos>,
 }
 
 /// The scroll state of a tab's view onto its transcript.
@@ -316,6 +330,9 @@ impl State {
             hit: None,
             expanded: vec![Expanded::default()],
             questions: HashMap::new(),
+            selection: None,
+            drag_press: None,
+            drag_anchor: None,
         }
     }
 
@@ -455,11 +472,13 @@ impl State {
                     self.transcript.activate_index(
                         (active.saturating_add(count).saturating_sub(1)).rem_euclid(count),
                     );
+                    self.selection = None;
                     return KeyOutcome::Stay;
                 }
                 KeyCode::Tab => {
                     self.transcript
                         .activate_index(active.saturating_add(1).rem_euclid(count));
+                    self.selection = None;
                     return KeyOutcome::Stay;
                 }
                 _ => {}
@@ -607,16 +626,37 @@ impl State {
         KeyOutcome::Submit(session, text)
     }
 
-    /// Applies a mouse event to the view's state: a click on the tab
-    /// bar switches tabs, a click on a tool entry's status icon opens
-    /// its output popup, a click on a tool or system prompt entry
-    /// toggles its expansion, the wheel scrolls.
-    fn handle_mouse(&mut self, mouse: MouseEvent) {
+    /// Applies a mouse event to the view's state: a press on the tab
+    /// bar switches tabs, a drag over the transcript selects its text,
+    /// and a release copies a drag's selection to the clipboard — a
+    /// release that stayed a click opens a tool entry's output popup
+    /// or toggles a tool or system prompt entry's expansion, as a
+    /// click did before. The wheel scrolls.
+    ///
+    /// Returns the text a finished drag copied, if any; the caller
+    /// writes it out as the OSC 52 clipboard sequence.
+    fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<String> {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if !self.log_popup => {
                 if self.output_popup.is_none() {
                     self.activate_tab_at(mouse.column, mouse.row);
+                    self.begin_drag(mouse.column, mouse.row);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left)
+                if self.output_popup.is_none() && !self.log_popup =>
+            {
+                self.extend_drag(mouse.column, mouse.row);
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let press = self.drag_press.take()?;
+                if self.output_popup.is_some() || self.log_popup {
+                    return None;
+                }
+                if selection::is_click(press, (mouse.column, mouse.row)) {
                     self.click_on_transcript(mouse.column, mouse.row);
+                } else {
+                    return self.copy_selection();
                 }
             }
             MouseEventKind::ScrollUp if self.output_popup.is_some() => {
@@ -636,6 +676,170 @@ impl State {
             MouseEventKind::ScrollUp => self.scroll_up(MOUSE_WHEEL_STEP),
             MouseEventKind::ScrollDown => self.scroll_down(MOUSE_WHEEL_STEP),
             _ => {}
+        }
+        None
+    }
+
+    /// Starts a drag at a left-button press: the press's position
+    /// becomes the anchor, and any earlier selection is dropped — a
+    /// fresh press always starts fresh.
+    fn begin_drag(&mut self, column: u16, row: u16) {
+        self.drag_press = Some((column, row));
+        self.selection = None;
+        self.drag_anchor = self.map_screen_to_pos(column, row).map(|(pos, _)| pos);
+    }
+
+    /// Extends the drag's selection to the cursor's current position.
+    /// A press that landed outside the transcript text drags nothing.
+    fn extend_drag(&mut self, column: u16, row: u16) {
+        let Some(anchor) = self.drag_anchor else {
+            return;
+        };
+        if let Some((pos, _)) = self.map_screen_to_pos(column, row) {
+            self.selection = Some(Selection::new(anchor, pos));
+        }
+    }
+
+    /// Copies the active selection's text, extracting it from the
+    /// entries it spans as they are rendered right now.
+    fn copy_selection(&mut self) -> Option<String> {
+        let sel = self.selection?;
+        if sel.is_empty() {
+            return None;
+        }
+        let active = self.transcript.active();
+        let width = self
+            .hit
+            .as_ref()?
+            .1
+            .entry_rects()
+            .first()
+            .map(|rect| rect.width)?;
+        let mut lines: Vec<RenderedLines> = Vec::new();
+        for index in sel.start.entry..=sel.end.entry {
+            let entry = self.transcript.entries().get(index)?;
+            let (text, geom, wrap) = entry_render(entry, index, &self.expanded[active], width);
+            lines.push(selection::render_graphemes(&text, geom.text_width, wrap));
+        }
+        // The slice carries only the selected entries: the selection is
+        // re-indexed onto it and clamped to what was actually rendered.
+        let shifted = Selection::new(
+            DocPos {
+                entry: 0,
+                ..sel.start
+            },
+            DocPos {
+                entry: lines.len().saturating_sub(1),
+                ..sel.end
+            },
+        );
+        let start = selection::clamp(shifted.start, &lines)?;
+        let end = selection::clamp(shifted.end, &lines)?;
+        let text = selection::extract(&lines, &Selection::new(start, end));
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Maps a screen position onto the transcript: the document
+    /// position of the grapheme the position names, plus the rendered
+    /// grapheme lines of the entry it landed on. `None` where the
+    /// position is outside the transcript or off any entry's text.
+    fn map_screen_to_pos(&self, column: u16, row: u16) -> Option<(DocPos, RenderedLines)> {
+        let (top, layout) = self.hit.as_ref()?;
+        if row < *top {
+            return None;
+        }
+        let width = layout.entry_rects().first().map(|rect| rect.width)?;
+        let content_row = layout
+            .scroll_offset()
+            .saturating_add(row.saturating_sub(*top));
+        let (index, rect) = layout
+            .entry_rects()
+            .iter()
+            .enumerate()
+            .find(|(_, rect)| {
+                content_row >= rect.y && content_row < rect.y.saturating_add(rect.height)
+            })
+            .map(|(index, rect)| (index, *rect))?;
+        let entry = self.transcript.entries().get(index)?;
+        let (text, geom, wrap) = entry_render(
+            entry,
+            index,
+            &self.expanded[self.transcript.active()],
+            width,
+        );
+        let lines = selection::render_graphemes(&text, geom.text_width, wrap);
+        let row_in_entry = content_row.saturating_sub(rect.y);
+        let (line, col) = selection::map_click(row_in_entry, column, &geom, &lines)?;
+        Some((
+            DocPos {
+                entry: index,
+                line,
+                col,
+            },
+            lines,
+        ))
+    }
+
+    /// Paints the active selection's highlight over the transcript:
+    /// the selected grapheme range of every selected entry's visible
+    /// line, wide graphemes kept whole. Painted over the drawn
+    /// entries, so the panel and markdown styles stay.
+    fn paint_selection(
+        &self,
+        buf: &mut Buffer,
+        layout: &TranscriptLayout,
+        viewport: Rect,
+        scroll: u16,
+    ) {
+        let Some(sel) = self.selection.filter(|sel| !sel.is_empty()) else {
+            return;
+        };
+        let active = self.transcript.active();
+        let viewport_bottom = scroll.saturating_add(viewport.height);
+        for index in sel.start.entry..=sel.end.entry {
+            let Some(rect) = layout.entry_rects().get(index) else {
+                continue;
+            };
+            let Some(entry) = self.transcript.entries().get(index) else {
+                continue;
+            };
+            let (text, geom, wrap) =
+                entry_render(entry, index, &self.expanded[active], viewport.width);
+            let lines = selection::render_graphemes(&text, geom.text_width, wrap);
+            for (line_index, line) in lines.iter().enumerate() {
+                let Some((a, b)) = sel.line_range(index, line_index) else {
+                    continue;
+                };
+                let a = a.min(line.len());
+                let b = b.min(line.len());
+                if a >= b || line.is_empty() {
+                    continue;
+                }
+                // A line the selection runs through highlights to the
+                // row's end; the selection's last line stops at its
+                // last selected grapheme.
+                let start_x = geom.text_left.saturating_add(prefix_width(line, a));
+                let end_x = if b == line.len() {
+                    viewport.width
+                } else {
+                    geom.text_left.saturating_add(prefix_width(line, b))
+                };
+                let content_row = rect
+                    .y
+                    .saturating_add(geom.text_top)
+                    .saturating_add(u16::try_from(line_index).unwrap_or(u16::MAX));
+                if content_row < scroll || content_row >= viewport_bottom {
+                    continue;
+                }
+                let y = viewport
+                    .y
+                    .saturating_add(content_row.saturating_sub(scroll));
+                for x in start_x..end_x {
+                    if let Some(cell) = buf.cell_mut((viewport.x.saturating_add(x), y)) {
+                        cell.set_bg(SELECT_BG);
+                    }
+                }
+            }
         }
     }
 
@@ -771,6 +975,7 @@ impl State {
         };
         if let Some(index) = TabBar::hit_test(&self.tab_titles(), area, column, row) {
             self.transcript.activate_index(index);
+            self.selection = None;
         }
     }
 
@@ -833,6 +1038,7 @@ impl State {
                     }
                 }
                 self.transcript.activate(&session);
+                self.selection = None;
                 self.scrolls[index] = Scroll::default();
             }
             AgentEvent::Confetti => self.confetti = Some(Confetti::new()),
@@ -882,6 +1088,7 @@ impl State {
                 self.stopped[index] = false;
                 self.scrolls[index] = Scroll::default();
                 self.transcript.activate(&session);
+                self.selection = None;
             }
             TurnReport::Finished { session, result } => {
                 let index = self.ensure_tab(&session);
@@ -907,6 +1114,7 @@ impl State {
                 // returns the view to the main conversation.
                 if index != 0 && self.transcript.active() == index {
                     self.transcript.activate_index(0);
+                    self.selection = None;
                 }
             }
             TurnReport::Notice { session, text } => {
@@ -994,7 +1202,14 @@ async fn run_app(
                             }
                         }
                     }
-                    Event::Mouse(mouse) => state.handle_mouse(mouse),
+                    Event::Mouse(mouse) => {
+                        if let Some(text) = state.handle_mouse(mouse) {
+                            let mut stdout = io::stdout();
+                            // A failed clipboard write leaves the
+                            // selection on screen; nothing to report.
+                            let _ = Osc52Writer::new(&mut stdout).write_clipboard(&text);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1176,6 +1391,11 @@ fn draw(frame: &mut Frame, state: &mut State) {
         }
     }
 
+    // The selection's highlight paints over the drawn entries.
+    if state.selection.is_some_and(|sel| !sel.is_empty()) {
+        state.paint_selection(frame.buffer_mut(), &layout, log_area, scroll);
+    }
+
     // The last drawn layout feeds the click-to-toggle hit test.
     state.hit = Some((log_area.y, layout));
 
@@ -1249,6 +1469,89 @@ fn draw(frame: &mut Frame, state: &mut State) {
             frame.area(),
         );
     }
+}
+
+/// The rendered text of a transcript entry at `width`, the geometry its
+/// text sits at within the entry's rect, and the wrap mode the widget
+/// renders it with. Mirrors exactly what the entry's widget draws —
+/// the selection reads back the same lines the screen shows.
+fn entry_render(
+    entry: &Entry,
+    index: usize,
+    expanded: &Expanded,
+    width: u16,
+) -> (ratatui::text::Text<'static>, EntryGeometry, Option<bool>) {
+    let plain = EntryGeometry {
+        text_top: 0,
+        text_left: 0,
+        text_width: width,
+    };
+    match entry {
+        Entry::User(text) | Entry::Auto(text) => (
+            markdown::render(text),
+            EntryGeometry {
+                text_top: 2,
+                text_left: 3,
+                text_width: width.saturating_sub(3),
+            },
+            Some(true),
+        ),
+        Entry::Agent { text, .. } => (render::agent_text(text), plain, Some(true)),
+        Entry::Thought(text) => (render::thought_text(text, width), plain, None),
+        Entry::Tool {
+            kind,
+            title,
+            status,
+            parameters,
+            result,
+            highlighted,
+        } => (
+            render::tool_text(
+                *kind,
+                title,
+                *status,
+                parameters.as_deref(),
+                result.as_deref(),
+                expanded.contains(index),
+                *highlighted,
+                width,
+            ),
+            plain,
+            None,
+        ),
+        Entry::Notice(text) => (render::notice_text(text, width), plain, None),
+        Entry::System(text) => (
+            render::system_prompt_text(text, expanded.contains(index), width),
+            plain,
+            None,
+        ),
+        Entry::Opening {
+            session,
+            model,
+            directory,
+            workspace_root,
+            separated,
+        } => (
+            render::opening_text(
+                session,
+                model.as_deref(),
+                directory.as_deref(),
+                *workspace_root,
+                *separated,
+                width,
+            ),
+            plain,
+            None,
+        ),
+    }
+}
+
+/// The display width of `line`'s first `upto` graphemes.
+fn prefix_width(line: &[String], upto: usize) -> u16 {
+    line[..upto]
+        .iter()
+        .map(|grapheme| grapheme.width() as u16)
+        .sum()
 }
 
 /// Reads terminal events on a blocking thread, mirroring the async loop.
@@ -2177,12 +2480,14 @@ mod tests {
         // The adoption's opening block occupies content rows 0..2, the
         // tool entry content row 2 — the screen's third transcript row.
         state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3));
+        state.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 5, 3));
         assert!(
             state.expanded[0].contains(1),
             "the click expanded the tool entry"
         );
 
         state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3));
+        state.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 5, 3));
         assert!(
             !state.expanded[0].contains(1),
             "the second click collapsed it again"
@@ -2204,6 +2509,106 @@ mod tests {
         // The agent entry sits on content row 2.
         state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3));
         assert!(!state.expanded[0].contains(0));
+    }
+
+    #[test]
+    fn a_drag_selects_and_copies_the_dragged_text() {
+        let mut state = State::new("programming", None, None, LogBuffer::default());
+        state
+            .transcript
+            .open(&SessionId::from("main"), "programming");
+        state.apply_event(AgentEvent::Observation {
+            session: SessionId::from("main"),
+            observation: Observation::AgentChunk("hello".into()),
+        });
+        note_hit(&mut state);
+
+        // The agent entry: content row 2 is its padding row, content
+        // row 3 the text row — "hello" spanning the screen's columns
+        // 0..5.
+        state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 4));
+        state.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 9, 4));
+        let Some(selection) = state.selection else {
+            panic!("the drag left a selection");
+        };
+        assert_eq!(
+            selection.start,
+            DocPos {
+                entry: 1,
+                line: 1,
+                col: 0
+            }
+        );
+        assert_eq!(
+            selection.end,
+            DocPos {
+                entry: 1,
+                line: 1,
+                col: 5
+            }
+        );
+
+        // The release copies the selection's text out.
+        let copied = state.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 9, 4));
+        assert_eq!(copied.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn a_release_that_stayed_a_click_selects_nothing() {
+        let mut state = State::new("programming", None, None, LogBuffer::default());
+        state
+            .transcript
+            .open(&SessionId::from("main"), "programming");
+        state.apply_event(AgentEvent::Observation {
+            session: SessionId::from("main"),
+            observation: Observation::AgentChunk("hello".into()),
+        });
+        note_hit(&mut state);
+
+        // A press and release within the click threshold: no
+        // selection, no copy — the click's own actions run instead.
+        state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 4));
+        let copied = state.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 5, 4));
+        assert_eq!(copied, None);
+        assert!(state.selection.is_none());
+    }
+
+    #[test]
+    fn the_selection_paints_its_cells_over_the_drawn_entry() {
+        let mut state = State::new("programming", None, None, LogBuffer::default());
+        state
+            .transcript
+            .open(&SessionId::from("main"), "programming");
+        state.apply_event(AgentEvent::Observation {
+            session: SessionId::from("main"),
+            observation: Observation::AgentChunk("hello".into()),
+        });
+        note_hit(&mut state);
+
+        // The selection covers "ell" — graphemes 1..3 of the text row.
+        state.selection = Some(Selection::new(
+            DocPos {
+                entry: 1,
+                line: 1,
+                col: 1,
+            },
+            DocPos {
+                entry: 1,
+                line: 1,
+                col: 3,
+            },
+        ));
+        let (_, layout) = state.hit.as_ref().expect("the hit map was noted");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        // The transcript's top sits at screen row 1, as the hit map says.
+        state.paint_selection(&mut buf, layout, Rect::new(0, 1, 80, 24), 0);
+
+        // The text row is content row 3, so screen row 4; the selected
+        // graphemes e and l sit at columns 1 and 2.
+        assert_eq!(buf.cell((1, 4)).expect("cell").bg, SELECT_BG);
+        assert_eq!(buf.cell((2, 4)).expect("cell").bg, SELECT_BG);
+        assert_eq!(buf.cell((0, 4)).expect("cell").bg, Color::Reset);
+        assert_eq!(buf.cell((3, 4)).expect("cell").bg, Color::Reset);
     }
 
     #[test]
@@ -2244,12 +2649,14 @@ mod tests {
         // system prompt entry content row 2 — the screen's third
         // transcript row.
         state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3));
+        state.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 5, 3));
         assert!(
             state.expanded[0].contains(1),
             "the click expanded the system prompt entry"
         );
 
         state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3));
+        state.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 5, 3));
         assert!(
             !state.expanded[0].contains(1),
             "the second click collapsed it again"
@@ -2371,6 +2778,7 @@ mod tests {
             Some("a\nb"),
         );
         state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), column, 3));
+        state.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), column, 3));
 
         assert_eq!(state.output_popup, Some((0, 1)), "the popup opened");
         assert_eq!(state.output_popup_scroll, 0);
@@ -2421,6 +2829,11 @@ mod tests {
         );
         state.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
+            icon_column - 1,
+            3,
+        ));
+        state.handle_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
             icon_column - 1,
             3,
         ));

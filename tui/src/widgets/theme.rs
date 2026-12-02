@@ -13,6 +13,8 @@ pub(crate) const QUESTION: Color = Color::Yellow;
 pub(crate) const PANEL_BG: Color = Color::Rgb(30, 30, 38);
 /// The color of secondary details.
 pub(crate) const MUTED: Color = Color::Rgb(118, 118, 118);
+/// The background of the selected transcript text.
+pub(crate) const SELECT_BG: Color = Color::Rgb(56, 76, 120);
 
 /// The accent panel: a left bar in the accent color and a filled
 /// background.
