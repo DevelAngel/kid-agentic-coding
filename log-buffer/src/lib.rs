@@ -27,6 +27,19 @@ impl LogBuffer {
         self.lock().iter().cloned().collect()
     }
 
+    /// Appends `text`'s lines to the buffer, as the writer would. A
+    /// test convenience.
+    #[doc(hidden)]
+    pub fn push_lines(&self, text: &str) {
+        let mut lines = self.lock();
+        for line in text.lines() {
+            if lines.len() >= CAPACITY {
+                lines.pop_front();
+            }
+            lines.push_back(line.to_owned());
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, VecDeque<String>> {
         self.lines
             .lock()

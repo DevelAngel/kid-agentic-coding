@@ -49,21 +49,39 @@ impl<'a> PopupPanel<'a> {
     }
 }
 
+impl<'a> PopupPanel<'a> {
+    /// The rect the panel's body text renders into over `area`: the
+    /// centered panel minus its bar, title row, hint row, and padding —
+    /// the same area the paragraph draws into, so a selection's screen
+    /// mapping matches what the screen shows.
+    pub(crate) fn body_rect(area: Rect) -> Rect {
+        let popup = centered_rect(80, 70, area);
+        accent_block("┃")
+            .padding(ratatui::widgets::Padding::new(2, 2, 0, 1))
+            .inner(popup)
+    }
+
+    /// The body's text: `lines` parsed for ANSI escape sequences, or
+    /// `empty` when there are no lines.
+    pub(crate) fn body_text<'t>(lines: &[&'t str], empty: &str) -> Text<'t> {
+        if lines.is_empty() {
+            return Text::raw(empty.to_owned());
+        }
+        let mut text = Text::default();
+        for line in lines {
+            match line.as_bytes().to_vec().into_text() {
+                Ok(parsed) => text.extend(parsed),
+                Err(_) => text.push_line(Line::raw(line.to_owned())),
+            }
+        }
+        text
+    }
+}
+
 impl Widget for PopupPanel<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let popup = centered_rect(80, 70, area);
-        let text = if self.lines.is_empty() {
-            Text::raw(self.empty)
-        } else {
-            let mut text = Text::default();
-            for line in self.lines {
-                match line.as_bytes().to_vec().into_text() {
-                    Ok(parsed) => text.extend(parsed),
-                    Err(_) => text.push_line(Line::raw(line.to_owned())),
-                }
-            }
-            text
-        };
+        let text = Self::body_text(&self.lines, self.empty);
         let paragraph = Paragraph::new(text)
             .wrap(Wrap { trim: false })
             .scroll((self.scroll, 0))

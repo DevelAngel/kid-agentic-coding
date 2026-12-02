@@ -259,6 +259,20 @@ struct State {
     /// The document position the current drag started from, if the
     /// press landed on transcript text.
     drag_anchor: Option<DocPos>,
+    /// Where the log popup's body text sat the last time it was drawn,
+    /// and the grapheme lines it showed: the mapping a selection over
+    /// the popup reads its positions from.
+    log_popup_hit: Option<LogPopupHit>,
+}
+
+/// The log popup's body text geometry and rendered lines.
+#[derive(Debug, Clone)]
+struct LogPopupHit {
+    /// The rect the body's text renders into on screen.
+    area: Rect,
+    /// The body's rendered lines, one list of graphemes per line, as
+    /// the screen shows them.
+    lines: selection::RenderedLines,
 }
 
 /// The scroll state of a tab's view onto its transcript.
@@ -333,6 +347,7 @@ impl State {
             selection: None,
             drag_press: None,
             drag_anchor: None,
+            log_popup_hit: None,
         }
     }
 
@@ -428,11 +443,13 @@ impl State {
                 KeyCode::Esc => {
                     self.log_popup = false;
                     self.log_popup_scroll = 0;
+                    self.selection = None;
                     KeyOutcome::Stay
                 }
                 KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.log_popup = false;
                     self.log_popup_scroll = 0;
+                    self.selection = None;
                     KeyOutcome::Stay
                 }
                 KeyCode::Up => {
@@ -460,6 +477,7 @@ impl State {
         ) {
             self.log_popup = true;
             self.log_popup_scroll = 0;
+            self.selection = None;
             return KeyOutcome::Stay;
         }
         // The tabs cycle even while a turn is in flight: watching the
@@ -637,21 +655,34 @@ impl State {
     /// writes it out as the OSC 52 clipboard sequence.
     fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<String> {
         match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) if !self.log_popup => {
-                if self.output_popup.is_none() {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.log_popup {
+                    self.begin_log_drag(mouse.column, mouse.row);
+                } else if self.output_popup.is_none() {
                     self.activate_tab_at(mouse.column, mouse.row);
                     self.begin_drag(mouse.column, mouse.row);
                 }
             }
-            MouseEventKind::Drag(MouseButton::Left)
-                if self.output_popup.is_none() && !self.log_popup =>
-            {
-                self.extend_drag(mouse.column, mouse.row);
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.log_popup {
+                    self.extend_log_drag(mouse.column, mouse.row);
+                } else if self.output_popup.is_none() {
+                    self.extend_drag(mouse.column, mouse.row);
+                }
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 let press = self.drag_press.take()?;
-                if self.output_popup.is_some() || self.log_popup {
+                if self.output_popup.is_some() {
                     return None;
+                }
+                if self.log_popup {
+                    if selection::is_click(press, (mouse.column, mouse.row)) {
+                        // A click selects nothing: the popup's body has
+                        // no click actions of its own.
+                        self.selection = None;
+                        return None;
+                    }
+                    return self.copy_selection();
                 }
                 if selection::is_click(press, (mouse.column, mouse.row)) {
                     self.click_on_transcript(mouse.column, mouse.row);
@@ -700,9 +731,125 @@ impl State {
         }
     }
 
+    /// Starts a drag at a left-button press inside the log popup: the
+    /// press's position becomes the anchor, and any earlier selection
+    /// is dropped — a fresh press always starts fresh.
+    fn begin_log_drag(&mut self, column: u16, row: u16) {
+        self.drag_press = Some((column, row));
+        self.selection = None;
+        self.drag_anchor = self.map_screen_to_log_pos(column, row);
+    }
+
+    /// Extends the log popup's drag selection to the cursor's current
+    /// position. A press that landed outside the popup's text drags
+    /// nothing.
+    fn extend_log_drag(&mut self, column: u16, row: u16) {
+        let Some(anchor) = self.drag_anchor else {
+            return;
+        };
+        if let Some(pos) = self.map_screen_to_log_pos(column, row) {
+            self.selection = Some(Selection::new(anchor, pos));
+        }
+    }
+
+    /// Copies the log popup's active selection's text, extracting it
+    /// from the popup's rendered lines as they are shown right now.
+    fn copy_log_selection(&self) -> Option<String> {
+        let sel = self.selection?;
+        if sel.is_empty() {
+            return None;
+        }
+        let hit = self.log_popup_hit.as_ref()?;
+        let text = selection::extract(
+            std::slice::from_ref(&hit.lines),
+            &Selection::new(
+                DocPos {
+                    entry: 0,
+                    ..sel.start
+                },
+                DocPos {
+                    entry: 0,
+                    ..sel.end
+                },
+            ),
+        );
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Maps a screen position onto the log popup's body text: the
+    /// document position of the grapheme the position names. `None`
+    /// where the position is outside the popup's text.
+    fn map_screen_to_log_pos(&self, column: u16, row: u16) -> Option<DocPos> {
+        let hit = self.log_popup_hit.as_ref()?;
+        if column < hit.area.x || row < hit.area.y {
+            return None;
+        }
+        let line = row.saturating_sub(hit.area.y) as usize;
+        let line = line.min(hit.lines.len().saturating_sub(1));
+        let target_col = column.saturating_sub(hit.area.x) as usize;
+        let col = selection::snap_column(&hit.lines[line], target_col);
+        Some(DocPos {
+            entry: 0,
+            line,
+            col,
+        })
+    }
+
+    /// Paints the active selection's highlight over the log popup's
+    /// body text: the selected grapheme range of every visible line,
+    /// wide graphemes kept whole. Painted over the drawn popup, so the
+    /// panel's look stays.
+    fn paint_log_selection(&self, buf: &mut Buffer, hit: &LogPopupHit) {
+        let Some(sel) = self.selection.filter(|sel| !sel.is_empty()) else {
+            return;
+        };
+        let viewport_bottom = self.log_popup_scroll.saturating_add(hit.area.height);
+        for (line_index, line) in hit.lines.iter().enumerate() {
+            let Some((a, b)) = sel.line_range(0, line_index) else {
+                continue;
+            };
+            let a = a.min(line.len());
+            let b = b.min(line.len());
+            if a >= b || line.is_empty() {
+                continue;
+            }
+            // A line the selection runs through highlights to the
+            // row's end; the selection's last line stops at its last
+            // selected grapheme.
+            let start_x = hit
+                .area
+                .x
+                .saturating_add(prefix_width(line, a).min(hit.area.width));
+            let end_x = if b == line.len() {
+                hit.area.x.saturating_add(hit.area.width)
+            } else {
+                hit.area
+                    .x
+                    .saturating_add(prefix_width(line, b).min(hit.area.width))
+            };
+            let content_row = u16::try_from(line_index).unwrap_or(u16::MAX);
+            if content_row < self.log_popup_scroll || content_row >= viewport_bottom {
+                continue;
+            }
+            let y = hit
+                .area
+                .y
+                .saturating_add(content_row.saturating_sub(self.log_popup_scroll));
+            for x in start_x..end_x {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_bg(SELECT_BG);
+                }
+            }
+        }
+    }
+
     /// Copies the active selection's text, extracting it from the
-    /// entries it spans as they are rendered right now.
+    /// entries it spans as they are rendered right now — or, while the
+    /// log popup is open, from the popup's body text.
     fn copy_selection(&mut self) -> Option<String> {
+        if self.log_popup {
+            return self.copy_log_selection();
+        }
         let sel = self.selection?;
         if sel.is_empty() {
             return None;
@@ -1391,8 +1538,10 @@ fn draw(frame: &mut Frame, state: &mut State) {
         }
     }
 
-    // The selection's highlight paints over the drawn entries.
-    if state.selection.is_some_and(|sel| !sel.is_empty()) {
+    // The selection's highlight paints over the drawn entries. While
+    // the log popup is open, the selection lives over the popup's
+    // text, not the transcript's.
+    if !state.log_popup && state.selection.is_some_and(|sel| !sel.is_empty()) {
         state.paint_selection(frame.buffer_mut(), &layout, log_area, scroll);
     }
 
@@ -1434,16 +1583,35 @@ fn draw(frame: &mut Frame, state: &mut State) {
         frame.render_widget(confetti, frame.area());
     }
     if state.log_popup {
+        let logs = state.logs.lines();
+        let lines: Vec<&str> = logs.iter().map(String::as_str).collect();
+        // The last drawn popup body feeds the selection's hit test and
+        // highlight: the geometry and lines the screen actually shows.
+        let area = PopupPanel::body_rect(frame.area());
+        let hit = LogPopupHit {
+            area,
+            lines: selection::render_graphemes(
+                &PopupPanel::body_text(&lines, "No log output yet."),
+                area.width,
+                Some(false),
+            ),
+        };
         frame.render_widget(
             PopupPanel::new(
                 "Logs",
                 "Esc or Ctrl+L to close",
-                state.logs.lines().iter().map(String::as_str).collect(),
+                lines,
                 "No log output yet.",
                 state.log_popup_scroll,
             ),
             frame.area(),
         );
+        state.log_popup_hit = Some(hit);
+        if let Some(hit) = state.log_popup_hit.as_ref() {
+            state.paint_log_selection(frame.buffer_mut(), hit);
+        }
+    } else {
+        state.log_popup_hit = None;
     }
     if let Some((tab, index)) = state.output_popup
         && tab == active
@@ -2569,6 +2737,93 @@ mod tests {
         // selection, no copy — the click's own actions run instead.
         state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 4));
         let copied = state.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 5, 4));
+        assert_eq!(copied, None);
+        assert!(state.selection.is_none());
+    }
+
+    /// Notes the hit map a draw of the open log popup would leave: the
+    /// popup body's on-screen rect and the grapheme lines it shows.
+    fn note_log_popup_hit(state: &mut State) {
+        let logs = state.logs.lines();
+        let lines: Vec<&str> = logs.iter().map(String::as_str).collect();
+        let area = PopupPanel::body_rect(Rect::new(0, 0, 80, 24));
+        state.log_popup_hit = Some(LogPopupHit {
+            area,
+            lines: selection::render_graphemes(
+                &PopupPanel::body_text(&lines, "No log output yet."),
+                area.width,
+                Some(false),
+            ),
+        });
+    }
+
+    #[test]
+    fn a_drag_over_the_log_popup_selects_and_copies_its_text() {
+        let mut state = State::new("programming", None, None, LogBuffer::default());
+        state.logs.push_lines("first log\nsecond log\n");
+        state.log_popup = true;
+        state.log_popup_scroll = 0;
+        note_log_popup_hit(&mut state);
+
+        // The popup body's first two text rows: a drag from the first
+        // line's start to three graphemes into the second.
+        let body = state.log_popup_hit.as_ref().expect("the popup body").area;
+        state.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            body.x,
+            body.y,
+        ));
+        state.handle_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            body.x + 3,
+            body.y + 1,
+        ));
+        let Some(selection) = state.selection else {
+            panic!("the drag left a selection");
+        };
+        assert_eq!(
+            selection.start,
+            DocPos {
+                entry: 0,
+                line: 0,
+                col: 0
+            }
+        );
+        assert_eq!(
+            selection.end,
+            DocPos {
+                entry: 0,
+                line: 1,
+                col: 3
+            }
+        );
+
+        // The release copies the selection's text out.
+        let copied = state.handle_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            body.x + 3,
+            body.y + 1,
+        ));
+        assert_eq!(copied.as_deref(), Some("first log\nsec"));
+    }
+
+    #[test]
+    fn a_click_inside_the_log_popup_selects_nothing() {
+        let mut state = State::new("programming", None, None, LogBuffer::default());
+        state.logs.push_lines("a log line\n");
+        state.log_popup = true;
+        note_log_popup_hit(&mut state);
+
+        // A press and release within the click threshold: no
+        // selection, no copy — the popup's body has no click actions.
+        let body = state.log_popup_hit.as_ref().expect("the popup body").area;
+        state.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            body.x,
+            body.y,
+        ));
+        let copied =
+            state.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), body.x, body.y));
         assert_eq!(copied, None);
         assert!(state.selection.is_none());
     }
