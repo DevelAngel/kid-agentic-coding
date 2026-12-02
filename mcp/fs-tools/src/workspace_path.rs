@@ -1,7 +1,8 @@
-//! No tool may touch a path outside the workspace root, or under an
-//! ignored name. [`UnresolvedPath`] is unchecked client input;
-//! [`WorkspacePath`] is proof the check passed; [`WriteBuffer`]
-//! additionally proves the path is meant for writing.
+//! No tool may *write* a path outside the workspace root, and no tool
+//! may touch a path under an ignored name. [`UnresolvedPath`] is
+//! unchecked client input; [`WorkspacePath`] is proof the path
+//! resolved; [`WriteBuffer`] additionally proves the path is inside
+//! the workspace and meant for writing.
 
 use glob::{Pattern, PatternError};
 use rmcp::model::ErrorData as McpError;
@@ -81,13 +82,15 @@ impl UnresolvedPath {
         Self(unresolved.into())
     }
 
-    /// Checks this path against `workspace_root` and `ignore`.
+    /// Checks this path against `workspace_root`, `ignore` and
+    /// `read_deny`.
     pub fn resolve(
         self,
         workspace_root: &Path,
         ignore: &[IgnorePattern],
+        read_deny: &[PathBuf],
     ) -> Result<WorkspacePath, McpError> {
-        WorkspacePath::new(self, workspace_root, ignore)
+        WorkspacePath::new(self, workspace_root, ignore, read_deny)
     }
 
     /// Lexically collapses `.` and `..`, without touching the filesystem —
@@ -113,16 +116,24 @@ impl UnresolvedPath {
     }
 }
 
-/// A path proven to lie inside the workspace root and not under any
-/// ignored name. The only way to obtain one is [`WorkspacePath::new`]
-/// (or [`UnresolvedPath::resolve`], which just calls it).
+/// A path a tool may operate on, not under any ignored name. A *relative*
+/// path always lies inside the workspace; an *absolute* path is used as
+/// the real filesystem path and may point anywhere — which only the read
+/// tools accept (see [`WorkspacePath::into_write_buffer`]). The only way
+/// to obtain one is [`WorkspacePath::new`] (or [`UnresolvedPath::resolve`],
+/// which just calls it).
 #[derive(Debug)]
 pub struct WorkspacePath {
-    /// Relative to the workspace root, normalized — e.g. `notes/todo.md`,
-    /// never `/abs/...` and never containing `..`. Also what [`Display`]
-    /// shows: the path in the caller's own vocabulary.
-    relative: PathBuf,
-    /// `workspace_root` joined with `relative` — computed once, here.
+    /// Inside the workspace: relative to the workspace root, normalized —
+    /// e.g. `notes/todo.md`, never `/abs/...` and never containing `..`.
+    /// Outside it (absolute read paths only): the absolute path itself.
+    /// Also what [`Display`] shows: the path in the caller's own vocabulary.
+    display: PathBuf,
+    /// Whether the resolved path lies inside the workspace root. Write
+    /// tools refuse paths where this is `false`.
+    inside_workspace: bool,
+    /// The real filesystem path — `workspace_root` joined with the
+    /// relative path, or the absolute path itself — computed once, here.
     absolute: PathBuf,
 }
 
@@ -130,15 +141,27 @@ impl WorkspacePath {
     /// `workspace_root` must already be canonicalized (the
     /// [`Workspace`](crate::Workspace) does this once at construction).
     ///
-    /// Three checks, in order: (1) a leading `/` in the client path means
-    /// "relative to the workspace", not the real filesystem root — it's
-    /// stripped, and anything still absolute after that (a drive letter, a
-    /// UNC path, ...) is rejected outright rather than guessed at; (2) `..`
-    /// is resolved lexically, and rejected if it has nothing left to pop,
-    /// no matter how deep the redirection (`a/../../b` is caught exactly
-    /// like `../b`); (3) any path component matching an [`IgnorePattern`]
-    /// in `ignore` is rejected the same way a nonexistent path would be —
-    /// see [`not_found_or_io`] for why.
+    /// The rules, in order: (1) `..` is resolved lexically, and a
+    /// *relative* path is rejected if a `..` has nothing left to pop, no
+    /// matter how deep the redirection (`a/../../b` is caught exactly like
+    /// `../b`) — relative paths must stay inside the workspace; an
+    /// *absolute* path is taken as the real filesystem path and may lie
+    /// anywhere; (2) any path component matching an [`IgnorePattern`] in
+    /// `ignore` is rejected the same way a nonexistent path would be —
+    /// see [`not_found_or_io`] for why. Ignore entries only apply inside
+    /// the workspace; they name workspace entries, not arbitrary
+    /// filesystem locations.
+    ///
+    /// Whether the path may be *written* is decided later, by
+    /// [`WorkspacePath::into_write_buffer`]: only paths inside the
+    /// workspace pass.
+    ///
+    /// Absolute paths outside the workspace are additionally checked
+    /// against `read_deny`: a path equal to or under one of those
+    /// entries is rejected the same way an ignored workspace entry
+    /// would be — as nonexistent. `read_deny` entries should be
+    /// canonicalized (the [`Workspace`](crate::Workspace) does this when
+    /// it builds the list).
     ///
     /// Symlinks are deliberately **not** resolved or checked here: no tool
     /// in this crate can create one, so the only way one can exist inside
@@ -149,49 +172,75 @@ impl WorkspacePath {
         unresolved: UnresolvedPath,
         workspace_root: &Path,
         ignore: &[IgnorePattern],
+        read_deny: &[PathBuf],
     ) -> Result<Self, McpError> {
         // Lexically collapse `.` and `..` in path.
-        let Some(unresolved) = unresolved.normalise() else {
-            return Err(escapes_workspace(&unresolved.0));
+        let unresolved = unresolved
+            .normalise()
+            .ok_or_else(|| escapes_workspace(&unresolved.0))?;
+
+        // An absolute path names the real filesystem, wherever that
+        // leads; a relative one is anchored to the workspace root and
+        // (having been `..`-collapsed with nowhere left to pop) cannot
+        // leave it.
+        let (display, inside_workspace, absolute) = if unresolved.is_absolute() {
+            let inside = unresolved.strip_prefix(workspace_root).is_ok();
+            let display = if inside {
+                unresolved
+                    .strip_prefix(workspace_root)
+                    .expect("the path is inside the workspace")
+                    .to_path_buf()
+            } else {
+                unresolved.clone()
+            };
+            (display, inside, unresolved)
+        } else {
+            let absolute = workspace_root.join(&unresolved);
+            (unresolved.clone(), true, absolute)
         };
 
-        // Treat a leading `/` as "relative to the workspace",
-        // not as the real filesystem root.
-        // Anything still absolute afterwards is a form
-        // we don't try to interpret.
-        let relative = unresolved
-            .strip_prefix("/")
-            .map(Path::to_path_buf)
-            .unwrap_or(unresolved);
-        if relative.is_absolute() {
-            return Err(escapes_workspace(&relative));
-        }
-
-        // No component may match an ignored pattern.
-        if ignore.iter().any(|pattern| pattern.matches(&relative)) {
+        // No workspace component may match an ignored pattern. Ignore
+        // entries describe the workspace's own tree, so they are simply
+        // not consulted for paths outside it.
+        if inside_workspace {
+            if ignore.iter().any(|pattern| pattern.matches(&display)) {
+                return Err(McpError::invalid_params(
+                    format!("{}: no such file or directory", display_relative(&display)),
+                    None,
+                ));
+            }
+        } else if read_deny.iter().any(|deny| absolute.starts_with(deny)) {
+            // Forbidden territory: reported as nonexistent, the same
+            // way ignored workspace entries are, so probing for the
+            // boundary between "doesn't exist" and "exists but is off
+            // limits" learns nothing.
             return Err(McpError::invalid_params(
-                format!("{}: no such file or directory", display_relative(&relative)),
+                format!("{}: no such file or directory", absolute.display()),
                 None,
             ));
         }
 
-        let absolute = workspace_root.join(&relative);
-
-        Ok(Self { relative, absolute })
+        Ok(Self {
+            display,
+            inside_workspace,
+            absolute,
+        })
     }
 
     /// The workspace root itself — what `fs_tree`'s `path: None` means.
-    /// `relative` is empty on purpose; not a general-purpose constructor.
+    /// `display` is empty on purpose; not a general-purpose constructor.
     pub(crate) fn root(workspace_root: &Path) -> Self {
         Self {
-            relative: PathBuf::new(),
+            display: PathBuf::new(),
+            inside_workspace: true,
             absolute: workspace_root.to_path_buf(),
         }
     }
 
     pub(crate) fn child<S: AsRef<OsStr> + ?Sized>(&self, name: &S) -> Self {
         Self {
-            relative: self.relative.join(name.as_ref()),
+            display: self.display.join(name.as_ref()),
+            inside_workspace: self.inside_workspace,
             absolute: self.absolute.join(name.as_ref()),
         }
     }
@@ -200,10 +249,11 @@ impl WorkspacePath {
         &self.absolute
     }
 
-    /// Workspace-relative path — e.g. `notes/todo.md`, empty for the
-    /// workspace root itself.
+    /// Inside the workspace: the workspace-relative path — e.g.
+    /// `notes/todo.md`, empty for the workspace root itself. Outside it:
+    /// the absolute path, the only vocabulary the caller has for it.
     pub(crate) fn relative(&self) -> &Path {
-        &self.relative
+        &self.display
     }
 
     pub(crate) fn metadata(&self) -> io::Result<Metadata> {
@@ -220,8 +270,12 @@ impl WorkspacePath {
 
     /// The only way to obtain a [`WriteBuffer`]: every write tool goes
     /// through here, so no tool can write without having resolved its
-    /// path first.
+    /// path first — and no tool can write outside the workspace, because
+    /// only a path that resolved *inside* it passes.
     pub(crate) fn into_write_buffer(self) -> Result<WriteBuffer, McpError> {
+        if !self.inside_workspace {
+            return Err(escapes_workspace(&self.absolute));
+        }
         Ok(WriteBuffer(self))
     }
 }
@@ -272,12 +326,13 @@ fn display_relative(relative: &Path) -> String {
     }
 }
 
-/// Shows the path the way the caller wrote it (relative to the workspace),
-/// never the absolute filesystem path — callers should never see a
-/// filesystem layout they didn't ask about.
+/// Shows the path the way the caller can refer to it: relative to the
+/// workspace for paths inside it, the absolute path for paths outside
+/// (read-only). Callers should never see a filesystem layout they
+/// didn't ask about.
 impl Display for WorkspacePath {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", display_relative(&self.relative))
+        write!(f, "{}", display_relative(&self.display))
     }
 }
 
@@ -321,13 +376,13 @@ mod tests {
     impl UnresolvedPath {
         fn resolve_relative(unresolved: impl Into<PathBuf>, root: &Path) -> String {
             UnresolvedPath::new(unresolved)
-                .resolve(root, EMPTY_IGNORE)
+                .resolve(root, EMPTY_IGNORE, &[])
                 .expect("the path resolves")
                 .to_string()
         }
         fn resolve_workspace(unresolved: impl Into<PathBuf>, root: &Path) -> PathBuf {
             UnresolvedPath::new(unresolved)
-                .resolve(root, EMPTY_IGNORE)
+                .resolve(root, EMPTY_IGNORE, &[])
                 .expect("the path resolves")
                 .absolute()
                 .to_path_buf()
@@ -338,14 +393,14 @@ mod tests {
             ignore: &[IgnorePattern],
         ) -> PathBuf {
             UnresolvedPath::new(unresolved)
-                .resolve(root, ignore)
+                .resolve(root, ignore, &[])
                 .expect("the path resolves")
                 .absolute()
                 .to_path_buf()
         }
         fn resolve_fails(unresolved: impl Into<PathBuf>, root: &Path) -> McpError {
             UnresolvedPath::new(unresolved)
-                .resolve(root, EMPTY_IGNORE)
+                .resolve(root, EMPTY_IGNORE, &[])
                 .expect_err("the path is rejected")
         }
         fn resolve_with_ignore_fails(
@@ -354,7 +409,16 @@ mod tests {
             ignore: &[IgnorePattern],
         ) -> McpError {
             UnresolvedPath::new(unresolved)
-                .resolve(root, ignore)
+                .resolve(root, ignore, &[])
+                .expect_err("the path is rejected")
+        }
+        fn resolve_with_deny_fails(
+            unresolved: impl Into<PathBuf>,
+            root: &Path,
+            deny: &[PathBuf],
+        ) -> McpError {
+            UnresolvedPath::new(unresolved)
+                .resolve(root, EMPTY_IGNORE, deny)
                 .expect_err("the path is rejected")
         }
     }
@@ -370,36 +434,288 @@ mod tests {
     }
 
     #[test]
-    fn treats_absolute_path_as_workspace_relative() {
+    fn uses_an_absolute_path_as_the_real_filesystem_path() {
         const UNRESOLVED: &str = "/notes/todo.md";
-        const RESOLVED: &str = "notes/todo.md";
         let root = TempDir::new().expect("a temp directory");
         assert_eq!(
             UnresolvedPath::resolve_workspace(UNRESOLVED, root.path()),
-            root.path().join(RESOLVED)
+            PathBuf::from(UNRESOLVED)
+        );
+        assert_eq!(
+            UnresolvedPath::resolve_relative(UNRESOLVED, root.path()),
+            UNRESOLVED
         );
     }
 
     #[test]
-    fn treats_front_abnormal_absolute_path_as_workspace_relative() {
+    fn uses_a_front_abnormal_absolute_path_as_the_real_path() {
         const UNRESOLVED: &str = "///notes/todo.md";
-        const RESOLVED: &str = "notes/todo.md";
+        const RESOLVED: &str = "/notes/todo.md";
         let root = TempDir::new().expect("a temp directory");
         assert_eq!(
             UnresolvedPath::resolve_workspace(UNRESOLVED, root.path()),
-            root.path().join(RESOLVED)
+            PathBuf::from(RESOLVED)
+        );
+        assert_eq!(
+            UnresolvedPath::resolve_relative(UNRESOLVED, root.path()),
+            RESOLVED
         );
     }
 
     #[test]
-    fn treats_mid_abnormal_absolute_path_as_workspace_relative() {
+    fn uses_a_mid_abnormal_absolute_path_as_the_real_path() {
         const UNRESOLVED: &str = "/notes///todo.md";
-        const RESOLVED: &str = "notes/todo.md";
+        const RESOLVED: &str = "/notes/todo.md";
         let root = TempDir::new().expect("a temp directory");
         assert_eq!(
             UnresolvedPath::resolve_workspace(UNRESOLVED, root.path()),
-            root.path().join(RESOLVED)
+            PathBuf::from(RESOLVED)
         );
+        assert_eq!(
+            UnresolvedPath::resolve_relative(UNRESOLVED, root.path()),
+            RESOLVED
+        );
+    }
+
+    #[test]
+    fn resolves_an_absolute_path_inside_the_workspace_to_its_relative_form() {
+        let root = TempDir::new().expect("a temp directory");
+        let unresolved = root.path().join("notes/todo.md");
+        assert_eq!(
+            UnresolvedPath::resolve_workspace(&unresolved, root.path()),
+            unresolved
+        );
+        assert_eq!(
+            UnresolvedPath::resolve_relative(&unresolved, root.path()),
+            "notes/todo.md"
+        );
+    }
+
+    #[test]
+    fn a_read_path_outside_the_workspace_is_allowed() {
+        let root = TempDir::new().expect("a temp directory");
+        let outside = TempDir::new().expect("a temp directory");
+        let unresolved = outside.path().join("elsewhere.txt");
+        let path = UnresolvedPath::new(&unresolved)
+            .resolve(root.path(), EMPTY_IGNORE, &[])
+            .expect("reading outside the workspace is allowed");
+        assert_eq!(path.absolute(), unresolved.as_path());
+        assert_eq!(path.relative(), unresolved.as_path());
+    }
+
+    #[test]
+    fn a_write_outside_the_workspace_is_refused() {
+        let root = TempDir::new().expect("a temp directory");
+        let outside = TempDir::new().expect("a temp directory");
+        let unresolved = outside.path().join("elsewhere.txt");
+        let path = UnresolvedPath::new(&unresolved)
+            .resolve(root.path(), EMPTY_IGNORE, &[])
+            .expect("the path itself resolves for reading");
+        assert_matches!(
+            path.into_write_buffer(),
+            Err(McpError {
+                code: ErrorCode::INVALID_PARAMS,
+                ..
+            })
+        );
+    }
+
+    #[test]
+    fn an_absolute_path_inside_the_workspace_is_writable() {
+        let root = TempDir::new().expect("a temp directory");
+        let unresolved = root.path().join("notes.md");
+        let path = UnresolvedPath::new(&unresolved)
+            .resolve(root.path(), EMPTY_IGNORE, &[])
+            .expect("the path resolves");
+        assert_eq!(path.relative(), Path::new("notes.md"));
+        path.into_write_buffer()
+            .expect("writing inside the workspace is allowed");
+    }
+
+    #[test]
+    fn ignore_entries_do_not_apply_outside_the_workspace() {
+        let ignore = ignore_patterns(&["secret"]);
+        let root = TempDir::new().expect("a temp directory");
+        let outside = TempDir::new().expect("a temp directory");
+        let unresolved = outside.path().join("secret.txt");
+        let path = UnresolvedPath::new(&unresolved)
+            .resolve(root.path(), &ignore, &[])
+            .expect("ignore entries only name workspace entries");
+        assert_eq!(path.absolute(), unresolved.as_path());
+    }
+
+    #[test]
+    fn a_read_path_under_a_denied_directory_is_rejected() {
+        let root = TempDir::new().expect("a temp directory");
+        let forbidden = TempDir::new().expect("a temp directory");
+        let deny = vec![
+            forbidden
+                .path()
+                .canonicalize()
+                .expect("the forbidden directory canonicalizes"),
+        ];
+        let unresolved = forbidden.path().join("credentials.toml");
+        assert_matches!(
+            UnresolvedPath::resolve_with_deny_fails(&unresolved, root.path(), &deny),
+            McpError {
+                code: ErrorCode::INVALID_PARAMS,
+                ..
+            }
+        );
+    }
+
+    #[test]
+    fn a_denied_directory_itself_is_rejected() {
+        let root = TempDir::new().expect("a temp directory");
+        let forbidden = TempDir::new().expect("a temp directory");
+        let deny = vec![
+            forbidden
+                .path()
+                .canonicalize()
+                .expect("the forbidden directory canonicalizes"),
+        ];
+        assert_matches!(
+            UnresolvedPath::resolve_with_deny_fails(forbidden.path(), root.path(), &deny),
+            McpError {
+                code: ErrorCode::INVALID_PARAMS,
+                ..
+            }
+        );
+    }
+
+    #[test]
+    fn a_denied_file_itself_is_rejected() {
+        // The deny list holds paths, not just directories — `~/.netrc`
+        // is a plain file, and reading it is exactly what must fail.
+        let root = TempDir::new().expect("a temp directory");
+        let forbidden = TempDir::new().expect("a temp directory");
+        let netrc = forbidden.path().join(".netrc");
+        fs::write(&netrc, "machine example.com login me password hunter2")
+            .expect("create the denied file");
+        let deny = vec![netrc.canonicalize().expect("the denied file canonicalizes")];
+        assert_matches!(
+            UnresolvedPath::resolve_with_deny_fails(&netrc, root.path(), &deny),
+            McpError {
+                code: ErrorCode::INVALID_PARAMS,
+                ..
+            }
+        );
+    }
+
+    #[test]
+    fn a_read_denial_is_reported_as_not_found() {
+        let root = TempDir::new().expect("a temp directory");
+        let forbidden = TempDir::new().expect("a temp directory");
+        let deny = vec![
+            forbidden
+                .path()
+                .canonicalize()
+                .expect("the forbidden directory canonicalizes"),
+        ];
+        let error = UnresolvedPath::resolve_with_deny_fails(forbidden.path(), root.path(), &deny);
+        assert!(error.to_string().contains("no such file or directory"));
+    }
+
+    #[test]
+    fn the_read_deny_list_does_not_affect_paths_inside_the_workspace() {
+        let root = TempDir::new().expect("a temp directory");
+        let forbidden = TempDir::new().expect("a temp directory");
+        let deny = vec![
+            forbidden
+                .path()
+                .canonicalize()
+                .expect("the forbidden directory canonicalizes"),
+        ];
+        let unresolved = root.path().join("notes.md");
+        let path = UnresolvedPath::new(&unresolved)
+            .resolve(root.path(), EMPTY_IGNORE, &deny)
+            .expect("the workspace is not forbidden territory");
+        assert_eq!(path.absolute(), unresolved.as_path());
+    }
+
+    #[test]
+    fn dotdot_cannot_spring_out_of_a_denied_directory() {
+        // `/forbidden/sub/../secret` collapses to `/forbidden/secret`
+        // before the deny check, so a `..` detour does not sneak past it.
+        let root = TempDir::new().expect("a temp directory");
+        let forbidden = TempDir::new().expect("a temp directory");
+        let deny = vec![
+            forbidden
+                .path()
+                .canonicalize()
+                .expect("the forbidden directory canonicalizes"),
+        ];
+        let unresolved = forbidden.path().join("sub/../secret.txt");
+        assert_matches!(
+            UnresolvedPath::resolve_with_deny_fails(&unresolved, root.path(), &deny),
+            McpError {
+                code: ErrorCode::INVALID_PARAMS,
+                ..
+            }
+        );
+    }
+
+    #[test]
+    fn dot_components_do_not_hide_a_denied_path() {
+        let root = TempDir::new().expect("a temp directory");
+        let forbidden = TempDir::new().expect("a temp directory");
+        let deny = vec![
+            forbidden
+                .path()
+                .canonicalize()
+                .expect("the forbidden directory canonicalizes"),
+        ];
+        let unresolved = forbidden.path().join("./secret.txt");
+        assert_matches!(
+            UnresolvedPath::resolve_with_deny_fails(&unresolved, root.path(), &deny),
+            McpError {
+                code: ErrorCode::INVALID_PARAMS,
+                ..
+            }
+        );
+    }
+
+    #[test]
+    fn an_absolute_path_outside_the_deny_list_still_resolves() {
+        let root = TempDir::new().expect("a temp directory");
+        let outside = TempDir::new().expect("a temp directory");
+        let denied = outside.path().join(".config");
+        fs::create_dir(&denied).expect("create the denied directory");
+        let deny = vec![
+            denied
+                .canonicalize()
+                .expect("the denied directory canonicalizes"),
+        ];
+        // A sibling directory that merely *looks* similar is readable.
+        let unresolved = outside.path().join(".config-backup/notes.txt");
+        let path = UnresolvedPath::new(&unresolved)
+            .resolve(root.path(), EMPTY_IGNORE, &deny)
+            .expect("a sibling of a denied directory is not denied");
+        assert_eq!(path.absolute(), unresolved.as_path());
+    }
+
+    #[test]
+    fn an_absolute_path_inside_the_workspace_collapses_dotdot() {
+        let root = TempDir::new().expect("a temp directory");
+        let unresolved = root.path().join("notes/../src/main.rs");
+        let path = UnresolvedPath::new(&unresolved)
+            .resolve(root.path(), EMPTY_IGNORE, &[])
+            .expect("the path resolves");
+        assert_eq!(path.absolute(), root.path().join("src/main.rs"));
+        assert_eq!(path.relative(), Path::new("src/main.rs"));
+    }
+
+    #[test]
+    fn the_absolute_workspace_root_resolves_to_dot() {
+        let root = TempDir::new().expect("a temp directory");
+        let path = UnresolvedPath::new(root.path())
+            .resolve(root.path(), EMPTY_IGNORE, &[])
+            .expect("the workspace root resolves");
+        assert_eq!(path.absolute(), root.path());
+        assert!(path.relative().as_os_str().is_empty());
+        assert_eq!(path.to_string(), ".");
+        path.into_write_buffer()
+            .expect("the workspace root is writable");
     }
 
     #[test]
@@ -611,7 +927,7 @@ mod tests {
     fn into_write_buffer_yields_a_working_write_buffer() {
         let root = TempDir::new().expect("a temp directory");
         let path = UnresolvedPath::new("notes.md")
-            .resolve(root.path(), EMPTY_IGNORE)
+            .resolve(root.path(), EMPTY_IGNORE, &[])
             .expect("the path resolves");
         let write = path.into_write_buffer().expect("the write is allowed");
         write
@@ -629,7 +945,7 @@ mod tests {
     fn write_buffer_creates_parent_directories() {
         let root = TempDir::new().expect("a temp directory");
         let path = UnresolvedPath::new("deep/nested/notes.md")
-            .resolve(root.path(), EMPTY_IGNORE)
+            .resolve(root.path(), EMPTY_IGNORE, &[])
             .expect("the path resolves");
         let write = path.into_write_buffer().expect("the write is allowed");
         write
@@ -648,7 +964,7 @@ mod tests {
         let root = TempDir::new().expect("a temp directory");
         fs::write(root.path().join("notes.md"), "old content, much longer").expect("seed the file");
         let path = UnresolvedPath::new("notes.md")
-            .resolve(root.path(), EMPTY_IGNORE)
+            .resolve(root.path(), EMPTY_IGNORE, &[])
             .expect("the path resolves");
         let write = path.into_write_buffer().expect("the write is allowed");
         write
@@ -729,16 +1045,11 @@ mod tests {
         );
         assert_eq!(
             UnresolvedPath::resolve_relative(outside.path().join(OUTSIDE_FILE), root.path()),
-            outside
-                .strip_prefix("/")
-                .expect("an absolute path")
-                .join(OUTSIDE_FILE)
+            outside.path().join(OUTSIDE_FILE).display().to_string()
         );
         assert_eq!(
             UnresolvedPath::resolve_workspace(outside.path().join(OUTSIDE_FILE), root.path()),
-            root.path()
-                .join(outside.strip_prefix("/").expect("an absolute path"))
-                .join(OUTSIDE_FILE)
+            outside.path().join(OUTSIDE_FILE)
         );
     }
 }

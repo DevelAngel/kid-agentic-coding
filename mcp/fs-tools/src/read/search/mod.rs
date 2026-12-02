@@ -45,7 +45,7 @@ impl Default for SearchMode {
 struct SearchInput {
     /// Text to search for
     query: String,
-    /// File or directory to search in, relative or absolute (default: workspace root)
+    /// File or directory to search in, relative (resolved against the workspace root) or absolute (used as-is; default: workspace root)
     #[serde(default)]
     path: Option<UnresolvedPath>,
     /// Search mode (default: exact)
@@ -71,7 +71,7 @@ impl ReadServer {
     ) -> Result<CallToolResult, McpError> {
         let root = input
             .path
-            .map(|p| p.resolve(&self.workspace.root, &self.workspace.ignore))
+            .map(|p| self.workspace.resolve(p))
             .transpose()?
             .unwrap_or_else(|| WorkspacePath::root(&self.workspace.root));
 

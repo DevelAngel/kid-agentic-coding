@@ -13,7 +13,7 @@ use rmcp::{tool, tool_router};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ViewInput {
-    /// Path to a file or directory, relative or absolute (resolved against the workspace root)
+    /// Path to a file or directory, relative (resolved against the workspace root) or absolute (used as-is)
     pub path: UnresolvedPath,
     /// Optional 1-indexed inclusive line range, e.g. [1, 50]. Only valid for files.
     #[serde(default)]
@@ -36,9 +36,7 @@ impl ReadServer {
         &self,
         Parameters(input): Parameters<ViewInput>,
     ) -> Result<CallToolResult, McpError> {
-        let path = input
-            .path
-            .resolve(&self.workspace.root, &self.workspace.ignore)?;
+        let path = self.workspace.resolve(input.path)?;
         let metadata = path.metadata().map_err(|e| not_found_or_io(&path, e))?;
 
         if metadata.is_dir() {

@@ -14,7 +14,7 @@ use std::fs::{self, ReadDir};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TreeInput {
-    /// Directory to start from, relative or absolute (default: workspace root)
+    /// Directory to start from, relative (resolved against the workspace root) or absolute (used as-is; default: workspace root)
     #[serde(default)]
     path: Option<UnresolvedPath>,
     /// How many levels deep to show, 1 = only direct children (default: unlimited)
@@ -40,7 +40,7 @@ impl ReadServer {
     ) -> Result<CallToolResult, McpError> {
         let resolved = input
             .path
-            .map(|p| p.resolve(&self.workspace.root, &self.workspace.ignore))
+            .map(|p| self.workspace.resolve(p))
             .transpose()?
             .unwrap_or_else(|| WorkspacePath::root(&self.workspace.root));
 

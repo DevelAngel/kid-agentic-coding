@@ -55,9 +55,7 @@ impl WriteServer {
             ));
         }
 
-        let path = input
-            .path
-            .resolve(&self.workspace.root, &self.workspace.ignore)?;
+        let path = self.workspace.resolve(input.path)?;
         let content = path
             .read_to_string()
             .map_err(|e| not_found_or_io(&path, e))?;
