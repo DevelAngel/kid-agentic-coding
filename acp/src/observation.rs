@@ -43,6 +43,9 @@ pub enum Observation {
     ///
     /// The name is the one the call was announced under.
     ToolFinished { name: String, outcome: ToolOutcome },
+    /// The session's context-window usage: the tokens currently in
+    /// context and the window's total size.
+    ContextUsage { used: u64, size: u64 },
 }
 
 /// Progress of a tool call, in the adapter's vocabulary.
@@ -133,8 +136,8 @@ impl Observator {
     /// Turns one protocol session update into the observations it
     /// carries: the distilled update itself, and — when a tool call
     /// reaches a terminal status for the first time — its finished
-    /// fact. Updates nothing can present (plans, modes, usage, ...)
-    /// carry none; they are dropped at debug level, never silently.
+    /// fact. Updates nothing can present (plans, modes, ...) carry
+    /// none; they are dropped at debug level, never silently.
     pub(crate) fn observe(&mut self, update: SessionUpdate) -> Vec<Observation> {
         let mut observations = Vec::with_capacity(2);
         match update {
@@ -208,6 +211,12 @@ impl Observator {
                 if let Some(model) = model_from_config_options(&update.config_options) {
                     observations.push(Observation::Model(model));
                 }
+            }
+            SessionUpdate::UsageUpdate(usage) => {
+                observations.push(Observation::ContextUsage {
+                    used: usage.used,
+                    size: usage.size,
+                });
             }
             update => {
                 tracing::debug!(?update, "session update carries no presentation");
@@ -456,7 +465,7 @@ mod tests {
     use agent_client_protocol::v1::schema::{
         Content, ContentBlock, ContentChunk, SessionConfigOption, SessionConfigOptionCategory,
         SessionConfigSelectOption, SessionUpdate, StopReason, TextContent, ToolCall,
-        ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+        ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
     };
 
     use super::*;
@@ -756,6 +765,23 @@ mod tests {
                     outcome: ToolOutcome::Success,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn a_usage_update_distills_the_context_window() {
+        let mut observator = Observator::new();
+
+        let observations = observator.observe(SessionUpdate::UsageUpdate(UsageUpdate::new(
+            53_000, 200_000,
+        )));
+
+        assert_eq!(
+            observations,
+            vec![Observation::ContextUsage {
+                used: 53_000,
+                size: 200_000,
+            }]
         );
     }
 }

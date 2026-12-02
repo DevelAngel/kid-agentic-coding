@@ -502,6 +502,10 @@ impl Transcript {
             // The finished fact is redundant for display: the tool
             // entry's status already arrived on the update.
             Observation::ToolFinished { .. } => {}
+            // The context usage is a status-line concern, not a
+            // transcript entry: the viewer keeps it per session and
+            // shows it below the prompt.
+            Observation::ContextUsage { .. } => {}
         }
     }
 
