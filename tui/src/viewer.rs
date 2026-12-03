@@ -251,6 +251,11 @@ struct State {
     /// status line below the prompt shows the shown session's usage;
     /// a session that has not reported yet shows the fresh-session
     /// zero of [`State::shown_usage`].
+    ///
+    /// The shown value can go stale: a cancelled turn ends with no
+    /// report of its own — the protocol leaves a final usage report
+    /// to the agent — so the bar keeps the last turn's numbers until
+    /// the next turn reports.
     context_usage: HashMap<SessionId, (u64, u64)>,
 }
 
