@@ -45,6 +45,10 @@ pub enum Observation {
     ToolFinished { name: String, outcome: ToolOutcome },
     /// The session's context-window usage: the tokens currently in
     /// context and the window's total size.
+    ///
+    /// When the agent reports is its call: a turn's end — cancelled or
+    /// not — carries no guaranteed report, so a latest value may sit
+    /// stale until the next one arrives.
     ContextUsage { used: u64, size: u64 },
 }
 
