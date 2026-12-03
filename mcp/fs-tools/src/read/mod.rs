@@ -109,9 +109,25 @@ impl ServerHandler for ReadServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        self.tool_router
+        let name = request.name.clone();
+        match self
+            .tool_router
             .call(ToolCallContext::new(self, request, context))
             .await
+        {
+            Ok(response) => Ok(response),
+            // The agent does not surface protocol errors; warn, so the
+            // failed call stays diagnosable from the log.
+            Err(error) => {
+                tracing::warn!(
+                    tool = %name,
+                    code = error.code.0,
+                    message = %error.message,
+                    "the fs read tool call failed"
+                );
+                Err(error)
+            }
+        }
     }
 }
 

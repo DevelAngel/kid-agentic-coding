@@ -377,14 +377,28 @@ async fn commit_once(
         "git commit"
     };
     let result = command_result_args(workspace.as_path(), "git", &args, operation).await;
-    let _ = events
+    let success = result.is_ok();
+    if let Err(_lost) = events
         .send(ToolFinished {
-            repo: workspace,
+            repo: workspace.clone(),
             tool: ToolName::new(COMMIT_TOOL),
-            success: result.is_ok(),
+            success,
             abort_reason: None,
         })
-        .await;
+        .await
+    {
+        // The fact is lost: the runner no longer observes this
+        // server, so the commit-fix workflow can never complete.
+        // The agent still sees this call succeed — warn, so the lost
+        // completion is diagnosable from the log.
+        tracing::warn!(
+            repo = %workspace,
+            success,
+            "the commit's outcome could not be reported to the \
+             workflow runner; the fact is lost and the commit-fix \
+             workflow cannot complete through it"
+        );
+    }
     result
 }
 
@@ -401,7 +415,8 @@ impl GitServer {
     }
 
     async fn report_finished(&self, tool: ToolName, success: bool, abort_reason: Option<String>) {
-        let _ = self
+        let name = tool.clone();
+        if let Err(_lost) = self
             .events
             .send(ToolFinished {
                 repo: self.workspace.clone(),
@@ -409,7 +424,21 @@ impl GitServer {
                 success,
                 abort_reason,
             })
-            .await;
+            .await
+        {
+            // The fact is lost: the runner no longer observes this
+            // server, so the workflow can never complete or abort.
+            // The agent still sees this call succeed — warn, so the
+            // lost completion is diagnosable from the log.
+            tracing::warn!(
+                repo = %self.workspace,
+                tool = %name,
+                success,
+                "the git tool's outcome could not be reported to the \
+                 workflow runner; the fact is lost and the workflow \
+                 cannot complete or abort through it"
+            );
+        }
     }
 }
 
@@ -444,7 +473,16 @@ impl ServerHandler for GitServer {
             let params: CommitParams = serde_json::from_value(serde_json::Value::Object(
                 request.arguments.clone().unwrap_or_default(),
             ))
-            .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+            .map_err(|error| {
+                // The agent does not surface protocol errors; warn, so
+                // the rejected call stays diagnosable from the log.
+                tracing::warn!(
+                    tool = %request.name,
+                    message = %error,
+                    "the git commit call carried invalid parameters"
+                );
+                McpError::invalid_params(error.to_string(), None)
+            })?;
             let commit_message = match build_commit_message(&params) {
                 Ok(message) => message,
                 Err(errors) => {
@@ -455,6 +493,11 @@ impl ServerHandler for GitServer {
                         .join("\n");
                     // A message that does not validate never runs: the
                     // commit fact is the failure.
+                    tracing::warn!(
+                        tool = %request.name,
+                        problems = %text,
+                        "the git commit call carried a message that does not validate"
+                    );
                     self.report(ToolName::new(COMMIT_TOOL), false).await;
                     return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                         ContentBlock::text(text),
@@ -465,9 +508,23 @@ impl ServerHandler for GitServer {
             return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
         }
 
+        let name = request.name.clone();
         let tool_call_context =
             rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        self.tool_router.call(tool_call_context).await
+        match self.tool_router.call(tool_call_context).await {
+            Ok(response) => Ok(response),
+            // The agent does not surface protocol errors; warn, so the
+            // failed call stays diagnosable from the log.
+            Err(error) => {
+                tracing::warn!(
+                    tool = %name,
+                    code = error.code.0,
+                    message = %error.message,
+                    "the git tool call failed"
+                );
+                Err(error)
+            }
+        }
     }
 
     async fn list_tools(

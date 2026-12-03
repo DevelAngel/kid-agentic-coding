@@ -240,16 +240,22 @@ impl ExploreOpenServer {
                 ))]))
             }
             ExploreVerdict::Aborted { reason } => {
+                // The error travels as result content, which the agent
+                // does not surface — warn, so the abort stays
+                // diagnosable from the log.
+                tracing::warn!(reason, "the explore workflow aborted");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "explore workflow aborted: {reason}"
                 ))]))
             }
             ExploreVerdict::Ignored { reason } => {
+                tracing::warn!(reason, "the explore session's request was ignored");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "explore session not started, the request was ignored: {reason}"
                 ))]))
             }
             ExploreVerdict::Rejected { reason } => {
+                tracing::warn!(reason, "the explore session's request failed");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "explore session request failed: {reason}"
                 ))]))

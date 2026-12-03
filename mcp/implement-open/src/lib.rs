@@ -240,16 +240,22 @@ impl ImplementOpenServer {
                 ))]))
             }
             ImplementVerdict::Aborted { reason } => {
+                // The error travels as result content, which the agent
+                // does not surface — warn, so the abort stays
+                // diagnosable from the log.
+                tracing::warn!(reason, "the implement workflow aborted");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "implement workflow aborted: {reason}"
                 ))]))
             }
             ImplementVerdict::Ignored { reason } => {
+                tracing::warn!(reason, "the implement session's request was ignored");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "implement session not started, the request was ignored: {reason}"
                 ))]))
             }
             ImplementVerdict::Rejected { reason } => {
+                tracing::warn!(reason, "the implement session's request failed");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "implement session request failed: {reason}"
                 ))]))

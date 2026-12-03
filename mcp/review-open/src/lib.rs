@@ -246,16 +246,22 @@ impl ReviewOpenServer {
                 ))]))
             }
             ReviewVerdict::Aborted { reason } => {
+                // The error travels as result content, which the agent
+                // does not surface — warn, so the abort stays
+                // diagnosable from the log.
+                tracing::warn!(reason, "the review workflow aborted");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "review workflow aborted: {reason}"
                 ))]))
             }
             ReviewVerdict::Ignored { reason } => {
+                tracing::warn!(reason, "the review session's request was ignored");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "review session not started, the request was ignored: {reason}"
                 ))]))
             }
             ReviewVerdict::Rejected { reason } => {
+                tracing::warn!(reason, "the review session's request failed");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "review session request failed: {reason}"
                 ))]))

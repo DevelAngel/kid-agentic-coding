@@ -261,16 +261,22 @@ impl GitCommitFixOpenServer {
                 ))]))
             }
             CommitFixVerdict::Aborted { reason } => {
+                // The error travels as result content, which the agent
+                // does not surface — warn, so the abort stays
+                // diagnosable from the log.
+                tracing::warn!(reason, "the commit-fix workflow aborted");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "commit-fix workflow aborted: {reason}"
                 ))]))
             }
             CommitFixVerdict::Ignored { reason } => {
+                tracing::warn!(reason, "the commit-fix session's request was ignored");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "commit-fix session not started, the request was ignored: {reason}"
                 ))]))
             }
             CommitFixVerdict::Rejected { reason } => {
+                tracing::warn!(reason, "the commit-fix session's request failed");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "commit-fix session request failed: {reason}"
                 ))]))

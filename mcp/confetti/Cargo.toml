@@ -19,6 +19,7 @@ axum.workspace = true
 rmcp.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+transport.workspace = true
 
 [dev-dependencies]
 rmcp = { workspace = true, features = [

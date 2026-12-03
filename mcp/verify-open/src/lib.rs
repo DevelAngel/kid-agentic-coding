@@ -255,16 +255,22 @@ impl VerifyOpenServer {
                 ))]))
             }
             VerifyVerdict::Aborted { reason } => {
+                // The error travels as result content, which the agent
+                // does not surface — warn, so the abort stays
+                // diagnosable from the log.
+                tracing::warn!(reason, "the verify workflow aborted");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "verify workflow aborted: {reason}"
                 ))]))
             }
             VerifyVerdict::Ignored { reason } => {
+                tracing::warn!(reason, "the verify session's request was ignored");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "verify session not started, the request was ignored: {reason}"
                 ))]))
             }
             VerifyVerdict::Rejected { reason } => {
+                tracing::warn!(reason, "the verify session's request failed");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "verify session request failed: {reason}"
                 ))]))
