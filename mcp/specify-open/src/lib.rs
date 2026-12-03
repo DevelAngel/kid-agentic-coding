@@ -243,16 +243,22 @@ impl SpecifyOpenServer {
                 ))]))
             }
             SpecifyVerdict::Aborted { reason } => {
+                // The error travels as result content, which the agent
+                // does not surface — warn, so the abort stays
+                // diagnosable from the log.
+                tracing::warn!(reason, "the specify workflow aborted");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "specify workflow aborted: {reason}"
                 ))]))
             }
             SpecifyVerdict::Ignored { reason } => {
+                tracing::warn!(reason, "the specify session's request was ignored");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "specify session not started, the request was ignored: {reason}"
                 ))]))
             }
             SpecifyVerdict::Rejected { reason } => {
+                tracing::warn!(reason, "the specify session's request failed");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "specify session request failed: {reason}"
                 ))]))

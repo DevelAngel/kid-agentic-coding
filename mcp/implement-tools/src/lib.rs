@@ -274,7 +274,7 @@ impl ImplementToolsServer {
         summary: Option<String>,
         abort_reason: Option<String>,
     ) {
-        let _ = self
+        if let Err(_lost) = self
             .events
             .send(ToolFinished {
                 id: self.id,
@@ -284,7 +284,21 @@ impl ImplementToolsServer {
                 summary,
                 abort_reason,
             })
-            .await;
+            .await
+        {
+            // The fact is lost: the runner no longer observes this
+            // server, so the workflow can never complete or abort.
+            // The agent still sees this call succeed — warn, so the
+            // lost completion is diagnosable from the log.
+            tracing::warn!(
+                id = self.id,
+                workspace = %self.workspace,
+                tool,
+                "the implement tool's outcome could not be reported to \
+                 the workflow runner; the fact is lost and the workflow \
+                 cannot complete or abort through it"
+            );
+        }
     }
 }
 

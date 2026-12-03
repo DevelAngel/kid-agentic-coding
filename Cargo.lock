@@ -1945,6 +1945,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
+ "kid-agentic-coding-transport-mcp",
  "kid-agentic-coding-workflow",
  "rmcp",
  "schemars 1.2.3",
@@ -1962,6 +1963,7 @@ dependencies = [
  "agent-client-protocol-rmcp",
  "anyhow",
  "axum",
+ "kid-agentic-coding-transport-mcp",
  "rmcp",
  "tokio",
  "tracing",
@@ -1973,6 +1975,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
+ "kid-agentic-coding-transport-mcp",
  "kid-agentic-coding-workflow",
  "rmcp",
  "schemars 1.2.3",
@@ -1989,12 +1992,14 @@ dependencies = [
  "anyhow",
  "axum",
  "kid-agentic-coding-paths",
+ "kid-agentic-coding-transport-mcp",
  "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2009,12 +2014,14 @@ dependencies = [
  "grep-searcher",
  "indoc",
  "kid-agentic-coding-paths",
+ "kid-agentic-coding-transport-mcp",
  "nucleo-matcher",
  "regex",
  "rmcp",
  "schemars 1.2.3",
  "serde",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2025,6 +2032,7 @@ dependencies = [
  "axum",
  "indoc",
  "kid-agentic-coding-paths",
+ "kid-agentic-coding-transport-mcp",
  "rmcp",
  "schemars 1.2.3",
  "serde",
@@ -2040,6 +2048,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
+ "kid-agentic-coding-transport-mcp",
  "kid-agentic-coding-workflow",
  "rmcp",
  "schemars 1.2.3",
@@ -2056,12 +2065,14 @@ dependencies = [
  "anyhow",
  "axum",
  "kid-agentic-coding-paths",
+ "kid-agentic-coding-transport-mcp",
  "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2094,12 +2105,14 @@ dependencies = [
  "anyhow",
  "axum",
  "kid-agentic-coding-acp",
+ "kid-agentic-coding-transport-mcp",
  "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2108,6 +2121,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
+ "kid-agentic-coding-transport-mcp",
  "kid-agentic-coding-workflow",
  "rmcp",
  "schemars 1.2.3",
@@ -2124,12 +2138,14 @@ dependencies = [
  "anyhow",
  "axum",
  "kid-agentic-coding-paths",
+ "kid-agentic-coding-transport-mcp",
  "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2139,6 +2155,7 @@ dependencies = [
  "anyhow",
  "axum",
  "kid-agentic-coding-paths",
+ "kid-agentic-coding-transport-mcp",
  "rmcp",
  "schemars 1.2.3",
  "serde",
@@ -2153,6 +2170,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
+ "kid-agentic-coding-transport-mcp",
  "kid-agentic-coding-workflow",
  "rmcp",
  "schemars 1.2.3",
@@ -2169,12 +2187,26 @@ dependencies = [
  "anyhow",
  "axum",
  "kid-agentic-coding-paths",
+ "kid-agentic-coding-transport-mcp",
  "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "kid-agentic-coding-transport-mcp"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "rmcp",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2203,6 +2235,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
+ "kid-agentic-coding-transport-mcp",
  "kid-agentic-coding-workflow",
  "rmcp",
  "schemars 1.2.3",
@@ -2219,12 +2252,14 @@ dependencies = [
  "anyhow",
  "axum",
  "kid-agentic-coding-paths",
+ "kid-agentic-coding-transport-mcp",
  "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

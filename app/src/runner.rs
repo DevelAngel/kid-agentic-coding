@@ -4753,6 +4753,21 @@ impl State {
 /// repository, or a fix that already finished — is stale and dropped.
 fn apply_git_fact(state: &mut State, finished: &ToolFinished) {
     let Some(fix) = state.running_fixes.remove(&finished.repo) else {
+        // A dropped inspection fact — `git_status`, `git_diff` — is
+        // the normal race with the fix's end: observational only. A
+        // dropped completion fact ends no workflow, though the agent
+        // saw its call succeed — warn, so it stays diagnosable.
+        if finished.tool.as_str() == git_tools::COMMIT_TOOL
+            || finished.tool.as_str() == git_tools::ABORT_TOOL
+        {
+            tracing::warn!(
+                repo = %finished.repo,
+                tool = %finished.tool,
+                "a finished git tool arrived for a fix that is not \
+                 running; the fact is dropped and the workflow cannot \
+                 complete or abort through it"
+            );
+        }
         return;
     };
     match fix.observe(finished) {
@@ -4775,6 +4790,16 @@ fn apply_git_fact(state: &mut State, finished: &ToolFinished) {
 /// is stale and dropped.
 fn apply_explore_fact(state: &mut State, finished: &explore_tools::ToolFinished) {
     let Some(exploration) = state.running_explores.remove(&finished.id) else {
+        // The fact is dropped: the agent saw its tool call succeed,
+        // yet the workflow never learns the outcome — warn, so the
+        // dropped completion is diagnosable from the log.
+        tracing::warn!(
+            id = finished.id,
+            tool = %finished.tool,
+            "a finished explore tool arrived for an exploration that \
+             is not running; the fact is dropped and the workflow \
+             cannot complete or abort through it"
+        );
         return;
     };
     match exploration.observe(finished) {
@@ -4798,6 +4823,16 @@ fn apply_explore_fact(state: &mut State, finished: &explore_tools::ToolFinished)
 /// is stale and dropped.
 fn apply_implement_fact(state: &mut State, finished: &implement_tools::ToolFinished) {
     let Some(implementation) = state.running_implements.remove(&finished.id) else {
+        // The fact is dropped: the agent saw its tool call succeed,
+        // yet the workflow never learns the outcome — warn, so the
+        // dropped completion is diagnosable from the log.
+        tracing::warn!(
+            id = finished.id,
+            tool = %finished.tool,
+            "a finished implement tool arrived for an implementation \
+             that is not running; the fact is dropped and the workflow \
+             cannot complete or abort through it"
+        );
         return;
     };
     match implementation.observe(finished) {
@@ -4821,6 +4856,16 @@ fn apply_implement_fact(state: &mut State, finished: &implement_tools::ToolFinis
 /// is stale and dropped.
 fn apply_verify_fact(state: &mut State, finished: &verify_tools::ToolFinished) {
     let Some(verification) = state.running_verifies.remove(&finished.id) else {
+        // The fact is dropped: the agent saw its tool call succeed,
+        // yet the workflow never learns the outcome — warn, so the
+        // dropped completion is diagnosable from the log.
+        tracing::warn!(
+            id = finished.id,
+            tool = %finished.tool,
+            "a finished verify tool arrived for a verification that \
+             is not running; the fact is dropped and the workflow \
+             cannot complete or abort through it"
+        );
         return;
     };
     match verification.observe(finished) {
@@ -4843,6 +4888,16 @@ fn apply_verify_fact(state: &mut State, finished: &verify_tools::ToolFinished) {
 /// or a review that already finished — is stale and dropped.
 fn apply_review_fact(state: &mut State, finished: &review_tools::ToolFinished) {
     let Some(review) = state.running_reviews.remove(&finished.id) else {
+        // The fact is dropped: the agent saw its tool call succeed,
+        // yet the workflow never learns the outcome — warn, so the
+        // dropped completion is diagnosable from the log.
+        tracing::warn!(
+            id = finished.id,
+            tool = %finished.tool,
+            "a finished review tool arrived for a review that is not \
+             running; the fact is dropped and the workflow cannot \
+             complete or abort through it"
+        );
         return;
     };
     match review.observe(finished) {
@@ -4865,6 +4920,16 @@ fn apply_review_fact(state: &mut State, finished: &review_tools::ToolFinished) {
 /// is stale and dropped.
 fn apply_specify_fact(state: &mut State, finished: &specify_tools::ToolFinished) {
     let Some(specification) = state.running_specifies.remove(&finished.id) else {
+        // The fact is dropped: the agent saw its tool call succeed,
+        // yet the workflow never learns the outcome — warn, so the
+        // dropped completion is diagnosable from the log.
+        tracing::warn!(
+            id = finished.id,
+            tool = %finished.tool,
+            "a finished specify tool arrived for a specification that \
+             is not running; the fact is dropped and the workflow \
+             cannot complete or abort through it"
+        );
         return;
     };
     match specification.observe(finished) {

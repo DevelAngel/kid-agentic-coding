@@ -461,15 +461,31 @@ impl QuestionToolsServer {
         let request = elicitation(&questions);
         let (reply, answer) = oneshot::channel();
         if self.events.send(Asked { request, reply }).await.is_err() {
+            // The runner no longer observes this server: the question
+            // can never reach the user. The agent sees the error
+            // result but does not surface it — warn, so the lost
+            // question is diagnosable from the log.
+            tracing::warn!(
+                "the question could not be delivered to the workflow \
+                 runner; the agent's question is lost"
+            );
             return Ok(CallToolResult::error(vec![ContentBlock::text(
                 "the question could not be delivered to the user",
             )]));
         }
         match answer.await {
             Ok(response) => outcome(&questions, response),
-            Err(_) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                "the question was cancelled",
-            )])),
+            Err(_) => {
+                // The runner dropped the answer: the agent waits for a
+                // reply that never comes through this channel — warn,
+                // so the cancelled question is diagnosable from the log.
+                tracing::warn!(
+                    "the runner dropped the question's answer; the question is cancelled"
+                );
+                Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "the question was cancelled",
+                )]))
+            }
         }
     }
 }
