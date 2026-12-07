@@ -879,9 +879,15 @@ fn env_filter(verbosity: &Verbosity<InfoLevel>, log_baseline: LevelFilter) -> En
     let directive = format!("kid_agentic_coding={verbosity}")
         .parse()
         .expect("crate name and level filter always form a valid directive");
+    // tui-markdown warns for every code fence whose info string is not a
+    // syntect token; those warnings drowned out the real errors.
+    let tui_markdown = "tui_markdown=error"
+        .parse()
+        .expect("target and level filter always form a valid directive");
     EnvFilter::default()
         .add_directive(baseline.into())
         .add_directive(directive)
+        .add_directive(tui_markdown)
 }
 
 /// Initializes logging.
@@ -961,7 +967,13 @@ mod tests {
     use clap::Parser;
     use clap_verbosity_flag::Verbosity;
     use std::{env, fs, process};
+    use tracing::callsite::{Callsite, Identifier};
+    use tracing::field::FieldSet;
     use tracing::level_filters::LevelFilter;
+    use tracing::metadata::Kind;
+    use tracing::subscriber::{Interest, Subscriber};
+    use tracing::{Level, Metadata};
+    use tracing_subscriber::layer::SubscriberExt;
 
     use super::{Cli, LogBuffer, env_filter, init_logging, parse_options};
 
@@ -1156,6 +1168,72 @@ mod tests {
                 .max_level_hint()
                 .is_some_and(|hint| hint >= LevelFilter::INFO)
         );
+    }
+
+    // The filter tests below identify events by the `Metadata` they
+    // carry, which names a callsite that never registers with a
+    // dispatcher: the filter only inspects the metadata it is handed.
+    struct TestCallsite;
+    impl Callsite for TestCallsite {
+        fn set_interest(&self, _interest: Interest) {}
+        fn metadata(&self) -> &Metadata<'_> {
+            unimplemented!("the filter only inspects the metadata it is handed")
+        }
+    }
+
+    static TEST_CALLSITE: TestCallsite = TestCallsite;
+
+    /// A warning from tui-markdown's code fence renderer — one per code
+    /// fence whose info string is not a syntect token.
+    static TUI_FENCE_WARNING: &Metadata<'static> = &Metadata::new(
+        "code fence",
+        "tui_markdown::renderer::code",
+        Level::WARN,
+        None,
+        None,
+        None,
+        FieldSet::new(&[], Identifier(&TEST_CALLSITE)),
+        Kind::EVENT,
+    );
+
+    /// A real error from the same target.
+    static TUI_FENCE_ERROR: &Metadata<'static> = &Metadata::new(
+        "code fence error",
+        "tui_markdown::renderer::code",
+        Level::ERROR,
+        None,
+        None,
+        None,
+        FieldSet::new(&[], Identifier(&TEST_CALLSITE)),
+        Kind::EVENT,
+    );
+
+    /// An info event from this crate.
+    static CRATE_INFO_EVENT: &Metadata<'static> = &Metadata::new(
+        "crate event",
+        "kid_agentic_coding",
+        Level::INFO,
+        None,
+        None,
+        None,
+        FieldSet::new(&[], Identifier(&TEST_CALLSITE)),
+        Kind::EVENT,
+    );
+
+    #[test]
+    fn the_default_filter_pins_tui_markdown_to_errors() {
+        let args = Cli::parse_from(["app3", "--command", "opencode acp"]);
+        let filter = env_filter(&args.verbosity, args.log_baseline);
+        // The composed subscriber decides per event, exactly as
+        // `init_logging` does with the same filter.
+        let subscriber = tracing_subscriber::registry().with(filter);
+
+        // The code fence warning is silenced...
+        assert!(!subscriber.enabled(TUI_FENCE_WARNING));
+        // ...but a real error from tui-markdown still gets through.
+        assert!(subscriber.enabled(TUI_FENCE_ERROR));
+        // ...and this crate's own events are unaffected.
+        assert!(subscriber.enabled(CRATE_INFO_EVENT));
     }
 
     #[test]
