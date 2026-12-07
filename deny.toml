@@ -44,8 +44,10 @@ deny = [
         "kid-agentic-coding-implement-tools-mcp",
         "kid-agentic-coding-fs-tools-mcp",
         "kid-agentic-coding-verify-tools-mcp",
-        "kid-agentic-coding-review-tools-mcp",
+        "kid-agentic-coding-spec-review-tools-mcp",
+        "kid-agentic-coding-github-pr-tools-mcp",
         "kid-agentic-coding-specify-tools-mcp",
+        "kid-agentic-coding-gitlab-mr-tools-mcp",
         "kid-agentic-coding-tui",
     ] },
     { crate = "kid-agentic-coding-log-buffer", reason = "only app and tui consume the log buffer", wrappers = [
@@ -79,7 +81,9 @@ deny = [
         "kid-agentic-coding-explore-open-mcp",
         "kid-agentic-coding-implement-open-mcp",
         "kid-agentic-coding-verify-open-mcp",
-        "kid-agentic-coding-review-open-mcp",
+        "kid-agentic-coding-spec-review-open-mcp",
+        "kid-agentic-coding-github-pr-open-mcp",
+        "kid-agentic-coding-gitlab-mr-open-mcp",
         "kid-agentic-coding-specify-open-mcp",
     ] },
     { crate = "kid-agentic-coding-commit-fix-open-mcp", reason = "only app may wire the commit-fix entry tool", wrappers = [
@@ -94,7 +98,13 @@ deny = [
     { crate = "kid-agentic-coding-verify-open-mcp", reason = "only app may wire the verify entry tool", wrappers = [
         "kid-agentic-coding-app",
     ] },
-    { crate = "kid-agentic-coding-review-open-mcp", reason = "only app may wire the review entry tool", wrappers = [
+    { crate = "kid-agentic-coding-spec-review-open-mcp", reason = "only app may wire the spec-review entry tool", wrappers = [
+        "kid-agentic-coding-app",
+    ] },
+    { crate = "kid-agentic-coding-github-pr-open-mcp", reason = "only app may wire the github-pr entry tool", wrappers = [
+        "kid-agentic-coding-app",
+    ] },
+    { crate = "kid-agentic-coding-gitlab-mr-open-mcp", reason = "only app may wire the gitlab-mr entry tool", wrappers = [
         "kid-agentic-coding-app",
     ] },
     { crate = "kid-agentic-coding-specify-open-mcp", reason = "only app may wire the specify entry tool", wrappers = [

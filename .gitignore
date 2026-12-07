@@ -28,3 +28,6 @@ target
 # The session crate is source code, not a user session directory.
 !/session/
 !/session/**
+
+# The runner's runtime log
+/kid-agentic-coding.log

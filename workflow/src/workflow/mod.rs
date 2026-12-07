@@ -12,10 +12,11 @@ mod state;
 
 pub use definition::{WorkflowCompletionReason, WorkflowDefinition, WorkflowName, WorkflowPrompt};
 pub use kind::{
-    CommitFix, CommitFixRequest, EntryError, Explore, ExploreRequest, Implement, ImplementRequest,
-    InitialWorkflow, ParameterError, Planning, Programming, Question, RepoLocation, Review,
-    ReviewRequest, SessionContract, Spec, Specify, SpecifyRequest, Task, Tldr, Verify,
-    VerifyRequest, What, Why, WorkflowPromptProvider, continuation_prompt,
+    CommitFix, CommitFixRequest, EntryError, Explore, ExploreRequest, GithubPr, GithubPrRequest,
+    GithubPrRequestError, GitlabMr, GitlabMrRequest, GitlabMrRequestError, Implement,
+    ImplementRequest, InitialWorkflow, ParameterError, Planning, Programming, Question,
+    RepoLocation, SessionContract, Spec, SpecReview, SpecReviewRequest, Specify, SpecifyRequest,
+    Task, Tldr, Verify, VerifyRequest, What, Why, WorkflowPromptProvider, continuation_prompt,
 };
 pub use state::{Completed, Defined, Running, Started};
 #[cfg_attr(test, derive(Debug))]

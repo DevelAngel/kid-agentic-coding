@@ -1918,14 +1918,18 @@ dependencies = [
  "kid-agentic-coding-explore-tools-mcp",
  "kid-agentic-coding-fs-tools-mcp",
  "kid-agentic-coding-git-tools-mcp",
+ "kid-agentic-coding-github-pr-open-mcp",
+ "kid-agentic-coding-github-pr-tools-mcp",
+ "kid-agentic-coding-gitlab-mr-open-mcp",
+ "kid-agentic-coding-gitlab-mr-tools-mcp",
  "kid-agentic-coding-implement-open-mcp",
  "kid-agentic-coding-implement-tools-mcp",
  "kid-agentic-coding-log-buffer",
  "kid-agentic-coding-paths",
  "kid-agentic-coding-question-tools-mcp",
- "kid-agentic-coding-review-open-mcp",
- "kid-agentic-coding-review-tools-mcp",
  "kid-agentic-coding-rust-tools-mcp",
+ "kid-agentic-coding-spec-review-open-mcp",
+ "kid-agentic-coding-spec-review-tools-mcp",
  "kid-agentic-coding-specify-open-mcp",
  "kid-agentic-coding-specify-tools-mcp",
  "kid-agentic-coding-tui",
@@ -2043,6 +2047,72 @@ dependencies = [
 ]
 
 [[package]]
+name = "kid-agentic-coding-github-pr-open-mcp"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "kid-agentic-coding-transport-mcp",
+ "kid-agentic-coding-workflow",
+ "rmcp",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "kid-agentic-coding-github-pr-tools-mcp"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "kid-agentic-coding-paths",
+ "kid-agentic-coding-transport-mcp",
+ "rmcp",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "kid-agentic-coding-gitlab-mr-open-mcp"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "kid-agentic-coding-transport-mcp",
+ "kid-agentic-coding-workflow",
+ "rmcp",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "kid-agentic-coding-gitlab-mr-tools-mcp"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "kid-agentic-coding-paths",
+ "kid-agentic-coding-transport-mcp",
+ "rmcp",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "kid-agentic-coding-implement-open-mcp"
 version = "0.2.0"
 dependencies = [
@@ -2116,7 +2186,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "kid-agentic-coding-review-open-mcp"
+name = "kid-agentic-coding-rust-tools-mcp"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "kid-agentic-coding-paths",
+ "kid-agentic-coding-transport-mcp",
+ "rmcp",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "kid-agentic-coding-spec-review-open-mcp"
 version = "0.2.0"
 dependencies = [
  "anyhow",
@@ -2132,7 +2218,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kid-agentic-coding-review-tools-mcp"
+name = "kid-agentic-coding-spec-review-tools-mcp"
 version = "0.2.0"
 dependencies = [
  "anyhow",
@@ -2144,22 +2230,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "kid-agentic-coding-rust-tools-mcp"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "axum",
- "kid-agentic-coding-paths",
- "kid-agentic-coding-transport-mcp",
- "rmcp",
- "schemars 1.2.3",
- "serde",
- "serde_json",
  "tokio",
  "tracing",
 ]

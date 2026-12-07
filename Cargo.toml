@@ -37,8 +37,12 @@ implement-open = { path = "mcp/implement-open", package = "kid-agentic-coding-im
 implement-tools = { path = "mcp/implement-tools", package = "kid-agentic-coding-implement-tools-mcp" }
 verify-open = { path = "mcp/verify-open", package = "kid-agentic-coding-verify-open-mcp" }
 verify-tools = { path = "mcp/verify-tools", package = "kid-agentic-coding-verify-tools-mcp" }
-review-open = { path = "mcp/review-open", package = "kid-agentic-coding-review-open-mcp" }
-review-tools = { path = "mcp/review-tools", package = "kid-agentic-coding-review-tools-mcp" }
+spec-review-open = { path = "mcp/spec-review-open", package = "kid-agentic-coding-spec-review-open-mcp" }
+spec-review-tools = { path = "mcp/spec-review-tools", package = "kid-agentic-coding-spec-review-tools-mcp" }
+github-pr-open = { path = "mcp/github-pr-open", package = "kid-agentic-coding-github-pr-open-mcp" }
+github-pr-tools = { path = "mcp/github-pr-tools", package = "kid-agentic-coding-github-pr-tools-mcp" }
+gitlab-mr-open = { path = "mcp/gitlab-mr-open", package = "kid-agentic-coding-gitlab-mr-open-mcp" }
+gitlab-mr-tools = { path = "mcp/gitlab-mr-tools", package = "kid-agentic-coding-gitlab-mr-tools-mcp" }
 specify-open = { path = "mcp/specify-open", package = "kid-agentic-coding-specify-open-mcp" }
 specify-tools = { path = "mcp/specify-tools", package = "kid-agentic-coding-specify-tools-mcp" }
 question-tools = { path = "mcp/question-tools", package = "kid-agentic-coding-question-tools-mcp" }

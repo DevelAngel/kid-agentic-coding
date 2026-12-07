@@ -1,28 +1,29 @@
-//! The review entry point as its own MCP library: the `review_spec`
-//! tool.
+//! The github-pr entry point as its own MCP library: the
+//! `open_github_pr` tool.
 //!
 //! The tool reports each request to the workflow runner over the
 //! [`tokio::sync::mpsc`] channel the caller supplies and waits for the
-//! runner's [`ReviewVerdict`], which arrives only once the review
+//! runner's [`GithubPrVerdict`], which arrives only once the github-pr
 //! workflow has reached its finite state: the tool stays pending for
-//! the whole review session and resolves with the workflow's outcome,
-//! so the calling agent never proceeds before it has the verdict — a
-//! pass with the report, or the deviations as the error. The request
-//! carries the directory the review session runs in and the
-//! requirements the review judges against: the agent chooses the
-//! directory, and the runner starts the review session's MCP servers
-//! in that directory only once the workflow begins.
+//! the whole github-pr session and resolves with the workflow's
+//! outcome, so the calling agent never proceeds before it has the
+//! verdict — a pass with the report, or the reason as the error. The
+//! request carries the directory the github-pr session runs in, the
+//! change the pull request describes, and — when the caller names
+//! one — the pull request number to update: the agent chooses the
+//! directory, and the runner starts the github-pr session's MCP
+//! servers in that directory only once the workflow begins.
 //!
 //! The tool is an MCP task (SEP-2663): clients that declare the tasks
 //! extension capability receive a task handle immediately and poll
 //! `tasks/get` for the verdict, so the coding session is not blocked
-//! while the review session runs. Clients without task support fall
+//! while the github-pr session runs. Clients without task support fall
 //! back to a blocking tool call with the same verdict semantics.
 //!
 //! Cancelling the task — `tasks/cancel` — signals the runner, which
-//! aborts the review workflow it started for the request.
+//! aborts the github-pr workflow it started for the request.
 //!
-//! Several review workflows can be in flight at once, even for the
+//! Several github-pr workflows can be in flight at once, even for the
 //! same directory: the tool never rejects a request for being a
 //! second one.
 //!
@@ -50,32 +51,46 @@ use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_router};
 use tokio::sync::{mpsc, oneshot};
 
 /// The name of the server as declared to the agent.
-pub const SERVER_NAME: &str = "review-open-tools";
+pub const SERVER_NAME: &str = "github-pr-open-tools";
 
-/// The entry tool of the review workflow.
-pub const REVIEW_TOOL: &str = "review_spec";
+/// The entry tool of the github-pr workflow.
+pub const GITHUB_PR_ENTRY_TOOL: &str = "open_github_pr";
 
-/// The continuation tool of the review workflow: continues a stopped
-/// review — one whose blocking entry call died — with a bare prompt,
-/// offered to the clients the tasks capability leaves behind.
-pub const REVIEW_CONTINUE_TOOL: &str = "review_continue";
+/// The continuation tool of the github-pr workflow: continues a
+/// stopped github-pr — one whose blocking entry call died — with a
+/// bare prompt, offered to the clients the tasks capability leaves
+/// behind.
+pub const GITHUB_PR_CONTINUE_TOOL: &str = "github_pr_continue";
 
-/// The review entry request, reported to the workflow runner.
+/// The github-pr entry request, reported to the workflow runner.
 ///
 /// The tool resolves the request once the runner sends back its
-/// verdict through [`ReviewRequest::verdict`]: as a completed task
+/// verdict through [`GithubPrRequest::verdict`]: as a completed task
 /// result for task-capable clients, otherwise as the tool call's
 /// result.
 #[derive(Debug)]
-pub struct ReviewRequest {
-    /// The directory the review session runs in: chosen by the agent.
+pub struct GithubPrRequest {
+    /// The directory the github-pr session runs in: chosen by the
+    /// agent.
     pub directory: String,
-    /// The requirements the review judges against, in prose.
-    pub spec: String,
-    /// The change under review, in prose.
+    /// One-line summary of the change.
+    pub tldr: String,
+    /// The problem or motivation: why this change is needed.
+    pub why: String,
+    /// What changed or should change, in prose — not a diff or file
+    /// list.
     pub what: String,
+    /// How the change was tested, in prose — the scenarios that
+    /// prove the change works.
+    pub tests: String,
+    /// The breaking changes, or an explicit none-statement with a
+    /// one-sentence justification, in prose.
+    pub breaking_changes: String,
+    /// The pull request to update, when the caller names one: absent
+    /// means a pull request is created for the current branch.
+    pub number: Option<u64>,
     /// The runner's reply channel for this request.
-    pub verdict: oneshot::Sender<ReviewVerdict>,
+    pub verdict: oneshot::Sender<GithubPrVerdict>,
     /// Fires once the task-capable client cancelled the entry task:
     /// the runner aborts the workflow it started for this request.
     /// The channel closes without a signal when the tool call ends
@@ -94,7 +109,7 @@ pub struct ReviewRequest {
     pub continuation: bool,
 }
 
-impl ReviewRequest {
+impl GithubPrRequest {
     /// The entry tool's arguments as the calling agent sent them: the
     /// fingerprint the runner binds the tool call's lifecycle with,
     /// so a call that ends without its task — interrupted, failed —
@@ -105,30 +120,35 @@ impl ReviewRequest {
         if self.continuation {
             return serde_json::Value::Object(serde_json::Map::new());
         }
-        serde_json::to_value(wire::ReviewSpecParams {
+        serde_json::to_value(wire::GithubPrParams {
             cwd: self.directory.clone(),
-            spec: self.spec.clone(),
+            tldr: self.tldr.clone(),
+            why: self.why.clone(),
             what: self.what.clone(),
+            tests: self.tests.clone(),
+            breaking_changes: self.breaking_changes.clone(),
+            number: self.number,
         })
         .expect("the entry arguments serialize")
     }
 }
 
-/// How the runner settles a review request.
+/// How the runner settles a github-pr request.
 ///
 /// The entry verdicts are sent while the request is still being
-/// processed; [`ReviewVerdict::Reviewed`] and
-/// [`ReviewVerdict::Aborted`] arrive only once the review workflow has
-/// reached its finite state. A change that deviates from the spec is
-/// an error at the entry tool, like an abort: the deviations travel
-/// in `reason`.
+/// processed; [`GithubPrVerdict::Opened`] and
+/// [`GithubPrVerdict::Aborted`] arrive only once the github-pr
+/// workflow has reached its finite state. A pull request that could
+/// not be opened or updated is an error at the entry tool, like an
+/// abort: the reason travels in `reason`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ReviewVerdict {
-    /// The review workflow completed: the change fulfills the
-    /// requirements, and the report is the reviewer's verdict.
-    Reviewed { report: String },
-    /// The change does not fulfill the requirements — the deviations
-    /// are the reason — or the change could not be reviewed at all.
+pub enum GithubPrVerdict {
+    /// The github-pr workflow completed: the pull request was opened
+    /// or updated, and the report names its number and URL — for an
+    /// update, the number and what was changed.
+    Opened { report: String },
+    /// The pull request could not be opened or updated — the reason
+    /// is the failure.
     Aborted { reason: String },
     /// The request was ignored without error.
     Ignored { reason: String },
@@ -149,25 +169,34 @@ mod wire {
     use super::*;
 
     #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
-    pub(crate) struct ReviewSpecParams {
-        /// The directory the review session runs in. Relative paths
-        /// resolve against the session directory; the runner rejects
-        /// directories that do not exist.
+    pub(crate) struct GithubPrParams {
+        /// The directory the github-pr session runs in. Relative
+        /// paths resolve against the session directory; the runner
+        /// rejects directories that do not exist.
         pub(crate) cwd: String,
-        /// The requirements the review judges against, in prose: what
-        /// the change must fulfill, not how the code is written.
-        pub(crate) spec: String,
-        /// The change under review, in prose — not a diff or file
-        /// list.
+        /// One-line summary of the change.
+        pub(crate) tldr: String,
+        /// The problem or motivation: why this change is needed.
+        pub(crate) why: String,
+        /// What changed or should change, in prose — not a diff or
+        /// file list.
         pub(crate) what: String,
+        /// How the change was tested, in prose — the scenarios that
+        /// prove the change works.
+        pub(crate) tests: String,
+        /// The breaking changes, or an explicit none-statement with
+        /// a one-sentence justification, in prose.
+        pub(crate) breaking_changes: String,
+        /// The pull request to update; absent means a pull request
+        /// is created for the current branch.
+        pub(crate) number: Option<u64>,
     }
 }
-use wire::ReviewSpecParams;
+use wire::GithubPrParams;
 
-/// The server exposing the review entry tool.
 #[derive(Clone)]
-pub struct ReviewOpenServer {
-    events: mpsc::Sender<ReviewRequest>,
+pub struct GithubPrOpenServer {
+    events: mpsc::Sender<GithubPrRequest>,
     tasks: TaskManager,
     #[allow(
         dead_code,
@@ -176,10 +205,10 @@ pub struct ReviewOpenServer {
     tool_router: ToolRouter<Self>,
 }
 
-impl ReviewOpenServer {
+impl GithubPrOpenServer {
     /// Creates the server, reporting entry requests to `events`.
     #[must_use]
-    pub fn new(events: mpsc::Sender<ReviewRequest>) -> Self {
+    pub fn new(events: mpsc::Sender<GithubPrRequest>) -> Self {
         Self {
             events,
             tasks: TaskManager::new(),
@@ -189,24 +218,28 @@ impl ReviewOpenServer {
 
     /// Reports `params` to the workflow runner and resolves with the
     /// runner's verdict, or with [`TaskExit`] when the wait is
-    /// cancelled. The verdict arrives only once the review workflow
-    /// has reached its finite state, so the wait lasts as long as the
-    /// review session runs.
+    /// cancelled. The verdict arrives only once the github-pr
+    /// workflow has reached its finite state, so the wait lasts as
+    /// long as the github-pr session runs.
     async fn await_verdict(
-        events: &mpsc::Sender<ReviewRequest>,
-        params: ReviewSpecParams,
+        events: &mpsc::Sender<GithubPrRequest>,
+        params: GithubPrParams,
         task_capable: bool,
         continuation: bool,
         cancelled: impl Future<Output = ()> + Send,
     ) -> Result<CallToolResult, TaskExit> {
-        tracing::info!(cwd = %params.cwd, task_capable, continuation, "review workflow requested");
+        tracing::info!(cwd = %params.cwd, task_capable, continuation, "github-pr workflow requested");
         let (verdict_tx, verdict_rx) = oneshot::channel();
         let (cancelled_tx, cancelled_rx) = oneshot::channel();
         if events
-            .send(ReviewRequest {
+            .send(GithubPrRequest {
                 directory: params.cwd,
-                spec: params.spec,
+                tldr: params.tldr,
+                why: params.why,
                 what: params.what,
+                tests: params.tests,
+                breaking_changes: params.breaking_changes,
+                number: params.number,
                 verdict: verdict_tx,
                 cancelled: cancelled_rx,
                 task_capable,
@@ -217,6 +250,7 @@ impl ReviewOpenServer {
         {
             return Err(McpError::internal_error("the workflow runner is gone", None).into());
         }
+
         let verdict = tokio::select! {
             _ = cancelled => {
                 // The task-capable client cancelled the entry task:
@@ -231,7 +265,7 @@ impl ReviewOpenServer {
                 Ok(verdict) => verdict,
                 Err(_) => {
                     return Err(McpError::internal_error(
-                        "the workflow runner closed the review request without a verdict",
+                        "the workflow runner closed the github-pr request without a verdict",
                         None,
                     )
                     .into());
@@ -240,30 +274,30 @@ impl ReviewOpenServer {
         };
 
         match verdict {
-            ReviewVerdict::Reviewed { report } => {
+            GithubPrVerdict::Opened { report } => {
                 Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                    "review workflow completed: {report}"
+                    "github-pr workflow completed: {report}"
                 ))]))
             }
-            ReviewVerdict::Aborted { reason } => {
+            GithubPrVerdict::Aborted { reason } => {
                 // The error travels as result content, which the agent
                 // does not surface — warn, so the abort stays
                 // diagnosable from the log.
-                tracing::warn!(reason, "the review workflow aborted");
+                tracing::warn!(reason, "the github-pr workflow aborted");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                    "review workflow aborted: {reason}"
+                    "github-pr workflow aborted: {reason}"
                 ))]))
             }
-            ReviewVerdict::Ignored { reason } => {
-                tracing::warn!(reason, "the review session's request was ignored");
+            GithubPrVerdict::Ignored { reason } => {
+                tracing::warn!(reason, "the github-pr session's request was ignored");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                    "review session not started, the request was ignored: {reason}"
+                    "github-pr session not started, the request was ignored: {reason}"
                 ))]))
             }
-            ReviewVerdict::Rejected { reason } => {
-                tracing::warn!(reason, "the review session's request failed");
+            GithubPrVerdict::Rejected { reason } => {
+                tracing::warn!(reason, "the github-pr session's request failed");
                 Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                    "review session request failed: {reason}"
+                    "github-pr session request failed: {reason}"
                 ))]))
             }
         }
@@ -271,10 +305,10 @@ impl ReviewOpenServer {
 
     /// Spawns the entry request as an MCP task (SEP-2663) and returns
     /// its seed task state for a `CreateTaskResult`.
-    fn spawn_entry_task(&self, params: ReviewSpecParams, task_capable: bool) -> Task {
+    fn spawn_entry_task(&self, params: GithubPrParams, task_capable: bool) -> Task {
         let events = self.events.clone();
         self.tasks.spawn(
-            TaskOptions::new().with_status_message("waiting for the review workflow to finish"),
+            TaskOptions::new().with_status_message("waiting for the github-pr workflow to finish"),
             move |ctx| {
                 Box::pin(async move {
                     Self::await_verdict(&events, params, task_capable, false, ctx.cancelled()).await
@@ -284,46 +318,59 @@ impl ReviewOpenServer {
     }
 }
 
+/// Validates the entry parameters beyond the schema: the one
+/// combination the JSON schema cannot express.
+fn validate_params(params: &GithubPrParams) -> Result<(), McpError> {
+    if params.number == Some(0) {
+        return Err(McpError::invalid_params(
+            "`number` must be a positive pull request number",
+            None,
+        ));
+    }
+    Ok(())
+}
+
 #[tool_router]
-impl ReviewOpenServer {
+impl GithubPrOpenServer {
     #[tool(
-        description = "Reviews a change against the spec in a dedicated read-only session and returns the reviewer's verdict. Give cwd as the directory the change lives in, spec as the requirements the change must fulfill, in prose, and what as the change under review, in prose. The review is a check against the spec, not a code review: it judges what the change does against what the requirements ask. The call stays pending until the review workflow has finished: a pass resolves with the report, deviations come back as this call's error. Several reviews can run at once. Clients that declare the tasks extension capability receive a task handle and poll tasks/get for the outcome instead of blocking this call.",
+        description = "Opens a GitHub pull request for the current branch, or updates an existing one when a number is given, in a dedicated session that reads the directory read-only and acts on GitHub via the gh CLI. Give cwd as the directory the change lives in, and the change in five prose sections: tldr as the one-line summary, why as the problem or motivation, what as what changed or should change, in prose, not a diff or file list, tests as how the change was tested, in prose, and breaking_changes as the breaking changes or an explicit none-statement with a one-sentence justification. Give number to update that existing pull request instead of creating one; the session composes the pull request's title and description itself from the five sections. The call stays pending until the github-pr workflow has finished: success resolves with a report naming the pull request's number and URL, failures come back as this call's error. Several github-pr workflows can run at once. Clients that declare the tasks extension capability receive a task handle and poll tasks/get for the outcome instead of blocking this call.",
         annotations(
-            title = "Review Spec",
+            title = "Open GitHub PR",
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = false,
-            open_world_hint = false
+            open_world_hint = true
         )
     )]
-    async fn review_spec(
+    async fn open_github_pr(
         &self,
-        Parameters(params): Parameters<ReviewSpecParams>,
+        Parameters(params): Parameters<GithubPrParams>,
     ) -> Result<CallToolResult, McpError> {
+        validate_params(&params)?;
         Self::await_verdict(&self.events, params, false, false, future::pending())
             .await
             .map_err(|exit| match exit {
                 TaskExit::Error(error) => error,
                 TaskExit::Cancelled => {
-                    McpError::internal_error("the review request was cancelled", None)
+                    McpError::internal_error("the github-pr request was cancelled", None)
                 }
             })
     }
 
     #[tool(
-        description = "Continues the review workflow that stopped when its blocking entry call was given up on - a tool-call timeout, most commonly. The review session continues where it stopped, prompted bare; the stopped review to continue is the oldest one in flight. The call stays pending until the review workflow has finished: it resolves with the workflow's outcome, so the report is available once it succeeds. Errors when no stopped review workflow is in flight; start one with `review_spec`.",
+        description = "Continues the github-pr workflow that stopped when its blocking entry call was given up on - a tool-call timeout, most commonly. The github-pr session continues where it stopped, prompted bare; the stopped github-pr to continue is the oldest one in flight. The call stays pending until the github-pr workflow has finished: it resolves with the workflow's outcome, so the report is available once it succeeds. Errors when no stopped github-pr workflow is in flight; start one with `open_github_pr`.",
         annotations(
-            title = "Continue Review",
+            title = "Continue GitHub PR",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = false,
             open_world_hint = false
         )
     )]
-    async fn review_continue(&self) -> Result<CallToolResult, McpError> {
+    async fn github_pr_continue(&self) -> Result<CallToolResult, McpError> {
         Self::await_verdict(
             &self.events,
-            ReviewSpecParams::default(),
+            GithubPrParams::default(),
             false,
             true,
             future::pending(),
@@ -332,26 +379,26 @@ impl ReviewOpenServer {
         .map_err(|exit| match exit {
             TaskExit::Error(error) => error,
             TaskExit::Cancelled => {
-                McpError::internal_error("the review request was cancelled", None)
+                McpError::internal_error("the github-pr request was cancelled", None)
             }
         })
     }
 }
 
-impl ReviewOpenServer {
+impl GithubPrOpenServer {
     /// Materializes the entry tool as a task for task-capable clients.
     ///
     /// SEP-2663: the server decides per-request whether to materialize
     /// a task, but MUST NOT return one unless the request declared the
-    /// tasks extension capability. A workflow switch like review hands
-    /// control to a separate review session, so the coding session
-    /// must not block on the runner's verdict.
+    /// tasks extension capability. A workflow switch like the
+    /// github-pr hands control to a separate github-pr session, so the
+    /// coding session must not block on the runner's verdict.
     fn materialize_task(
         &self,
         request: &CallToolRequestParams,
         task_capable: bool,
     ) -> Result<Option<Task>, McpError> {
-        if request.name.as_ref() != REVIEW_TOOL {
+        if request.name.as_ref() != GITHUB_PR_ENTRY_TOOL {
             return Ok(None);
         }
         Ok(Some(self.spawn_entry_task(
@@ -369,31 +416,34 @@ impl ReviewOpenServer {
             .tool_router
             .list_all()
             .into_iter()
-            .filter(|tool| !task_capable || tool.name.as_ref() != REVIEW_CONTINUE_TOOL)
+            .filter(|tool| !task_capable || tool.name.as_ref() != GITHUB_PR_CONTINUE_TOOL)
             .collect();
         ListToolsResult::with_all_items(tools)
     }
 
-    /// The entry tool's parameters, parsed from the request.
-    fn entry_params(&self, request: &CallToolRequestParams) -> Result<ReviewSpecParams, McpError> {
-        if request.name.as_ref() != REVIEW_TOOL {
+    /// The entry tool's parameters, parsed from the request and
+    /// validated beyond the schema.
+    fn entry_params(&self, request: &CallToolRequestParams) -> Result<GithubPrParams, McpError> {
+        if request.name.as_ref() != GITHUB_PR_ENTRY_TOOL {
             return Err(McpError::invalid_params(
-                format!("the server serves only the `{REVIEW_TOOL}` tool"),
+                format!("the server serves only the `{GITHUB_PR_ENTRY_TOOL}` tool"),
                 None,
             ));
         }
-        serde_json::from_value(serde_json::Value::Object(
+        let params: GithubPrParams = serde_json::from_value(serde_json::Value::Object(
             request.arguments.clone().unwrap_or_default(),
         ))
-        .map_err(|err| McpError::invalid_params(err.to_string(), None))
+        .map_err(|err| McpError::invalid_params(err.to_string(), None))?;
+        validate_params(&params)?;
+        Ok(params)
     }
 
     /// Awaits the verdict with `cancelled` as the call's cancellation:
     /// the seam the tests drive the cancellation through, since a
     /// `RequestContext` cannot be built outside the service loop.
     async fn call_tool_with(
-        events: &mpsc::Sender<ReviewRequest>,
-        params: ReviewSpecParams,
+        events: &mpsc::Sender<GithubPrRequest>,
+        params: GithubPrParams,
         task_capable: bool,
         continuation: bool,
         cancelled: impl Future<Output = ()> + Send,
@@ -403,14 +453,14 @@ impl ReviewOpenServer {
             .map_err(|exit| match exit {
                 TaskExit::Error(error) => error,
                 TaskExit::Cancelled => {
-                    McpError::internal_error("the review request was cancelled", None)
+                    McpError::internal_error("the github-pr request was cancelled", None)
                 }
             })
             .map(Into::into)
     }
 }
 
-impl ServerHandler for ReviewOpenServer {
+impl ServerHandler for GithubPrOpenServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
             ServerCapabilities::builder()
@@ -419,8 +469,11 @@ impl ServerHandler for ReviewOpenServer {
                 .build(),
         )
         .with_server_info(
-            Implementation::new("kid-agentic-coding-review-open", env!("CARGO_PKG_VERSION"))
-                .with_title("Review Open"),
+            Implementation::new(
+                "kid-agentic-coding-github-pr-open",
+                env!("CARGO_PKG_VERSION"),
+            )
+            .with_title("GitHub PR Open"),
         )
     }
 
@@ -432,7 +485,7 @@ impl ServerHandler for ReviewOpenServer {
         let task_capable = context
             .client_capabilities()
             .is_some_and(|caps| caps.supports_tasks());
-        if request.name.as_ref() == REVIEW_CONTINUE_TOOL {
+        if request.name.as_ref() == GITHUB_PR_CONTINUE_TOOL {
             // The continuation tool never materializes a task: only a
             // client without the tasks capability has a workflow to
             // continue, and the workflow stopped exactly because such
@@ -440,13 +493,14 @@ impl ServerHandler for ReviewOpenServer {
             // either way.
             return Self::call_tool_with(
                 &self.events,
-                ReviewSpecParams::default(),
+                GithubPrParams::default(),
                 task_capable,
                 true,
                 context.ct.cancelled(),
             )
             .await;
         }
+
         if task_capable && let Some(task) = self.materialize_task(&request, task_capable)? {
             return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
         }
@@ -511,8 +565,8 @@ impl ServerHandler for ReviewOpenServer {
 
 /// Serves the entry tool over Streamable HTTP on an ephemeral loopback
 /// port.
-pub async fn serve(events: mpsc::Sender<ReviewRequest>) -> anyhow::Result<RunningServer> {
-    http::serve(ReviewOpenServer::new(events)).await
+pub async fn serve(events: mpsc::Sender<GithubPrRequest>) -> anyhow::Result<RunningServer> {
+    http::serve(GithubPrOpenServer::new(events)).await
 }
 
 #[cfg(test)]
@@ -529,59 +583,68 @@ mod tests {
             .collect()
     }
 
-    fn params() -> ReviewSpecParams {
-        ReviewSpecParams {
+    fn params() -> GithubPrParams {
+        GithubPrParams {
             cwd: "/repo".to_owned(),
-            spec: "The parser module is named parse and exposes no internals.".to_owned(),
+            tldr: "Rename the parser module to parse.".to_owned(),
+            why: "The module's name no longer matches its contents.".to_owned(),
             what: "parser.rs became parse.rs, and its callers follow.".to_owned(),
+            tests: "The crate's test suite passes against the renamed module.".to_owned(),
+            breaking_changes: "None: the rename is internal, and the public API is unchanged."
+                .to_owned(),
+            number: None,
         }
     }
 
-    fn server() -> (ReviewOpenServer, mpsc::Receiver<ReviewRequest>) {
-        let (events, receiver) = mpsc::channel::<ReviewRequest>(1);
-        (ReviewOpenServer::new(events), receiver)
+    fn server() -> (GithubPrOpenServer, mpsc::Receiver<GithubPrRequest>) {
+        let (events, receiver) = mpsc::channel::<GithubPrRequest>(1);
+        (GithubPrOpenServer::new(events), receiver)
     }
 
     #[tokio::test]
-    async fn review_spec_reports_the_request_and_awaits_the_verdict() {
+    async fn open_github_pr_reports_the_request_and_awaits_the_verdict() {
         let (server, mut receiver) = server();
 
         let call = tokio::spawn({
             let server = server.clone();
-            async move { server.review_spec(Parameters(params())).await }
+            async move { server.open_github_pr(Parameters(params())).await }
         });
 
         let request = receiver.recv().await.expect("the request arrives");
         let expected = params();
         assert_eq!(request.directory, expected.cwd);
-        assert_eq!(request.spec, expected.spec);
         assert_eq!(request.what, expected.what);
+        assert_eq!(request.tldr, expected.tldr);
+        assert_eq!(request.why, expected.why);
+        assert_eq!(request.tests, expected.tests);
+        assert_eq!(request.breaking_changes, expected.breaking_changes);
+        assert_eq!(request.number, expected.number);
         // The direct tool call is the blocking fallback's shape: no
         // task capability reported.
         assert!(!request.task_capable);
 
         request
             .verdict
-            .send(ReviewVerdict::Reviewed {
-                report: "The rename fulfills the naming requirement.".to_owned(),
+            .send(GithubPrVerdict::Opened {
+                report: "Pull request 7 opened: https://github.com/org/repo/pull/7".to_owned(),
             })
             .expect("the runner is still listening");
         let result = call
             .await
             .expect("the tool call finishes")
-            .expect("the reviewed verdict succeeds");
+            .expect("the opened verdict succeeds");
         assert_eq!(result.is_error, Some(false));
-        assert!(result_text(&result).contains("review workflow completed"));
-        assert!(result_text(&result).contains("The rename fulfills"));
+        assert!(result_text(&result).contains("github-pr workflow completed"));
+        assert!(result_text(&result).contains("Pull request 7 opened"));
     }
 
     #[tokio::test]
-    async fn review_continue_reports_a_continuation_and_awaits_the_verdict() {
+    async fn github_pr_continue_reports_a_continuation_and_awaits_the_verdict() {
         let (server, mut receiver) = server();
 
         let call = tokio::spawn({
             let server = server.clone();
-            async move { server.review_continue().await }
+            async move { server.github_pr_continue().await }
         });
 
         let request = receiver.recv().await.expect("the request arrives");
@@ -596,8 +659,8 @@ mod tests {
 
         request
             .verdict
-            .send(ReviewVerdict::Reviewed {
-                report: "The change fulfills the requirements.".to_owned(),
+            .send(GithubPrVerdict::Opened {
+                report: "Pull request 7 updated: the body now names the callers.".to_owned(),
             })
             .expect("the runner is still listening");
         let result = call
@@ -605,7 +668,7 @@ mod tests {
             .expect("the tool call finishes")
             .expect("the continued verdict succeeds");
         assert_eq!(result.is_error, Some(false));
-        assert!(result_text(&result).contains("review workflow completed"));
+        assert!(result_text(&result).contains("github-pr workflow completed"));
     }
 
     #[test]
@@ -618,8 +681,8 @@ mod tests {
             .iter()
             .map(|tool| tool.name.to_string())
             .collect();
-        assert!(names.contains(&REVIEW_TOOL.to_owned()));
-        assert!(!names.contains(&REVIEW_CONTINUE_TOOL.to_owned()));
+        assert!(names.contains(&GITHUB_PR_ENTRY_TOOL.to_owned()));
+        assert!(!names.contains(&GITHUB_PR_CONTINUE_TOOL.to_owned()));
 
         let incapable = server.advertised_tools(false);
         let names: Vec<String> = incapable
@@ -627,23 +690,23 @@ mod tests {
             .iter()
             .map(|tool| tool.name.to_string())
             .collect();
-        assert!(names.contains(&REVIEW_TOOL.to_owned()));
-        assert!(names.contains(&REVIEW_CONTINUE_TOOL.to_owned()));
+        assert!(names.contains(&GITHUB_PR_ENTRY_TOOL.to_owned()));
+        assert!(names.contains(&GITHUB_PR_CONTINUE_TOOL.to_owned()));
     }
 
     #[tokio::test]
-    async fn review_spec_maps_a_rejected_verdict_to_a_tool_error() {
+    async fn open_github_pr_maps_a_rejected_verdict_to_a_tool_error() {
         let (server, mut receiver) = server();
 
         let call = tokio::spawn({
             let server = server.clone();
-            async move { server.review_spec(Parameters(params())).await }
+            async move { server.open_github_pr(Parameters(params())).await }
         });
 
         let request = receiver.recv().await.expect("the request arrives");
         request
             .verdict
-            .send(ReviewVerdict::Rejected {
+            .send(GithubPrVerdict::Rejected {
                 reason: "the directory does not exist".to_owned(),
             })
             .expect("the runner is still listening");
@@ -657,19 +720,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn review_spec_maps_an_aborted_verdict_to_a_tool_error() {
+    async fn open_github_pr_maps_an_aborted_verdict_to_a_tool_error() {
         let (server, mut receiver) = server();
 
         let call = tokio::spawn({
             let server = server.clone();
-            async move { server.review_spec(Parameters(params())).await }
+            async move { server.open_github_pr(Parameters(params())).await }
         });
 
         let request = receiver.recv().await.expect("the request arrives");
         request
             .verdict
-            .send(ReviewVerdict::Aborted {
-                reason: "the parser internals are still public".to_owned(),
+            .send(GithubPrVerdict::Aborted {
+                reason: "gh is not installed".to_owned(),
             })
             .expect("the runner is still listening");
 
@@ -678,23 +741,23 @@ mod tests {
             .expect("the tool call finishes")
             .expect("the tool call itself succeeds");
         assert_eq!(result.is_error, Some(true));
-        assert!(result_text(&result).contains("review workflow aborted"));
-        assert!(result_text(&result).contains("the parser internals are still public"));
+        assert!(result_text(&result).contains("github-pr workflow aborted"));
+        assert!(result_text(&result).contains("gh is not installed"));
     }
 
     #[tokio::test]
-    async fn review_spec_maps_an_ignored_verdict_to_a_tool_error() {
+    async fn open_github_pr_maps_an_ignored_verdict_to_a_tool_error() {
         let (server, mut receiver) = server();
 
         let call = tokio::spawn({
             let server = server.clone();
-            async move { server.review_spec(Parameters(params())).await }
+            async move { server.open_github_pr(Parameters(params())).await }
         });
 
         let request = receiver.recv().await.expect("the request arrives");
         request
             .verdict
-            .send(ReviewVerdict::Ignored {
+            .send(GithubPrVerdict::Ignored {
                 reason: "the workflow is not running".to_owned(),
             })
             .expect("the runner is still listening");
@@ -732,7 +795,7 @@ mod tests {
         let call = tokio::spawn({
             let server = server.clone();
             async move {
-                ReviewOpenServer::call_tool_with(&server.events, params(), false, false, async {
+                GithubPrOpenServer::call_tool_with(&server.events, params(), false, false, async {
                     let _ = cancel_rx.await;
                 })
                 .await
@@ -749,7 +812,7 @@ mod tests {
         assert!(response.is_err(), "the cancelled call fails");
     }
 
-    async fn task_state(server: &ReviewOpenServer, task: &Task) -> rmcp::model::DetailedTask {
+    async fn task_state(server: &GithubPrOpenServer, task: &Task) -> rmcp::model::DetailedTask {
         for _ in 0..100 {
             let state = server
                 .tasks
@@ -771,8 +834,8 @@ mod tests {
         let request = receiver.recv().await.expect("the request arrives");
         // The task path reports the task capability the call declared.
         assert!(request.task_capable);
-        // No verdict yet: the review workflow is still running, so the
-        // task must not be in a terminal state.
+        // No verdict yet: the github-pr workflow is still running, so
+        // the task must not be in a terminal state.
         let state = server
             .tasks
             .get_task(&task.task_id)
@@ -781,8 +844,8 @@ mod tests {
 
         request
             .verdict
-            .send(ReviewVerdict::Reviewed {
-                report: "The rename fulfills the naming requirement.".to_owned(),
+            .send(GithubPrVerdict::Opened {
+                report: "Pull request 7 opened: https://github.com/org/repo/pull/7".to_owned(),
             })
             .expect("the runner is still listening");
 
@@ -793,7 +856,7 @@ mod tests {
         };
         let result: CallToolResult = serde_json::from_value(serde_json::Value::Object(result))
             .expect("the task result parses");
-        assert!(result_text(&result).contains("review workflow completed"));
+        assert!(result_text(&result).contains("github-pr workflow completed"));
     }
 
     #[tokio::test]
@@ -804,8 +867,8 @@ mod tests {
         let request = receiver.recv().await.expect("the request arrives");
         request
             .verdict
-            .send(ReviewVerdict::Aborted {
-                reason: "the parser internals are still public".to_owned(),
+            .send(GithubPrVerdict::Aborted {
+                reason: "gh is not installed".to_owned(),
             })
             .expect("the runner is still listening");
 
@@ -817,13 +880,13 @@ mod tests {
         let result: CallToolResult = serde_json::from_value(serde_json::Value::Object(result))
             .expect("the task result parses");
         assert_eq!(result.is_error, Some(true));
-        assert!(result_text(&result).contains("the parser internals are still public"));
+        assert!(result_text(&result).contains("gh is not installed"));
     }
 
     #[tokio::test]
     async fn entry_as_task_fails_with_the_runner_gone() {
-        let (events, receiver) = mpsc::channel::<ReviewRequest>(1);
-        let server = ReviewOpenServer::new(events);
+        let (events, receiver) = mpsc::channel::<GithubPrRequest>(1);
+        let server = GithubPrOpenServer::new(events);
         drop(receiver);
 
         let task = server.spawn_entry_task(params(), true);
@@ -834,7 +897,7 @@ mod tests {
     #[tokio::test]
     async fn materialize_task_rejects_malformed_arguments() {
         let (server, _receiver) = server();
-        let request = CallToolRequestParams::new(REVIEW_TOOL).with_arguments(
+        let request = CallToolRequestParams::new(GITHUB_PR_ENTRY_TOOL).with_arguments(
             wire_without(&["what"])
                 .as_object()
                 .expect("an object")
@@ -846,28 +909,69 @@ mod tests {
         assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
     }
 
+    #[tokio::test]
+    async fn materialize_task_rejects_a_zero_number() {
+        let (server, _receiver) = server();
+        let mut value = valid_wire();
+        value["number"] = serde_json::Value::from(0);
+        let request = CallToolRequestParams::new(GITHUB_PR_ENTRY_TOOL)
+            .with_arguments(value.as_object().expect("an object").clone());
+        let error = server
+            .materialize_task(&request, true)
+            .expect_err("a zero number is rejected");
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(error.to_string().contains("positive pull request number"));
+    }
+
     #[test]
-    fn review_spec_params_require_cwd_spec_and_what() {
-        let missing_cwd = serde_json::from_value::<ReviewSpecParams>(wire_without(&["cwd"]))
+    fn github_pr_params_require_cwd_tldr_why_what_tests_and_breaking_changes() {
+        let missing_cwd = serde_json::from_value::<GithubPrParams>(wire_without(&["cwd"]))
             .expect_err("cwd is required");
         assert!(missing_cwd.to_string().contains("cwd"));
 
-        let missing_spec = serde_json::from_value::<ReviewSpecParams>(wire_without(&["spec"]))
-            .expect_err("spec is required");
-        assert!(missing_spec.to_string().contains("spec"));
+        let missing_tldr = serde_json::from_value::<GithubPrParams>(wire_without(&["tldr"]))
+            .expect_err("tldr is required");
+        assert!(missing_tldr.to_string().contains("tldr"));
 
-        let params = serde_json::from_value::<ReviewSpecParams>(wire_without(&[]))
+        let missing_why = serde_json::from_value::<GithubPrParams>(wire_without(&["why"]))
+            .expect_err("why is required");
+        assert!(missing_why.to_string().contains("why"));
+
+        let missing_what = serde_json::from_value::<GithubPrParams>(wire_without(&["what"]))
+            .expect_err("what is required");
+        assert!(missing_what.to_string().contains("what"));
+
+        let missing_tests = serde_json::from_value::<GithubPrParams>(wire_without(&["tests"]))
+            .expect_err("tests is required");
+        assert!(missing_tests.to_string().contains("tests"));
+
+        let missing_breaking_changes =
+            serde_json::from_value::<GithubPrParams>(wire_without(&["breaking_changes"]))
+                .expect_err("breaking_changes is required");
+        assert!(
+            missing_breaking_changes
+                .to_string()
+                .contains("breaking_changes")
+        );
+
+        let params = serde_json::from_value::<GithubPrParams>(wire_without(&[]))
             .expect("all fields present");
         assert_eq!(params.cwd, "/repo");
         assert_eq!(
-            params.spec,
-            "The parser module is named parse and exposes no internals."
+            params.what,
+            "parser.rs became parse.rs, and its callers follow."
         );
+        assert_eq!(params.number, None);
     }
 
     /// A full params struct, valid on the wire.
-    fn valid_params() -> ReviewSpecParams {
+    fn valid_params() -> GithubPrParams {
         params()
+    }
+
+    /// The wire object the typed params serialize to.
+    fn valid_wire() -> serde_json::Value {
+        serde_json::to_value(valid_params()).expect("params serialize")
     }
 
     /// The wire object the typed params serialize to, with `fields`
@@ -877,7 +981,7 @@ mod tests {
     /// an unknown field would leave the object complete and the
     /// rejection assertion would fail loudly.
     fn wire_without(fields: &[&str]) -> serde_json::Value {
-        let mut value = serde_json::to_value(valid_params()).expect("params serialize");
+        let mut value = valid_wire();
         let object = value.as_object_mut().expect("the wire format is an object");
         for field in fields {
             assert!(object.remove(*field).is_some(), "field {field} exists");
