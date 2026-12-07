@@ -130,7 +130,7 @@ async fn definition_declares_contract(world: &mut World) {
         definition.exit_tool().map(CompletionTool::name),
         Some("explore_summary")
     );
-    for tool in ["explore_summary", "explore_abort"] {
+    for tool in ["explore_summary", "explore_abort", "git_status", "git_diff"] {
         assert!(definition.tools().contains(tool), "missing: {tool}");
     }
 }

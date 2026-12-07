@@ -125,10 +125,13 @@ const COMMIT_FIX_OPEN_SERVER: &str = "git-commit-fix-open-tools";
 
 /// The fix session's abort tool, by which the fix agent ends the
 /// workflow with an error.
-const COMMIT_FIX_ABORT_TOOL: &str = git_tools::ABORT_TOOL;
-/// The fix session's git tools server, as the agent addresses it: MCP
-/// tool names are qualified with their server.
-const COMMIT_FIX_GIT_TOOLS_SERVER: &str = git_tools::SERVER_NAME;
+const COMMIT_FIX_ABORT_TOOL: &str = git_tools::write::ABORT_TOOL;
+/// The fix session's read-only git tools server, as the agent
+/// addresses it: MCP tool names are qualified with their server.
+const GIT_READ_TOOLS_SERVER: &str = git_tools::read::SERVER_NAME;
+/// The fix session's write git tools server, as the agent addresses
+/// it: MCP tool names are qualified with their server.
+const GIT_WRITE_TOOLS_SERVER: &str = git_tools::write::SERVER_NAME;
 
 /// The question tool every session can ask the user through, and its
 /// server, as the agent addresses them.
@@ -1058,7 +1061,9 @@ impl Explore {
         let tools = every_workflow_tools(
             ToolSet::default()
                 .with(summary.clone())
-                .with(Tool::new(EXPLORE_ABORT_TOOL)),
+                .with(Tool::new(EXPLORE_ABORT_TOOL))
+                .with(Tool::new("git_status"))
+                .with(Tool::new("git_diff")),
         );
 
         WorkflowDefinition::default()
@@ -1226,7 +1231,7 @@ impl CommitFix {
                 .with(Tool::new("git_status"))
                 .with(Tool::new("git_diff"))
                 .with(commit.clone())
-                .with(Tool::new(git_tools::ABORT_TOOL)),
+                .with(Tool::new(git_tools::write::ABORT_TOOL)),
         );
 
         WorkflowDefinition::default()
@@ -1344,7 +1349,11 @@ impl Workflow<Programming, Defined> {
              the `{COMMIT_FIX_ENTRY_TOOL}` tool of the \
              `{COMMIT_FIX_OPEN_SERVER}` server enters a commit-fix \
              workflow, which commits in its own session; several \
-             commit-fix workflows can be in flight at once.\n\n\
+             commit-fix workflows can be in flight at once. The Programming \
+             workflow has no git tools of its own: to read a repository's \
+             Git state, enter an explore workflow — the explore session \
+             reads it with its read-only git tools — and to commit, enter \
+             a commit-fix workflow.\n\n\
              Calling the `{EXPLORE_ENTRY_TOOL}` tool of the \
              `{EXPLORE_OPEN_SERVER}` server enters an explore workflow, \
              which researches a question about a directory in its own \
@@ -1623,7 +1632,9 @@ impl Workflow<Explore, Started> {
              directory by exploring it read-only.\n\n\
              Do not change anything: do not create, modify, or delete files, do not \
              stage or commit, do not run shell commands. Read, search, and inspect \
-             only.\n\n\
+             only. If the directory is a Git repository, read its state with the \
+             `git_status` and `git_diff` tools of the `{GIT_READ_TOOLS_SERVER}` \
+             server; they fail if the directory is not a Git repository.\n\n\
              Finish by calling the `{EXPLORE_SUMMARY_TOOL}` tool of the \
              `{EXPLORE_SESSION_SERVER}` server with your summary: prose that names \
              the files and symbols the answer rests on, not raw file contents. Its \
@@ -2285,10 +2296,11 @@ impl Workflow<CommitFix, Started> {
              request names in the session's Git repository.\n\n\
              Do not run shell commands, in particular not `git` commands. \
              Inspect the changes with the `git_status` and `git_diff` tools of \
-             the `{COMMIT_FIX_GIT_TOOLS_SERVER}` server.\n\n\
-             Finish by calling that server's `git_commit` tool: its success \
-             ends this session. Do not call any other commit tool, and never \
-             stage or commit with a shell command.\n\n\
+             the `{GIT_READ_TOOLS_SERVER}` server.\n\n\
+             Finish by calling the `git_commit` tool of the \
+             `{GIT_WRITE_TOOLS_SERVER}` server: its success ends this \
+             session. Do not call any other commit tool, and never stage or \
+             commit with a shell command.\n\n\
              If the commit cannot be made, call the `{COMMIT_FIX_ABORT_TOOL}` \
              tool of the same server with the reason: its call aborts this \
              workflow, and the caller receives the reason as the error."
@@ -2436,9 +2448,9 @@ mod tests {
                  Inspect the changes with the `git_status` and `git_diff` tools"
         ));
         assert!(system_prompt.contains(
-            "Finish by calling that server's `git_commit` tool: its success \
-                 ends this session. Do not call any other commit tool, and \
-                 never stage or commit with a shell command"
+            "Finish by calling the `git_commit` tool of the `git-write-tools` \
+                 server: its success ends this session. Do not call any other \
+                 commit tool, and never stage or commit with a shell command"
         ));
         assert!(system_prompt.contains("call the `commit_fix_abort` tool"));
         // `git_commit` is named once: the tools paragraph names only the
@@ -2524,7 +2536,7 @@ mod tests {
     }
 
     #[test]
-    fn the_explore_definition_declares_summary_and_abort() {
+    fn the_explore_definition_declares_git_tools_summary_and_abort() {
         let definition = Explore::definition();
 
         assert_eq!(definition.name().as_str(), "explore");
@@ -2534,6 +2546,8 @@ mod tests {
         );
         assert!(definition.tools().contains(EXPLORE_SUMMARY_TOOL));
         assert!(definition.tools().contains(EXPLORE_ABORT_TOOL));
+        assert!(definition.tools().contains("git_status"));
+        assert!(definition.tools().contains("git_diff"));
         assert_eq!(
             definition.exit_tool().map(CompletionTool::name),
             Some(EXPLORE_SUMMARY_TOOL)
@@ -2553,6 +2567,10 @@ mod tests {
         assert!(system_prompt.starts_with("Handle tasks within the Explore workflow"));
         assert!(system_prompt.contains("read-only"));
         assert!(system_prompt.contains("Do not change anything"));
+        assert!(system_prompt.contains(
+            "read its state with the `git_status` and `git_diff` tools of \
+                 the `git-read-tools` server"
+        ));
         assert!(system_prompt.contains("do not run shell commands"));
         assert!(system_prompt.contains("the `explore_summary` tool"));
         assert!(system_prompt.contains("not raw file contents"));

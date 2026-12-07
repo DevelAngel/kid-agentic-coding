@@ -281,7 +281,7 @@ impl ExploreOpenServer {
 #[tool_router]
 impl ExploreOpenServer {
     #[tool(
-        description = "Explores a directory in a dedicated read-only session and returns a summary. Give cwd as the directory to explore, and question as the bounded thing to find out - not a task to perform. The call stays pending until the explore workflow has finished: it resolves with the workflow's outcome, so the answer is available once it succeeds. Several explores can run at once. Clients that declare the tasks extension capability receive a task handle and poll tasks/get for the outcome instead of blocking this call.",
+        description = "Explores a directory in a dedicated read-only session and returns a summary. When the directory is a Git repository, the session can also read its Git state (status, diff). Give cwd as the directory to explore, and question as the bounded thing to find out - not a task to perform. The call stays pending until the explore workflow has finished: it resolves with the workflow's outcome, so the answer is available once it succeeds. Several explores can run at once. Clients that declare the tasks extension capability receive a task handle and poll tasks/get for the outcome instead of blocking this call.",
         annotations(
             title = "Explore Repository",
             read_only_hint = true,
