@@ -1,4 +1,4 @@
-//! The git tools server over Streamable HTTP: served in-process and
+//! The git tools servers over Streamable HTTP: served in-process and
 //! driven by an MCP client, the way an agent would.
 
 use git_tools::{CommitParams, CommitType, ToolFinished};
@@ -84,10 +84,10 @@ fn temp_git_repo(name: &str) -> PathBuf {
 }
 
 #[tokio::test]
-async fn the_git_server_exposes_the_git_tools_over_http() {
+async fn the_git_read_server_exposes_the_read_tools_over_http() {
     let (events, _receiver) = mpsc::channel::<ToolFinished>(8);
-    let directory = temp_git_repo("git-tools");
-    let server = git_tools::serve(
+    let directory = temp_git_repo("git-read");
+    let server = git_tools::read::serve(
         events,
         Directory::new(directory.clone()).expect("the temp repo is a directory"),
     )
@@ -101,14 +101,31 @@ async fn the_git_server_exposes_the_git_tools_over_http() {
         .into_iter()
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
-    let expected = [
-        "commit_fix_abort",
-        "git_add",
-        "git_commit",
-        "git_diff",
-        "git_status",
-    ]
-    .to_vec();
+    let expected = ["git_diff", "git_status"].to_vec();
+    assert_eq!(names, expected);
+    client.cancel().await.expect("client cancels");
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[tokio::test]
+async fn the_git_write_server_exposes_the_write_tools_over_http() {
+    let (events, _receiver) = mpsc::channel::<ToolFinished>(8);
+    let directory = temp_git_repo("git-write");
+    let server = git_tools::write::serve(
+        events,
+        Directory::new(directory.clone()).expect("the temp repo is a directory"),
+    )
+    .await
+    .expect("server starts");
+
+    let client = connect(&server.url).await;
+    let tools = client.list_tools(None).await.expect("tools list");
+    let names = tools
+        .tools
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect::<Vec<_>>();
+    let expected = ["commit_fix_abort", "git_add", "git_commit"].to_vec();
     assert_eq!(names, expected);
     client.cancel().await.expect("client cancels");
     let _ = fs::remove_dir_all(directory);
@@ -118,7 +135,7 @@ async fn the_git_server_exposes_the_git_tools_over_http() {
 async fn the_git_commit_tool_commits_staged_changes_and_reports_the_event() {
     let (events, mut receiver) = mpsc::channel::<ToolFinished>(8);
     let directory = temp_git_repo("git-commit");
-    let server = git_tools::serve(
+    let server = git_tools::write::serve(
         events,
         Directory::new(directory.clone()).expect("the temp repo is a directory"),
     )
@@ -158,7 +175,7 @@ async fn the_git_commit_tool_commits_staged_changes_and_reports_the_event() {
 async fn the_git_commit_tool_reports_validation_errors_without_committing() {
     let (events, mut receiver) = mpsc::channel::<ToolFinished>(8);
     let directory = temp_git_repo("git-commit-invalid");
-    let server = git_tools::serve(
+    let server = git_tools::write::serve(
         events,
         Directory::new(directory.clone()).expect("the temp repo is a directory"),
     )
@@ -228,7 +245,7 @@ async fn the_git_commit_tool_reports_validation_errors_without_committing() {
 async fn the_git_status_tool_reports_the_workspace_state() {
     let (events, _receiver) = mpsc::channel::<ToolFinished>(8);
     let directory = temp_git_repo("git-status");
-    let server = git_tools::serve(
+    let server = git_tools::read::serve(
         events,
         Directory::new(directory.clone()).expect("the temp repo is a directory"),
     )

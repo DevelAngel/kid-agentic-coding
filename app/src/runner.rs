@@ -2460,7 +2460,7 @@ async fn open_fix(
     };
     // The fix session's servers start now, bound to the chosen
     // repository, and are dropped when the fix ends.
-    let git_server = match git_tools::serve(git_events.clone(), repo.clone()).await {
+    let git_read_server = match git_tools::read::serve(git_events.clone(), repo.clone()).await {
         Ok(server) => server,
         Err(error) => {
             let _ = request.verdict.send(CommitFixVerdict::Rejected {
@@ -2470,10 +2470,24 @@ async fn open_fix(
         }
     };
     let mut fix_servers = vec![HttpServer {
-        name: git_tools::SERVER_NAME.to_owned(),
-        url: ServerUrl::new(git_server.url.clone())
-            .expect("the bound git tools server advertises a loopback http URL"),
+        name: git_tools::read::SERVER_NAME.to_owned(),
+        url: ServerUrl::new(git_read_server.url.clone())
+            .expect("the bound git read tools server advertises a loopback http URL"),
     }];
+    let git_write_server = match git_tools::write::serve(git_events.clone(), repo.clone()).await {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = request.verdict.send(CommitFixVerdict::Rejected {
+                reason: format!("the fix session's git tools could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    fix_servers.push(HttpServer {
+        name: git_tools::write::SERVER_NAME.to_owned(),
+        url: ServerUrl::new(git_write_server.url.clone())
+            .expect("the bound git write tools server advertises a loopback http URL"),
+    });
     // The rust tools attach to a fix session only when the repository
     // holds a Rust project.
     let mut rust_server = None;
@@ -2680,7 +2694,8 @@ async fn open_fix(
         task_capable: request.task_capable,
         resume_owed: false,
         turn: Some(turn),
-        git_server,
+        git_read_server,
+        git_write_server,
         fs_read_server,
         rust_server,
         fs_write_server,
@@ -2887,6 +2902,32 @@ async fn open_explore(
             return None;
         }
     };
+    // The read-only git tools bind to the directory: their calls fail
+    // when the directory is not a Git repository, so the exploration
+    // can read a repository's state and still explore plain
+    // directories. The exploration has no workflow to report the
+    // tools' facts to — its completion and abort travel through the
+    // explore tools — so a drain task keeps the channel open and the
+    // facts stay diagnosable at debug level.
+    let (git_tx, mut git_rx) = mpsc::channel::<git_tools::ToolFinished>(8);
+    tokio::spawn(async move {
+        while let Some(finished) = git_rx.recv().await {
+            tracing::debug!(
+                tool = %finished.tool,
+                success = finished.success,
+                "explore git tool finished"
+            );
+        }
+    });
+    let git_read_server = match git_tools::read::serve(git_tx, directory.clone()).await {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = request.verdict.send(ExploreVerdict::Rejected {
+                reason: format!("the explore session's git tools could not be started: {error}"),
+            });
+            return None;
+        }
+    };
     // The exploration session's question tool starts with it: the
     // agent can ask the user questions whatever workflow runs.
     let question = match QuestionTools::start().await {
@@ -2962,6 +3003,12 @@ async fn open_explore(
                         name: fs_tools::read::SERVER_NAME.to_owned(),
                         url: ServerUrl::new(fs_read_server.url.clone()).expect(
                             "the bound fs read tools server advertises a loopback http URL",
+                        ),
+                    },
+                    HttpServer {
+                        name: git_tools::read::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(git_read_server.url.clone()).expect(
+                            "the bound git read tools server advertises a loopback http URL",
                         ),
                     },
                     question.http(),
@@ -3051,6 +3098,7 @@ async fn open_explore(
         turn: Some(turn),
         explore_server,
         fs_read_server,
+        git_read_server,
         question_server,
         phase: Exploring(started.run()),
     })
@@ -6143,12 +6191,13 @@ impl State {
 /// repository, or a fix that already finished — is stale and dropped.
 fn apply_git_fact(state: &mut State, finished: &ToolFinished) {
     let Some(fix) = state.running_fixes.remove(&finished.repo) else {
-        // A dropped inspection fact — `git_status`, `git_diff` — is
-        // the normal race with the fix's end: observational only. A
-        // dropped completion fact ends no workflow, though the agent
-        // saw its call succeed — warn, so it stays diagnosable.
-        if finished.tool.as_str() == git_tools::COMMIT_TOOL
-            || finished.tool.as_str() == git_tools::ABORT_TOOL
+        // A dropped inspection fact — `git_status`, `git_diff`,
+        // `git_add` — is the normal race with the fix's end:
+        // observational only. A dropped completion fact ends no
+        // workflow, though the agent saw its call succeed — warn, so
+        // it stays diagnosable.
+        if finished.tool.as_str() == git_tools::write::COMMIT_TOOL
+            || finished.tool.as_str() == git_tools::write::ABORT_TOOL
         {
             tracing::warn!(
                 repo = %finished.repo,
@@ -6793,12 +6842,20 @@ struct Fix<Phase> {
     /// lives across turns until the completion tool ends it, so the
     /// slot parks between turns.
     turn: Option<Turn>,
-    /// Keeps the fix session's MCP servers alive; dropped with the fix.
+    /// Keeps the fix session's git read tools alive; dropped with
+    /// the fix.
     #[allow(
         dead_code,
-        reason = "the running server must outlive the turn to keep serving the fix session"
+        reason = "the git read tools server lives as long as the fix session"
     )]
-    git_server: git_tools::RunningServer,
+    git_read_server: git_tools::RunningServer,
+    /// Keeps the fix session's git write tools alive; dropped with
+    /// the fix.
+    #[allow(
+        dead_code,
+        reason = "the git write tools server lives as long as the fix session"
+    )]
+    git_write_server: git_tools::RunningServer,
     /// Keeps the fix session's file-read tools alive; dropped with
     /// the fix.
     #[allow(
@@ -6855,7 +6912,8 @@ impl<From> Fix<From> {
             resume_owed: self.resume_owed,
             entry: self.entry,
             turn: self.turn,
-            git_server: self.git_server,
+            git_read_server: self.git_read_server,
+            git_write_server: self.git_write_server,
             fs_read_server: self.fs_read_server,
             rust_server: self.rust_server,
             fs_write_server: self.fs_write_server,
@@ -6869,7 +6927,7 @@ impl Fix<Ongoing> {
     /// Observes a finished git tool, transitioning the fix when its
     /// workflow reaches its finite state.
     fn observe(self, finished: &ToolFinished) -> Observed {
-        if finished.tool.as_str() == git_tools::ABORT_TOOL {
+        if finished.tool.as_str() == git_tools::write::ABORT_TOOL {
             return self.observe_abort(finished);
         }
         self.observe_completion(finished)
@@ -6913,7 +6971,8 @@ impl Fix<Ongoing> {
             resume_owed,
             entry,
             turn,
-            git_server,
+            git_read_server,
+            git_write_server,
             fs_read_server,
             rust_server,
             fs_write_server,
@@ -6933,7 +6992,8 @@ impl Fix<Ongoing> {
                     resume_owed,
                     entry,
                     turn,
-                    git_server,
+                    git_read_server,
+                    git_write_server,
                     fs_read_server,
                     rust_server,
                     fs_write_server,
@@ -6951,7 +7011,8 @@ impl Fix<Ongoing> {
                 resume_owed,
                 entry,
                 turn,
-                git_server,
+                git_read_server,
+                git_write_server,
                 fs_read_server,
                 rust_server,
                 fs_write_server,
@@ -7072,6 +7133,13 @@ struct Exploration<Phase> {
         reason = "the fs read tools server lives as long as the exploration"
     )]
     fs_read_server: fs_tools::RunningServer,
+    /// Keeps the exploration session's git read tools alive; dropped
+    /// with the exploration.
+    #[allow(
+        dead_code,
+        reason = "the git read tools server lives as long as the exploration"
+    )]
+    git_read_server: git_tools::RunningServer,
     /// Keeps the explore session's question tool alive; dropped with
     /// the exploration.
     #[allow(
@@ -7115,6 +7183,7 @@ impl<From> Exploration<From> {
             turn: self.turn,
             explore_server: self.explore_server,
             fs_read_server: self.fs_read_server,
+            git_read_server: self.git_read_server,
             question_server: self.question_server,
             phase,
         }
@@ -7175,6 +7244,7 @@ impl Exploration<Exploring> {
             turn,
             explore_server,
             fs_read_server,
+            git_read_server,
             question_server,
             phase: Exploring(running),
         } = self;
@@ -7195,6 +7265,7 @@ impl Exploration<Exploring> {
                     turn,
                     explore_server,
                     fs_read_server,
+                    git_read_server,
                     question_server,
                     phase: ExploredTerminal::Answered { completed, summary },
                 })
@@ -7212,6 +7283,7 @@ impl Exploration<Exploring> {
                 turn,
                 explore_server,
                 fs_read_server,
+                git_read_server,
                 question_server,
                 phase: Exploring(running),
             }),
