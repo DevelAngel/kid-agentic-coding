@@ -42,16 +42,42 @@
 //! even for the same directory; the runner keys them by an id it
 //! assigns, not by the directory.
 //!
-//! A `review_spec` entry request checks a change against the spec,
-//! read-only: the runner opens a delegated review session bound to the
-//! requested directory, the session's `review_summary` is its
+//! A `spec_review` entry request checks a change against the spec,
+//! read-only: the runner opens a delegated spec-review session bound to the
+//! requested directory, the session's `spec_review_summary` is its
 //! completion fact — the change fulfills the requirements the request
 //! carries, and its report travels back to the caller — and its
-//! `review_abort` the abort fact, carrying the deviations the review
-//! found; the caller receives them as the entry tool's error. Like
-//! the other keyed workflows, several reviews can be in flight at
-//! once, even for the same directory; the runner keys them by an id
-//! it assigns, not by the directory.
+//! `spec_review_abort` the abort fact, carrying the deviations the
+//! spec-review found; the caller receives them as the entry tool's
+//! error. Like the other keyed workflows, several spec-reviews can be
+//! in flight at once, even for the same directory; the runner keys
+//! them by an id it assigns, not by the directory.
+//!
+//! An `open_github_pr` entry request opens — or, when it names a pull
+//! request number, updates — a GitHub pull request for a change,
+//! read-only on the directory: the runner opens a delegated github-pr
+//! session bound to the requested directory, the session acts on
+//! GitHub via the `gh` tools, the session's `github_pr_summary` is its
+//! completion fact — the pull request's number and URL travel back to
+//! the caller — and its `github_pr_abort` the abort fact, carrying why
+//! the pull request could not be opened or updated; the caller
+//! receives it as the entry tool's error. Like the other keyed
+//! workflows, several github-prs can be in flight at once, even for
+//! the same directory; the runner keys them by an id it assigns, not
+//! by the directory.
+//!
+//! An `open_gitlab_mr` entry request opens — or, when it names a merge
+//! request number, updates — a GitLab merge request for a change,
+//! read-only on the directory: the runner opens a delegated gitlab-mr
+//! session bound to the requested directory, the session acts on
+//! GitLab via the `glab` tools, the session's `gitlab_mr_summary` is
+//! its completion fact — the merge request's number and URL travel
+//! back to the caller — and its `gitlab_mr_abort` the abort fact,
+//! carrying why the merge request could not be opened or updated; the
+//! caller receives it as the entry tool's error. Like the other keyed
+//! workflows, several gitlab-mrs can be in flight at once, even for
+//! the same directory; the runner keys them by an id it assigns, not
+//! by the directory.
 //!
 //! A `specify_task` entry request develops a task's shared
 //! understanding, read-only and interactive: the runner opens a
@@ -92,17 +118,19 @@ use agent_client_protocol::Error as AcpError;
 use commit_fix_open::{CommitFixRequest, CommitFixVerdict};
 use explore_open::{ExploreRequest as OpenExploreRequest, ExploreVerdict};
 use git_tools::ToolFinished;
+use github_pr_open::{GithubPrRequest as OpenGithubPrRequest, GithubPrVerdict};
+use gitlab_mr_open::{GitlabMrRequest as OpenGitlabMrRequest, GitlabMrVerdict};
 use implement_open::{ImplementRequest as OpenImplementRequest, ImplementVerdict};
 use paths::Directory;
-use review_open::{ReviewRequest as OpenReviewRequest, ReviewVerdict};
+use spec_review_open::{SpecReviewRequest as OpenSpecReviewRequest, SpecReviewVerdict};
 use specify_open::{SpecifyRequest as OpenSpecifyRequest, SpecifyVerdict};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{self, JoinError, JoinHandle};
 use tui::{RepoPath, TurnReport};
 use verify_open::{VerifyRequest as OpenVerifyRequest, VerifyVerdict};
 use workflow::{
-    CommitFix, Completed, Defined, Explore, Implement, Programming, Review, Running,
-    SessionContract, Specify, Started, Tool, ToolEvent, ToolResult, Verify, Workflow,
+    CommitFix, Completed, Defined, Explore, GithubPr, GitlabMr, Implement, Programming, Running,
+    SessionContract, SpecReview, Specify, Started, Tool, ToolEvent, ToolResult, Verify, Workflow,
     WorkflowCompletionReason, WorkflowName, WorkflowPromptProvider,
 };
 
@@ -131,8 +159,12 @@ pub struct Runner {
     implement_events: mpsc::Sender<implement_tools::ToolFinished>,
     /// The channel the lazily started verify-session tools report to.
     verify_events: mpsc::Sender<verify_tools::ToolFinished>,
-    /// The channel the lazily started review-session tools report to.
-    review_events: mpsc::Sender<review_tools::ToolFinished>,
+    /// The channel the lazily started spec-review-session tools report to.
+    spec_review_events: mpsc::Sender<spec_review_tools::ToolFinished>,
+    /// The channel the lazily started github-pr-session tools report to.
+    github_pr_events: mpsc::Sender<github_pr_tools::ToolFinished>,
+    /// The channel the lazily started gitlab-mr-session tools report to.
+    gitlab_mr_events: mpsc::Sender<gitlab_mr_tools::ToolFinished>,
     /// The channel the lazily started specify-session tools report to.
     specify_events: mpsc::Sender<specify_tools::ToolFinished>,
     /// The agent the commit-fix sessions run on: its own command and
@@ -147,9 +179,15 @@ pub struct Runner {
     /// The agent the verify sessions run on: its own command and
     /// model, distinct from the main session's.
     verify: AgentOptions,
-    /// The agent the review sessions run on: its own command and
+    /// The agent the spec-review sessions run on: its own command and
     /// model, distinct from the main session's.
-    review: AgentOptions,
+    spec_review: AgentOptions,
+    /// The agent the github-pr sessions run on: its own command and
+    /// model, distinct from the main session's.
+    github_pr: AgentOptions,
+    /// The agent the gitlab-mr sessions run on: its own command and
+    /// model, distinct from the main session's.
+    gitlab_mr: AgentOptions,
     /// The agent the specify sessions run on: its own command and
     /// model, distinct from the main session's.
     specify: AgentOptions,
@@ -174,13 +212,17 @@ impl Runner {
         explore_events: mpsc::Sender<explore_tools::ToolFinished>,
         implement_events: mpsc::Sender<implement_tools::ToolFinished>,
         verify_events: mpsc::Sender<verify_tools::ToolFinished>,
-        review_events: mpsc::Sender<review_tools::ToolFinished>,
+        spec_review_events: mpsc::Sender<spec_review_tools::ToolFinished>,
+        github_pr_events: mpsc::Sender<github_pr_tools::ToolFinished>,
+        gitlab_mr_events: mpsc::Sender<gitlab_mr_tools::ToolFinished>,
         specify_events: mpsc::Sender<specify_tools::ToolFinished>,
         commit_fix: AgentOptions,
         explore: AgentOptions,
         implement: AgentOptions,
         verify: AgentOptions,
-        review: AgentOptions,
+        spec_review: AgentOptions,
+        github_pr: AgentOptions,
+        gitlab_mr: AgentOptions,
         specify: AgentOptions,
     ) -> Self {
         Self {
@@ -191,13 +233,17 @@ impl Runner {
             explore_events,
             implement_events,
             verify_events,
-            review_events,
+            spec_review_events,
+            github_pr_events,
+            gitlab_mr_events,
             specify_events,
             commit_fix,
             explore,
             implement,
             verify,
-            review,
+            spec_review,
+            gitlab_mr,
+            github_pr,
             specify,
         }
     }
@@ -231,8 +277,12 @@ impl Runner {
             mut implement_tools,
             mut verify_entry,
             mut verify_tools,
-            mut review_entry,
-            mut review_tools,
+            mut spec_review_entry,
+            mut spec_review_tools,
+            mut github_pr_entry,
+            mut github_pr_tools,
+            mut gitlab_mr_entry,
+            mut gitlab_mr_tools,
             mut specify_entry,
             mut specify_tools,
             mut entry_calls,
@@ -249,19 +299,20 @@ impl Runner {
             explore_events,
             implement_events,
             verify_events,
-            review_events,
+            spec_review_events,
+            github_pr_events,
+            gitlab_mr_events,
             specify_events,
             commit_fix,
             explore,
             implement,
             verify,
-            review,
+            spec_review,
+            github_pr,
+            gitlab_mr,
             specify,
         } = self;
         // The main session's system prompt, prepended to the first
-        // prompt when the agent lacks the `systemPrompt` capability:
-        // the contract reaches the agent one way or the other, and the
-        // TUI shows it as the system prompt either way.
         let system_prompt = client
             .supports_system_prompt()
             .then(|| workflow.system_prompt());
@@ -280,9 +331,15 @@ impl Runner {
             running_verifies: HashMap::new(),
             finished_verifies: HashMap::new(),
             verify_sessions: HashMap::new(),
-            running_reviews: HashMap::new(),
-            finished_reviews: HashMap::new(),
-            review_sessions: HashMap::new(),
+            running_spec_reviews: HashMap::new(),
+            finished_spec_reviews: HashMap::new(),
+            spec_review_sessions: HashMap::new(),
+            running_gitlab_mrs: HashMap::new(),
+            finished_gitlab_mrs: HashMap::new(),
+            gitlab_mr_sessions: HashMap::new(),
+            running_github_prs: HashMap::new(),
+            finished_github_prs: HashMap::new(),
+            github_pr_sessions: HashMap::new(),
             running_specifies: HashMap::new(),
             finished_specifies: HashMap::new(),
             specify_sessions: HashMap::new(),
@@ -292,7 +349,9 @@ impl Runner {
             next_exploration_id: 0,
             next_implementation_id: 0,
             next_verification_id: 0,
-            next_review_id: 0,
+            next_spec_review_id: 0,
+            next_github_pr_id: 0,
+            next_gitlab_mr_id: 0,
             next_specification_id: 0,
         };
         // The drive lives outside the state, as a loop-local binding:
@@ -338,9 +397,19 @@ impl Runner {
                     cancels.push((Cancel::Verify(verification.id), cancelled));
                 }
             }
-            for review in state.running_reviews.values_mut() {
+            for review in state.running_spec_reviews.values_mut() {
                 if let Some(cancelled) = &mut review.cancelled {
-                    cancels.push((Cancel::Review(review.id), cancelled));
+                    cancels.push((Cancel::SpecReview(review.id), cancelled));
+                }
+            }
+            for github_pr in state.running_github_prs.values_mut() {
+                if let Some(cancelled) = &mut github_pr.cancelled {
+                    cancels.push((Cancel::GithubPr(github_pr.id), cancelled));
+                }
+            }
+            for gitlab_mr in state.running_gitlab_mrs.values_mut() {
+                if let Some(cancelled) = &mut gitlab_mr.cancelled {
+                    cancels.push((Cancel::GitlabMr(gitlab_mr.id), cancelled));
                 }
             }
             for specification in state.running_specifies.values_mut() {
@@ -360,8 +429,12 @@ impl Runner {
                 finished = implement_tools.recv() => Control::ImplementTool(finished),
                 request = verify_entry.recv() => Control::VerifyEntry(request),
                 finished = verify_tools.recv() => Control::VerifyTool(finished),
-                request = review_entry.recv() => Control::ReviewEntry(request),
-                finished = review_tools.recv() => Control::ReviewTool(finished),
+                request = spec_review_entry.recv() => Control::SpecReviewEntry(request),
+                finished = spec_review_tools.recv() => Control::SpecReviewTool(finished),
+                request = github_pr_entry.recv() => Control::GithubPrEntry(request),
+                finished = github_pr_tools.recv() => Control::GithubPrTool(finished),
+                request = gitlab_mr_entry.recv() => Control::GitlabMrEntry(request),
+                finished = gitlab_mr_tools.recv() => Control::GitlabMrTool(finished),
                 request = specify_entry.recv() => Control::SpecifyEntry(request),
                 finished = specify_tools.recv() => Control::SpecifyTool(finished),
                 call = entry_calls.recv() => Control::EntryCall(call),
@@ -387,8 +460,12 @@ impl Runner {
                         let _ = implement_session.cancel().await;
                     } else if let Some(verify_session) = verify_session(&state, &id) {
                         let _ = verify_session.cancel().await;
-                    } else if let Some(review_session) = review_session(&state, &id) {
-                        let _ = review_session.cancel().await;
+                    } else if let Some(spec_review_session) = spec_review_session(&state, &id) {
+                        let _ = spec_review_session.cancel().await;
+                    } else if let Some(github_pr_session) = github_pr_session(&state, &id) {
+                        let _ = github_pr_session.cancel().await;
+                    } else if let Some(gitlab_mr_session) = gitlab_mr_session(&state, &id) {
+                        let _ = gitlab_mr_session.cancel().await;
                     } else if let Some(specify_session) = specify_session(&state, &id) {
                         let _ = specify_session.cancel().await;
                     }
@@ -786,7 +863,7 @@ impl Runner {
                         }
                     }
                 }
-                Control::ReviewEntry(Some(request)) => {
+                Control::SpecReviewEntry(Some(request)) => {
                     let presentation = Presentation {
                         reports: &reports,
                         view: &view,
@@ -795,13 +872,13 @@ impl Runner {
                     };
                     if request.continuation {
                         // The continuation tool: the oldest stopped
-                        // review — its blocking entry call died on a
+                        // spec-review — its blocking entry call died on a
                         // client without the tasks capability —
                         // continues with a bare prompt, and the call
                         // stays pending for its verdict.
                         let fingerprint = request.input();
                         let resumed = if let Drive::Running(_) = &drive {
-                            resume_review(&mut state, &cwd, None, None, request, &presentation)
+                            resume_spec_review(&mut state, &cwd, None, None, request, &presentation)
                                 .await
                         } else {
                             Err(request)
@@ -809,29 +886,29 @@ impl Runner {
                         match resumed {
                             Ok(id) => {
                                 state.bind_entry_call(
-                                    &Tool::new(review_open::REVIEW_CONTINUE_TOOL),
+                                    &Tool::new(spec_review_open::SPEC_REVIEW_CONTINUE_TOOL),
                                     &fingerprint,
-                                    Cancel::Review(id),
+                                    Cancel::SpecReview(id),
                                 );
                             }
                             Err(request) => {
-                                let _ = request.verdict.send(ReviewVerdict::Rejected {
-                                    reason: "no stopped review workflow to continue; a \
+                                let _ = request.verdict.send(SpecReviewVerdict::Rejected {
+                                    reason: "no stopped spec-review workflow to continue; a \
                                          workflow stops when its blocking entry call was \
-                                         given up on — start one with `review_spec`"
+                                         given up on — start one with `spec_review`"
                                         .to_owned(),
                                 });
                             }
                         }
                     } else {
                         let fingerprint = request.input();
-                        // A stopped review in the directory — its
+                        // A stopped spec-review in the directory — its
                         // blocking entry call died on a client without
                         // the tasks capability — resumes over this
                         // call, and the call stays pending for its
-                        // verdict. A fresh review opens otherwise.
+                        // verdict. A fresh spec-review opens otherwise.
                         let resumed = if let Drive::Running(_) = &drive
-                            && let Ok(entry) = workflow::ReviewRequest::new(
+                            && let Ok(entry) = workflow::SpecReviewRequest::new(
                                 &request.directory,
                                 &request.spec,
                                 &request.what,
@@ -839,7 +916,7 @@ impl Runner {
                             && let Ok(directory) =
                                 Directory::new(cwd.as_path().join(&request.directory))
                         {
-                            resume_review(
+                            resume_spec_review(
                                 &mut state,
                                 &cwd,
                                 Some(&directory),
@@ -854,29 +931,229 @@ impl Runner {
                         match resumed {
                             Ok(id) => {
                                 state.bind_entry_call(
-                                    &Tool::new(review_open::REVIEW_TOOL),
+                                    &Tool::new(spec_review_open::SPEC_REVIEW_ENTRY_TOOL),
                                     &fingerprint,
-                                    Cancel::Review(id),
+                                    Cancel::SpecReview(id),
                                 );
                             }
                             Err(request) => {
-                                if let Some(review) = open_review(
+                                if let Some(review) = open_spec_review(
                                     &cwd,
-                                    &review,
+                                    &spec_review,
                                     &drive,
-                                    &mut state.next_review_id,
-                                    &review_events,
+                                    &mut state.next_spec_review_id,
+                                    &spec_review_events,
                                     &presentation,
                                     request,
                                 )
                                 .await
                                 {
                                     state.bind_entry_call(
-                                        &Tool::new(review_open::REVIEW_TOOL),
+                                        &Tool::new(spec_review_open::SPEC_REVIEW_ENTRY_TOOL),
                                         &review.entry,
-                                        Cancel::Review(review.id),
+                                        Cancel::SpecReview(review.id),
                                     );
-                                    state.hold_review_running(review);
+                                    state.hold_spec_review_running(review);
+                                }
+                            }
+                        }
+                    }
+                }
+                Control::GithubPrEntry(Some(request)) => {
+                    let presentation = Presentation {
+                        reports: &reports,
+                        view: &view,
+                        tool_facts: &tool_facts,
+                        turns: &turns_tx,
+                    };
+                    if request.continuation {
+                        // The continuation tool: the oldest stopped
+                        // github-pr — its blocking entry call died on a
+                        // client without the tasks capability —
+                        // continues with a bare prompt, and the call
+                        // stays pending for its verdict.
+                        let fingerprint = request.input();
+                        let resumed = if let Drive::Running(_) = &drive {
+                            resume_github_pr(&mut state, &cwd, None, None, request, &presentation)
+                                .await
+                        } else {
+                            Err(request)
+                        };
+                        match resumed {
+                            Ok(id) => {
+                                state.bind_entry_call(
+                                    &Tool::new(github_pr_open::GITHUB_PR_CONTINUE_TOOL),
+                                    &fingerprint,
+                                    Cancel::GithubPr(id),
+                                );
+                            }
+                            Err(request) => {
+                                let _ = request.verdict.send(GithubPrVerdict::Rejected {
+                                    reason: "no stopped github-pr workflow to continue; a \
+                                         workflow stops when its blocking entry call was \
+                                         given up on — start one with `open_github_pr`"
+                                        .to_owned(),
+                                });
+                            }
+                        }
+                    } else {
+                        let fingerprint = request.input();
+                        // A stopped github-pr in the directory — its
+                        // blocking entry call died on a client without
+                        // the tasks capability — resumes over this
+                        // call, and the call stays pending for its
+                        // verdict. A fresh github-pr opens otherwise.
+                        let resumed = if let Drive::Running(_) = &drive
+                            && let Ok(entry) = workflow::GithubPrRequest::new(
+                                &request.directory,
+                                &request.tldr,
+                                &request.why,
+                                &request.what,
+                                &request.tests,
+                                &request.breaking_changes,
+                                request.number,
+                            )
+                            && let Ok(directory) =
+                                Directory::new(cwd.as_path().join(&request.directory))
+                        {
+                            resume_github_pr(
+                                &mut state,
+                                &cwd,
+                                Some(&directory),
+                                Some(&entry),
+                                request,
+                                &presentation,
+                            )
+                            .await
+                        } else {
+                            Err(request)
+                        };
+                        match resumed {
+                            Ok(id) => {
+                                state.bind_entry_call(
+                                    &Tool::new(github_pr_open::GITHUB_PR_ENTRY_TOOL),
+                                    &fingerprint,
+                                    Cancel::GithubPr(id),
+                                );
+                            }
+                            Err(request) => {
+                                if let Some(github_pr) = open_github_pr(
+                                    &cwd,
+                                    &github_pr,
+                                    &drive,
+                                    &mut state.next_github_pr_id,
+                                    &github_pr_events,
+                                    &presentation,
+                                    request,
+                                )
+                                .await
+                                {
+                                    state.bind_entry_call(
+                                        &Tool::new(github_pr_open::GITHUB_PR_ENTRY_TOOL),
+                                        &github_pr.entry,
+                                        Cancel::GithubPr(github_pr.id),
+                                    );
+                                    state.hold_github_pr_running(github_pr);
+                                }
+                            }
+                        }
+                    }
+                }
+                Control::GitlabMrEntry(Some(request)) => {
+                    let presentation = Presentation {
+                        reports: &reports,
+                        view: &view,
+                        tool_facts: &tool_facts,
+                        turns: &turns_tx,
+                    };
+                    if request.continuation {
+                        // The continuation tool: the oldest stopped
+                        // gitlab-mr — its blocking entry call died on a
+                        // client without the tasks capability —
+                        // continues with a bare prompt, and the call
+                        // stays pending for its verdict.
+                        let fingerprint = request.input();
+                        let resumed = if let Drive::Running(_) = &drive {
+                            resume_gitlab_mr(&mut state, &cwd, None, None, request, &presentation)
+                                .await
+                        } else {
+                            Err(Box::new(request))
+                        };
+                        match resumed {
+                            Ok(id) => {
+                                state.bind_entry_call(
+                                    &Tool::new(gitlab_mr_open::GITLAB_MR_CONTINUE_TOOL),
+                                    &fingerprint,
+                                    Cancel::GitlabMr(id),
+                                );
+                            }
+                            Err(request) => {
+                                let _ = request.verdict.send(GitlabMrVerdict::Rejected {
+                                    reason: "no stopped gitlab-mr workflow to continue; a \
+                                         workflow stops when its blocking entry call was \
+                                         given up on — start one with `open_gitlab_mr`"
+                                        .to_owned(),
+                                });
+                            }
+                        }
+                    } else {
+                        let fingerprint = request.input();
+                        // A stopped gitlab-mr in the directory — its
+                        // blocking entry call died on a client without
+                        // the tasks capability — resumes over this
+                        // call, and the call stays pending for its
+                        // verdict. A fresh gitlab-mr opens otherwise.
+                        let resumed = if let Drive::Running(_) = &drive
+                            && let Ok(entry) = workflow::GitlabMrRequest::new(
+                                &request.directory,
+                                &request.tldr,
+                                &request.why,
+                                &request.what,
+                                &request.tests,
+                                &request.breaking_changes,
+                                request.number,
+                            )
+                            && let Ok(directory) =
+                                Directory::new(cwd.as_path().join(&request.directory))
+                        {
+                            resume_gitlab_mr(
+                                &mut state,
+                                &cwd,
+                                Some(&directory),
+                                Some(&entry),
+                                request,
+                                &presentation,
+                            )
+                            .await
+                        } else {
+                            Err(Box::new(request))
+                        };
+                        match resumed {
+                            Ok(id) => {
+                                state.bind_entry_call(
+                                    &Tool::new(gitlab_mr_open::GITLAB_MR_ENTRY_TOOL),
+                                    &fingerprint,
+                                    Cancel::GitlabMr(id),
+                                );
+                            }
+                            Err(request) => {
+                                if let Some(gitlab_mr) = open_gitlab_mr(
+                                    &cwd,
+                                    &gitlab_mr,
+                                    &drive,
+                                    &mut state.next_gitlab_mr_id,
+                                    &gitlab_mr_events,
+                                    &presentation,
+                                    *request,
+                                )
+                                .await
+                                {
+                                    state.bind_entry_call(
+                                        &Tool::new(gitlab_mr_open::GITLAB_MR_ENTRY_TOOL),
+                                        &gitlab_mr.entry,
+                                        Cancel::GitlabMr(gitlab_mr.id),
+                                    );
+                                    state.hold_gitlab_mr_running(gitlab_mr);
                                 }
                             }
                         }
@@ -996,8 +1273,12 @@ impl Runner {
                 | Control::ImplementTool(None)
                 | Control::VerifyEntry(None)
                 | Control::VerifyTool(None)
-                | Control::ReviewEntry(None)
-                | Control::ReviewTool(None)
+                | Control::SpecReviewEntry(None)
+                | Control::SpecReviewTool(None)
+                | Control::GithubPrEntry(None)
+                | Control::GithubPrTool(None)
+                | Control::GitlabMrEntry(None)
+                | Control::GitlabMrTool(None)
                 | Control::SpecifyEntry(None)
                 | Control::SpecifyTool(None)
                 | Control::EntryCall(None)
@@ -1017,8 +1298,14 @@ impl Runner {
                 Control::VerifyTool(Some(finished)) => {
                     apply_verify_fact(&mut state, &finished);
                 }
-                Control::ReviewTool(Some(finished)) => {
-                    apply_review_fact(&mut state, &finished);
+                Control::SpecReviewTool(Some(finished)) => {
+                    apply_spec_review_fact(&mut state, &finished);
+                }
+                Control::GithubPrTool(Some(finished)) => {
+                    apply_github_pr_fact(&mut state, &finished);
+                }
+                Control::GitlabMrTool(Some(finished)) => {
+                    apply_gitlab_mr_fact(&mut state, &finished);
                 }
                 Control::SpecifyTool(Some(finished)) => {
                     apply_specify_fact(&mut state, &finished);
@@ -1063,7 +1350,9 @@ impl Runner {
                             && state.explores_settled()
                             && state.implements_settled()
                             && state.verifies_settled()
-                            && state.reviews_settled()
+                            && state.spec_reviews_settled()
+                            && state.github_prs_settled()
+                            && state.gitlab_mrs_settled()
                             && state.specifies_settled()
                         {
                             let text = completion_text.expect("the workflow just completed");
@@ -1539,18 +1828,18 @@ impl Runner {
                                 ));
                             }
                         }
-                    } else if let Some(review_id) = state.review_sessions.get(&id).copied() {
-                        // The review's last tool results may still be in
+                    } else if let Some(review_id) = state.spec_review_sessions.get(&id).copied() {
+                        // The spec-review's last tool results may still be in
                         // flight; drain them before settling, so a final
                         // successful report completes the workflow. The
-                        // other reviews' facts are observed as they
+                        // other spec-reviews' facts are observed as they
                         // arrive.
-                        while let Ok(finished) = review_tools.try_recv() {
-                            apply_review_fact(&mut state, &finished);
+                        while let Ok(finished) = spec_review_tools.try_recv() {
+                            apply_spec_review_fact(&mut state, &finished);
                         }
                         let outcome = settle(joined);
                         // Report the turn's end before any teardown: the
-                        // viewer releases the review tab right away,
+                        // viewer releases the spec-review tab right away,
                         // whatever happens next.
                         if reports
                             .send(TurnReport::Finished {
@@ -1562,15 +1851,15 @@ impl Runner {
                         {
                             break 'run;
                         }
-                        // The review is either terminal — its workflow
+                        // The spec-review is either terminal — its workflow
                         // reached a finite state, in the finished map —
                         // or still running, awaiting intervention.
-                        if let Some(mut review) = state.take_review_finished(&review_id) {
+                        if let Some(mut review) = state.take_spec_review_finished(&review_id) {
                             // The workflow reached its finite state. The
                             // turn has ended, so the runner's handle is
                             // now the last one: close the session, then
                             // delete it best-effort.
-                            shutdown_review(&review).await;
+                            shutdown_spec_review(&review).await;
                             review.answer();
                             // The session is closed; the viewer strikes
                             // the tab through and stops prompting it.
@@ -1583,8 +1872,8 @@ impl Runner {
                             {
                                 break 'run;
                             }
-                            // A prompt that arrived while a review ran
-                            // goes out now; the review session is
+                            // A prompt that arrived while a spec-review ran
+                            // goes out now; the spec-review session is
                             // closed, unless the workflow has completed.
                             if let Ok((_, prompt)) = pending_rx.try_recv() {
                                 let (updated, notice) =
@@ -1595,15 +1884,16 @@ impl Runner {
                                     break 'run;
                                 }
                             }
-                        } else if let Some(review) = state.running_reviews.get_mut(&review_id) {
+                        } else if let Some(review) = state.running_spec_reviews.get_mut(&review_id)
+                        {
                             // The turn ended without the completion tool:
                             // cancelled, refused, or out of limits. That
                             // is an intervention point, not the workflow's
-                            // end: the review session stays alive, and
+                            // end: the spec-review session stays alive, and
                             // the next prompt typed into its tab
                             // continues it.
                             tracing::info!(
-                                "review turn ended without completion; awaiting intervention"
+                                "spec-review turn ended without completion; awaiting intervention"
                             );
                             review.turn = None;
                             // The stop's interruption ended: a workflow
@@ -1621,16 +1911,226 @@ impl Runner {
                                 // the empty object: the session's
                                 // history holds the task, so the
                                 // continuation prompts bare.
-                                let text = match serde_json::from_value::<workflow::ReviewRequest>(
+                                let text = match serde_json::from_value::<workflow::SpecReviewRequest>(
                                     review.entry.clone(),
                                 ) {
-                                    Ok(entry) => Workflow::<Review, Running>::resume_prompt(&entry)
-                                        .into_inner(),
+                                    Ok(entry) => {
+                                        Workflow::<SpecReview, Running>::resume_prompt(&entry)
+                                            .into_inner()
+                                    }
                                     Err(_) => workflow::continuation_prompt().into_inner(),
                                 };
                                 review.resume_owed = false;
                                 review.turn = Some(spawn_turn(
                                     &review.session,
+                                    Prompt(text),
+                                    id.clone(),
+                                    &turns_tx,
+                                ));
+                            }
+                        }
+                    } else if let Some(github_pr_id) = state.github_pr_sessions.get(&id).copied() {
+                        // The github-pr's last tool results may still
+                        // be in flight; drain them before settling, so
+                        // a final successful report completes the
+                        // workflow. The other github-prs' facts are
+                        // observed as they arrive.
+                        while let Ok(finished) = github_pr_tools.try_recv() {
+                            apply_github_pr_fact(&mut state, &finished);
+                        }
+                        let outcome = settle(joined);
+                        // Report the turn's end before any teardown: the
+                        // viewer releases the github-pr tab right away,
+                        // whatever happens next.
+                        if reports
+                            .send(TurnReport::Finished {
+                                session: id.clone(),
+                                result: outcome,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break 'run;
+                        }
+                        // The github-pr is either terminal — its
+                        // workflow reached a finite state, in the
+                        // finished map — or still running, awaiting
+                        // intervention.
+                        if let Some(mut github_pr) = state.take_github_pr_finished(&github_pr_id) {
+                            // The workflow reached its finite state. The
+                            // turn has ended, so the runner's handle is
+                            // now the last one: close the session, then
+                            // delete it best-effort.
+                            shutdown_github_pr(&github_pr).await;
+                            github_pr.answer();
+                            // The session is closed; the viewer strikes
+                            // the tab through and stops prompting it.
+                            if reports
+                                .send(TurnReport::Closed {
+                                    session: id.clone(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break 'run;
+                            }
+                            // A prompt that arrived while a github-pr
+                            // ran goes out now; the github-pr session
+                            // is closed, unless the workflow has
+                            // completed.
+                            if let Ok((_, prompt)) = pending_rx.try_recv() {
+                                let (updated, notice) =
+                                    start_main_turn(&mut state, drive, &session, prompt, &turns_tx);
+                                drive = updated;
+                                if let Some(text) = notice {
+                                    let _ = reports.send(TurnReport::Ended(text)).await;
+                                    break 'run;
+                                }
+                            }
+                        } else if let Some(github_pr) =
+                            state.running_github_prs.get_mut(&github_pr_id)
+                        {
+                            // The turn ended without the completion tool:
+                            // cancelled, refused, or out of limits. That
+                            // is an intervention point, not the workflow's
+                            // end: the github-pr session stays alive, and
+                            // the next prompt typed into its tab
+                            // continues it.
+                            tracing::info!(
+                                "github-pr turn ended without completion; awaiting intervention"
+                            );
+                            github_pr.turn = None;
+                            // The stop's interruption ended: a workflow
+                            // that stopped for its dead blocking entry
+                            // call owes its continuation — and when the
+                            // entry call that resumes it re-attached
+                            // while the interruption was still settling,
+                            // it is waiting now: the session is prompted
+                            // to continue. Without a re-attached call the
+                            // workflow stays parked for the next entry
+                            // call, which prompts the continuation
+                            // itself.
+                            if github_pr.resume_owed && github_pr.verdict.is_some() {
+                                // A continuation call's fingerprint is
+                                // the empty object: the session's
+                                // history holds the task, so the
+                                // continuation prompts bare.
+                                let text = match serde_json::from_value::<workflow::GithubPrRequest>(
+                                    github_pr.entry.clone(),
+                                ) {
+                                    Ok(entry) => {
+                                        Workflow::<GithubPr, Running>::resume_prompt(&entry)
+                                            .into_inner()
+                                    }
+                                    Err(_) => workflow::continuation_prompt().into_inner(),
+                                };
+                                github_pr.resume_owed = false;
+                                github_pr.turn = Some(spawn_turn(
+                                    &github_pr.session,
+                                    Prompt(text),
+                                    id.clone(),
+                                    &turns_tx,
+                                ));
+                            }
+                        }
+                    } else if let Some(gitlab_mr_id) = state.gitlab_mr_sessions.get(&id).copied() {
+                        // The gitlab-mr's last tool results may still
+                        // be in flight; drain them before settling, so
+                        // a final successful report completes the
+                        // workflow. The other gitlab-mrs' facts are
+                        // observed as they arrive.
+                        while let Ok(finished) = gitlab_mr_tools.try_recv() {
+                            apply_gitlab_mr_fact(&mut state, &finished);
+                        }
+                        let outcome = settle(joined);
+                        // Report the turn's end before any teardown: the
+                        // viewer releases the gitlab-mr tab right away,
+                        // whatever happens next.
+                        if reports
+                            .send(TurnReport::Finished {
+                                session: id.clone(),
+                                result: outcome,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break 'run;
+                        }
+                        // The gitlab-mr is either terminal — its
+                        // workflow reached a finite state, in the
+                        // finished map — or still running, awaiting
+                        // intervention.
+                        if let Some(mut gitlab_mr) = state.take_gitlab_mr_finished(&gitlab_mr_id) {
+                            // The workflow reached its finite state. The
+                            // turn has ended, so the runner's handle is
+                            // now the last one: close the session, then
+                            // delete it best-effort.
+                            shutdown_gitlab_mr(&gitlab_mr).await;
+                            gitlab_mr.answer();
+                            // The session is closed; the viewer strikes
+                            // the tab through and stops prompting it.
+                            if reports
+                                .send(TurnReport::Closed {
+                                    session: id.clone(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break 'run;
+                            }
+                            // A prompt that arrived while a gitlab-mr
+                            // ran goes out now; the gitlab-mr session
+                            // is closed, unless the workflow has
+                            // completed.
+                            if let Ok((_, prompt)) = pending_rx.try_recv() {
+                                let (updated, notice) =
+                                    start_main_turn(&mut state, drive, &session, prompt, &turns_tx);
+                                drive = updated;
+                                if let Some(text) = notice {
+                                    let _ = reports.send(TurnReport::Ended(text)).await;
+                                    break 'run;
+                                }
+                            }
+                        } else if let Some(gitlab_mr) =
+                            state.running_gitlab_mrs.get_mut(&gitlab_mr_id)
+                        {
+                            // The turn ended without the completion tool:
+                            // cancelled, refused, or out of limits. That
+                            // is an intervention point, not the workflow's
+                            // end: the gitlab-mr session stays alive, and
+                            // the next prompt typed into its tab
+                            // continues it.
+                            tracing::info!(
+                                "gitlab-mr turn ended without completion; awaiting intervention"
+                            );
+                            gitlab_mr.turn = None;
+                            // The stop's interruption ended: a workflow
+                            // that stopped for its dead blocking entry
+                            // call owes its continuation — and when the
+                            // entry call that resumes it re-attached
+                            // while the interruption was still settling,
+                            // it is waiting now: the session is prompted
+                            // to continue. Without a re-attached call the
+                            // workflow stays parked for the next entry
+                            // call, which prompts the continuation
+                            // itself.
+                            if gitlab_mr.resume_owed && gitlab_mr.verdict.is_some() {
+                                // A continuation call's fingerprint is
+                                // the empty object: the session's
+                                // history holds the task, so the
+                                // continuation prompts bare.
+                                let text = match serde_json::from_value::<workflow::GitlabMrRequest>(
+                                    gitlab_mr.entry.clone(),
+                                ) {
+                                    Ok(entry) => {
+                                        Workflow::<GitlabMr, Running>::resume_prompt(&entry)
+                                            .into_inner()
+                                    }
+                                    Err(_) => workflow::continuation_prompt().into_inner(),
+                                };
+                                gitlab_mr.resume_owed = false;
+                                gitlab_mr.turn = Some(spawn_turn(
+                                    &gitlab_mr.session,
                                     Prompt(text),
                                     id.clone(),
                                     &turns_tx,
@@ -1776,7 +2276,17 @@ impl Runner {
                         continue 'run;
                     }
                     if let Some(id) = &target
-                        && park_review_turn(&mut state, id, &prompt, &turns_tx)
+                        && park_spec_review_turn(&mut state, id, &prompt, &turns_tx)
+                    {
+                        continue 'run;
+                    }
+                    if let Some(id) = &target
+                        && park_github_pr_turn(&mut state, id, &prompt, &turns_tx)
+                    {
+                        continue 'run;
+                    }
+                    if let Some(id) = &target
+                        && park_gitlab_mr_turn(&mut state, id, &prompt, &turns_tx)
                     {
                         continue 'run;
                     }
@@ -3425,90 +3935,94 @@ async fn resume_verify(
     Ok(id)
 }
 
-/// Opens a review session for `request`, returning it on success.
+/// Opens a spec-review session for `request`, returning it on success.
 ///
-/// The agent's directory decides where the review runs: a relative
+/// The agent's directory decides where the spec-review runs: a relative
 /// path resolves against `cwd`. The directory need not be a Git
-/// repository, and several reviews can run at once, even for the same
-/// directory — each carries the unique `id` the runner assigned, by
+/// repository, and several spec-reviews can run at once, even for the
+/// same — each carries the unique `id` the runner assigned, by
 /// which its tools' facts are routed. On failure the verdict is
 /// `Ignored` (the drive is not running) or `Rejected` (the request is
 /// invalid, the directory is not usable, or the session failed), and
 /// `None` is returned so the main conversation can continue.
 ///
-/// The presentation ends a review session reports to and streams
-/// through: the review's turn reports, and the fanout targets its
+/// The presentation ends a spec-review session reports to and streams
+/// through: the spec-review's turn reports, and the fanout targets its
 /// events reuse.
-async fn open_review(
+async fn open_spec_review(
     cwd: &Directory,
     review: &AgentOptions,
     drive: &Drive<Programming>,
-    next_review_id: &mut u64,
-    review_events: &mpsc::Sender<review_tools::ToolFinished>,
+    next_spec_review_id: &mut u64,
+    spec_review_events: &mpsc::Sender<spec_review_tools::ToolFinished>,
     presentation: &Presentation<'_>,
-    request: OpenReviewRequest,
-) -> Option<SpecReview<Reviewing>> {
+    request: OpenSpecReviewRequest,
+) -> Option<SpecReviewRun<Reviewing>> {
     let running = match drive {
         Drive::Running(running) => running,
         _ => {
-            let _ = request.verdict.send(ReviewVerdict::Ignored {
+            let _ = request.verdict.send(SpecReviewVerdict::Ignored {
                 reason: "the programming workflow is not running".to_owned(),
             });
             return None;
         }
     };
-    let entry = match workflow::ReviewRequest::new(&request.directory, &request.spec, &request.what)
-    {
-        Ok(entry) => entry,
-        Err(error) => {
-            let _ = request.verdict.send(ReviewVerdict::Rejected {
-                reason: format!("the review request was invalid: {error}"),
-            });
-            return None;
-        }
-    };
+    let entry =
+        match workflow::SpecReviewRequest::new(&request.directory, &request.spec, &request.what) {
+            Ok(entry) => entry,
+            Err(error) => {
+                let _ = request.verdict.send(SpecReviewVerdict::Rejected {
+                    reason: format!("the spec-review request was invalid: {error}"),
+                });
+                return None;
+            }
+        };
     let directory = match Directory::new(cwd.as_path().join(&request.directory)) {
         Ok(directory) => directory,
         Err(error) => {
-            let _ = request.verdict.send(ReviewVerdict::Rejected {
+            let _ = request.verdict.send(SpecReviewVerdict::Rejected {
                 reason: format!(
-                    "the review directory `{}` is not a usable directory: {error}",
+                    "the spec-review directory `{}` is not a usable directory: {error}",
                     request.directory
                 ),
             });
             return None;
         }
     };
-    // The review's unique id: two reviews in the same directory can be
-    // in flight, so the directory alone cannot route their tools'
-    // facts.
-    let review_id = *next_review_id;
+    // The spec-review's unique id: two spec-reviews in the same
+    // directory can be in flight, so the directory alone cannot route
+    // their tools' facts.
+    let review_id = *next_spec_review_id;
     // The id space is the session's lifetime: the ids wrap long after
     // any session has ended.
-    *next_review_id = next_review_id.wrapping_add(1);
-    let call = Review::entry_call(&entry);
-    let started = match running.enter_review(&call) {
+    *next_spec_review_id = next_spec_review_id.wrapping_add(1);
+    let call = SpecReview::entry_call(&entry);
+    let started = match running.enter_spec_review(&call) {
         Ok(started) => started,
         Err(error) => {
-            let _ = request.verdict.send(ReviewVerdict::Rejected {
-                reason: format!("the review request was rejected: {error:?}"),
+            let _ = request.verdict.send(SpecReviewVerdict::Rejected {
+                reason: format!("the spec-review request was rejected: {error:?}"),
             });
             return None;
         }
     };
-    // The review session's tools server starts now, bound to the
-    // chosen directory, and is dropped when the review ends.
+    // The spec-review session's tools server starts now, bound to the
+    // chosen directory, and is dropped when the spec-review ends.
     let review_server =
-        match review_tools::serve(review_events.clone(), review_id, directory.clone()).await {
+        match spec_review_tools::serve(spec_review_events.clone(), review_id, directory.clone())
+            .await
+        {
             Ok(server) => server,
             Err(error) => {
-                let _ = request.verdict.send(ReviewVerdict::Rejected {
-                    reason: format!("the review session's tools could not be started: {error}"),
+                let _ = request.verdict.send(SpecReviewVerdict::Rejected {
+                    reason: format!(
+                        "the spec-review session's tools could not be started: {error}"
+                    ),
                 });
                 return None;
             }
         };
-    // The review session's file-read tools start now, bound to the
+    // The spec-review session's file-read tools start now, bound to the
     // chosen directory: reading is nothing to approve.
     let fs_workspace = match fs_tools::Workspace::new(
         directory.clone(),
@@ -3516,9 +4030,9 @@ async fn open_review(
     ) {
         Ok(workspace) => workspace,
         Err(error) => {
-            let _ = request.verdict.send(ReviewVerdict::Rejected {
+            let _ = request.verdict.send(SpecReviewVerdict::Rejected {
                 reason: format!(
-                    "the review session's file tools could not be bound to the directory: {error}"
+                    "the spec-review session's file tools could not be bound to the directory: {error}"
                 ),
             });
             return None;
@@ -3527,31 +4041,37 @@ async fn open_review(
     let fs_read_server = match fs_tools::read::serve(fs_workspace).await {
         Ok(server) => server,
         Err(error) => {
-            let _ = request.verdict.send(ReviewVerdict::Rejected {
-                reason: format!("the review session's file tools could not be started: {error}"),
+            let _ = request.verdict.send(SpecReviewVerdict::Rejected {
+                reason: format!(
+                    "the spec-review session's file tools could not be started: {error}"
+                ),
             });
             return None;
         }
     };
     // The spec check reads and judges; it builds and runs nothing,
-    // so no rust tools attach here — the review stays purely read-only.
-    // The review session's question tool starts with it: the agent can
+    // so no rust tools attach here — the spec-review stays purely
+    // read-only.
+    // The spec-review session's question tool starts with it: the agent can
     // ask the user questions whatever workflow runs.
     let question = match QuestionTools::start().await {
         Ok(question) => question,
         Err(error) => {
-            let _ = request.verdict.send(ReviewVerdict::Rejected {
-                reason: format!("the review session's question tool could not be started: {error}"),
+            let _ = request.verdict.send(SpecReviewVerdict::Rejected {
+                reason: format!(
+                    "the spec-review session's question tool could not be started: {error}"
+                ),
             });
             return None;
         }
     };
-    // The review runs in its own agent process: OpenCode registers
+    // The spec-review runs in its own agent process: OpenCode registers
     // the MCP servers of a session for the whole instance, so a session
     // on the main process would also see the entry tools — and the
-    // review agent might call one instead of reviewing. The process
-    // comes from the review workflow's own agent options, so the
-    // review can run on a different binary than the main conversation.
+    // spec-review agent might call one instead of reviewing. The process
+    // comes from the spec-review workflow's own agent options, so the
+    // spec-review can run on a different binary than the main
+    // conversation.
     let (review_event_tx, review_event_rx) = mpsc::channel(32);
     spawn_event_fanout(
         review_event_rx,
@@ -3566,14 +4086,16 @@ async fn open_review(
         {
             Ok(client) => client,
             Err(error) => {
-                let _ = request.verdict.send(ReviewVerdict::Rejected {
-                    reason: format!("the review session's agent could not be started: {error}"),
+                let _ = request.verdict.send(SpecReviewVerdict::Rejected {
+                    reason: format!(
+                        "the spec-review session's agent could not be started: {error}"
+                    ),
                 });
                 return None;
             }
         },
     );
-    // The review session opens with the workflow's contract as its
+    // The spec-review session opens with the workflow's contract as its
     // system prompt: the read-only rules, what a check against the
     // spec judges,
     // which tool ends the session, and which aborts it. The entry
@@ -3587,8 +4109,8 @@ async fn open_review(
     let system_prompt = match acp::SystemPrompt::new(started.system_prompt().as_str()) {
         Ok(system_prompt) => system_prompt,
         Err(_) => {
-            let _ = request.verdict.send(ReviewVerdict::Rejected {
-                reason: "the review workflow's contract is empty".to_owned(),
+            let _ = request.verdict.send(SpecReviewVerdict::Rejected {
+                reason: "the spec-review workflow's contract is empty".to_owned(),
             });
             return None;
         }
@@ -3600,9 +4122,10 @@ async fn open_review(
                 confetti: false,
                 http: vec![
                     HttpServer {
-                        name: review_tools::SERVER_NAME.to_owned(),
-                        url: ServerUrl::new(review_server.url.clone())
-                            .expect("the bound review tools server advertises a loopback http URL"),
+                        name: spec_review_tools::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(review_server.url.clone()).expect(
+                            "the bound spec-review tools server advertises a loopback http URL",
+                        ),
                     },
                     HttpServer {
                         name: fs_tools::read::SERVER_NAME.to_owned(),
@@ -3622,13 +4145,13 @@ async fn open_review(
             if let Ok(client) = Arc::try_unwrap(review_client) {
                 let _ = client.disconnect().await;
             }
-            let _ = request.verdict.send(ReviewVerdict::Rejected {
-                reason: format!("the review session could not be started: {error}"),
+            let _ = request.verdict.send(SpecReviewVerdict::Rejected {
+                reason: format!("the spec-review session could not be started: {error}"),
             });
             return None;
         }
     };
-    // The review's model was validated at startup; a failure here is
+    // The spec-review's model was validated at startup; a failure here is
     // the agent drifting from its menu, so the entry request is
     // rejected: an unconfigured session cannot be prompted.
     let session = match session
@@ -3640,8 +4163,8 @@ async fn open_review(
             if let Ok(client) = Arc::try_unwrap(review_client) {
                 let _ = client.disconnect().await;
             }
-            let _ = request.verdict.send(ReviewVerdict::Rejected {
-                reason: format!("the review session could not be configured: {error}"),
+            let _ = request.verdict.send(SpecReviewVerdict::Rejected {
+                reason: format!("the spec-review session could not be configured: {error}"),
             });
             return None;
         }
@@ -3678,10 +4201,10 @@ async fn open_review(
         presentation.turns,
     );
     // The entry tool stays pending until the workflow's finite state:
-    // the verdict is answered when the review completes, in the
-    // review-turn handler.
+    // the verdict is answered when the spec-review completes, in the
+    // spec-review-turn handler.
     let question_server = question.forward(session.id().clone(), presentation.view.clone());
-    Some(SpecReview {
+    Some(SpecReviewRun {
         entry: request.input(),
         client: review_client,
         session,
@@ -3699,36 +4222,39 @@ async fn open_review(
     })
 }
 
-/// Resumes a stopped review over the entry or continuation call, if
-/// there is one.
+/// Resumes a stopped spec-review over the entry or continuation call,
+/// if there is one.
 ///
-/// A stopped review is one whose blocking entry call died — a client
+/// A stopped spec-review is one whose blocking entry call died — a
+/// client
 /// without the tasks capability gave up on it, most commonly a
 /// tool-call timeout — so the workflow stopped instead of ending: its
 /// session stays alive, awaiting intervention. The resume picks the
-/// oldest stopped review — in the call's directory when the call
+/// oldest stopped spec-review — in the call's directory when the call
 /// names one, anywhere otherwise — re-attaches the call's verdict and
-/// watch, takes the call's arguments as the review's entry, and — no
+/// watch, takes the call's arguments as the spec-review's entry, and — no
 /// turn in flight — continues the session with the call's prompt: the
 /// entry request's data when the call carries it, a bare continuation
 /// otherwise. A turn still in flight is the stop's interruption still
 /// settling; the turn's end prompts the continuation.
 ///
-/// `Ok` carries the review id the call now watches, for the announced
-/// call's binding. `Err` hands the request back, and a fresh review
+/// `Ok` carries the spec-review id the call now watches, for the
+/// announced
+/// call's binding. `Err` hands the request back, and a fresh
+/// spec-review
 /// opens for it.
-async fn resume_review(
+async fn resume_spec_review(
     state: &mut State,
     cwd: &Directory,
     directory: Option<&Directory>,
-    entry: Option<&workflow::ReviewRequest>,
-    request: OpenReviewRequest,
+    entry: Option<&workflow::SpecReviewRequest>,
+    request: OpenSpecReviewRequest,
     presentation: &Presentation<'_>,
-) -> Result<u64, OpenReviewRequest> {
-    // The oldest stopped review: the first one started is the first
+) -> Result<u64, OpenSpecReviewRequest> {
+    // The oldest stopped spec-review: the first one started is the first
     // one owed its continuation.
     let Some(id) = state
-        .running_reviews
+        .running_spec_reviews
         .iter()
         .filter(|(_, review)| {
             !review.task_capable
@@ -3740,7 +4266,7 @@ async fn resume_review(
     else {
         return Err(request);
     };
-    let Some(review) = state.running_reviews.get_mut(&id) else {
+    let Some(review) = state.running_spec_reviews.get_mut(&id) else {
         return Err(request);
     };
     review.entry = request.input();
@@ -3757,7 +4283,7 @@ async fn resume_review(
     }
     review.resume_owed = false;
     let text = match entry {
-        Some(entry) => Workflow::<Review, Running>::resume_prompt(entry).into_inner(),
+        Some(entry) => Workflow::<SpecReview, Running>::resume_prompt(entry).into_inner(),
         // The continuation carries no entry data: the session's
         // history holds the task and the progress.
         None => workflow::continuation_prompt().into_inner(),
@@ -3779,8 +4305,768 @@ async fn resume_review(
         session.id().clone(),
         presentation.turns,
     );
-    if let Some(review) = state.running_reviews.get_mut(&id) {
+    if let Some(review) = state.running_spec_reviews.get_mut(&id) {
         review.turn = Some(turn);
+    }
+    Ok(id)
+}
+
+/// Opens a github-pr session for `request`, returning it on success.
+///
+/// The agent's directory decides where the github-pr runs: a relative
+/// path resolves against `cwd`. The directory need not be a Git
+/// repository, and several github-prs can run at once, even for the
+/// same directory — each carries the unique `id` the runner assigned,
+/// by which its tools' facts are routed. On failure the verdict is
+/// `Ignored` (the drive is not running) or `Rejected` (the request is
+/// invalid, the directory is not usable, or the session failed), and
+/// `None` is returned so the main conversation can continue.
+///
+/// The presentation ends a github-pr session reports to and streams
+/// through: the github-pr's turn reports, and the fanout targets its
+/// events reuse.
+async fn open_github_pr(
+    cwd: &Directory,
+    github_pr: &AgentOptions,
+    drive: &Drive<Programming>,
+    next_github_pr_id: &mut u64,
+    github_pr_events: &mpsc::Sender<github_pr_tools::ToolFinished>,
+    presentation: &Presentation<'_>,
+    request: OpenGithubPrRequest,
+) -> Option<GithubPrRun<Opening>> {
+    let running = match drive {
+        Drive::Running(running) => running,
+        _ => {
+            let _ = request.verdict.send(GithubPrVerdict::Ignored {
+                reason: "the programming workflow is not running".to_owned(),
+            });
+            return None;
+        }
+    };
+    let entry = match workflow::GithubPrRequest::new(
+        &request.directory,
+        &request.tldr,
+        &request.why,
+        &request.what,
+        &request.tests,
+        &request.breaking_changes,
+        request.number,
+    ) {
+        Ok(entry) => entry,
+        Err(error) => {
+            let _ = request.verdict.send(GithubPrVerdict::Rejected {
+                reason: format!("the github-pr request was invalid: {error}"),
+            });
+            return None;
+        }
+    };
+    let directory = match Directory::new(cwd.as_path().join(&request.directory)) {
+        Ok(directory) => directory,
+        Err(error) => {
+            let _ = request.verdict.send(GithubPrVerdict::Rejected {
+                reason: format!(
+                    "the github-pr directory `{}` is not a usable directory: {error}",
+                    request.directory
+                ),
+            });
+            return None;
+        }
+    };
+    // The github-pr's unique id: two github-prs in the same directory
+    // can be in flight, so the directory alone cannot route their
+    // tools' facts.
+    let github_pr_id = *next_github_pr_id;
+    // The id space is the session's lifetime: the ids wrap long after
+    // any session has ended.
+    *next_github_pr_id = next_github_pr_id.wrapping_add(1);
+    let call = GithubPr::entry_call(&entry);
+    let started = match running.enter_github_pr(&call) {
+        Ok(started) => started,
+        Err(error) => {
+            let _ = request.verdict.send(GithubPrVerdict::Rejected {
+                reason: format!("the github-pr request was rejected: {error:?}"),
+            });
+            return None;
+        }
+    };
+    // The github-pr session's tools server starts now, bound to the
+    // chosen directory, and is dropped when the github-pr ends.
+    let github_pr_server =
+        match github_pr_tools::serve(github_pr_events.clone(), github_pr_id, directory.clone())
+            .await
+        {
+            Ok(server) => server,
+            Err(error) => {
+                let _ = request.verdict.send(GithubPrVerdict::Rejected {
+                    reason: format!("the github-pr session's tools could not be started: {error}"),
+                });
+                return None;
+            }
+        };
+    // The github-pr session's file-read tools start now, bound to the
+    // chosen directory: reading is nothing to approve.
+    let fs_workspace = match fs_tools::Workspace::new(
+        directory.clone(),
+        fs_tools::Workspace::ignore_for(&directory),
+    ) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            let _ = request.verdict.send(GithubPrVerdict::Rejected {
+                reason: format!(
+                    "the github-pr session's file tools could not be bound to the directory: {error}"
+                ),
+            });
+            return None;
+        }
+    };
+    let fs_read_server = match fs_tools::read::serve(fs_workspace).await {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = request.verdict.send(GithubPrVerdict::Rejected {
+                reason: format!("the github-pr session's file tools could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    // The pull request is composed from the request's data; the
+    // session builds and runs nothing in the directory, so no rust
+    // tools attach here — the github-pr stays purely read-only there.
+    // The github-pr session's question tool starts with it: the agent
+    // can ask the user questions whatever workflow runs.
+    let question = match QuestionTools::start().await {
+        Ok(question) => question,
+        Err(error) => {
+            let _ = request.verdict.send(GithubPrVerdict::Rejected {
+                reason: format!(
+                    "the github-pr session's question tool could not be started: {error}"
+                ),
+            });
+            return None;
+        }
+    };
+    // The github-pr runs in its own agent process: OpenCode registers
+    // the MCP servers of a session for the whole instance, so a session
+    // on the main process would also see the entry tools — and the
+    // github-pr agent might call one instead of opening a pull request.
+    // The process comes from the github-pr workflow's own agent
+    // options, so the github-pr can run on a different binary than the
+    // main conversation.
+    let (github_pr_event_tx, github_pr_event_rx) = mpsc::channel(32);
+    spawn_event_fanout(
+        github_pr_event_rx,
+        presentation.view.clone(),
+        presentation.tool_facts.clone(),
+        None,
+    );
+    let github_pr_client = Arc::new(
+        match Client::new(github_pr.command.as_str())
+            .connect(github_pr_event_tx)
+            .await
+        {
+            Ok(client) => client,
+            Err(error) => {
+                let _ = request.verdict.send(GithubPrVerdict::Rejected {
+                    reason: format!("the github-pr session's agent could not be started: {error}"),
+                });
+                return None;
+            }
+        },
+    );
+    // The github-pr session opens with the workflow's contract as its
+    // system prompt: the read-only rules, the GitHub exception, which
+    // tool ends the session, and which aborts it. The entry request's
+    // data stays in the first prompt. An agent without the
+    // `systemPrompt` capability gets the contract prepended to its
+    // first prompt instead; the TUI shows it as the system prompt
+    // either way. The contract was validated in the workflow crate;
+    // the boundary to the agent protocol re-checks it, and a failure
+    // rejects the entry request instead of panicking.
+    let supports_system_prompt = github_pr_client.supports_system_prompt();
+    let system_prompt = match acp::SystemPrompt::new(started.system_prompt().as_str()) {
+        Ok(system_prompt) => system_prompt,
+        Err(_) => {
+            let _ = request.verdict.send(GithubPrVerdict::Rejected {
+                reason: "the github-pr workflow's contract is empty".to_owned(),
+            });
+            return None;
+        }
+    };
+    let session = match github_pr_client
+        .new_session(
+            directory.as_path().to_owned(),
+            McpServers {
+                confetti: false,
+                http: vec![
+                    HttpServer {
+                        name: github_pr_tools::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(github_pr_server.url.clone()).expect(
+                            "the bound github-pr tools server advertises a loopback http URL",
+                        ),
+                    },
+                    HttpServer {
+                        name: fs_tools::read::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(fs_read_server.url.clone()).expect(
+                            "the bound fs read tools server advertises a loopback http URL",
+                        ),
+                    },
+                    question.http(),
+                ],
+            },
+            supports_system_prompt.then(|| system_prompt.clone()),
+        )
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            if let Ok(client) = Arc::try_unwrap(github_pr_client) {
+                let _ = client.disconnect().await;
+            }
+            let _ = request.verdict.send(GithubPrVerdict::Rejected {
+                reason: format!("the github-pr session could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    // The github-pr's model was validated at startup; a failure here is
+    // the agent drifting from its menu, so the entry request is
+    // rejected: an unconfigured session cannot be prompted.
+    let session = match session
+        .configured(github_pr.model.as_deref(), &github_pr.options)
+        .await
+    {
+        Ok(session) => Arc::new(session),
+        Err(error) => {
+            if let Ok(client) = Arc::try_unwrap(github_pr_client) {
+                let _ = client.disconnect().await;
+            }
+            let _ = request.verdict.send(GithubPrVerdict::Rejected {
+                reason: format!("the github-pr session could not be configured: {error}"),
+            });
+            return None;
+        }
+    };
+    let text = started.initial_prompt().into_inner();
+    // The tab exists before the first event of the new session: the
+    // viewer switches to it and sees the turn from the start. The
+    // system prompt is reported with the start, so the tab shows it
+    // above the initial prompt — also when the agent lacked the
+    // `systemPrompt` capability and the contract traveled inside the
+    // prompt instead.
+    let _ = presentation
+        .reports
+        .send(TurnReport::Started {
+            session: session.id().clone(),
+            workflow: started.definition().name().to_string(),
+            repo: Some(RepoPath::relative_to(directory.as_path(), cwd.as_path())),
+            model: session.model(),
+            prompt: text.clone(),
+            system_prompt: Some(started.system_prompt().as_str().to_owned()),
+        })
+        .await;
+    // Without the capability the contract travels with the data: the
+    // system prompt opens the first prompt.
+    let text = if supports_system_prompt {
+        text
+    } else {
+        format!("{}\n\n{text}", system_prompt.as_str())
+    };
+    let turn = spawn_turn(
+        &session,
+        Prompt(text.clone()),
+        session.id().clone(),
+        presentation.turns,
+    );
+    // The entry tool stays pending until the workflow's finite state:
+    // the verdict is answered when the github-pr completes, in the
+    // github-pr-turn handler.
+    let question_server = question.forward(session.id().clone(), presentation.view.clone());
+    Some(GithubPrRun {
+        entry: request.input(),
+        client: github_pr_client,
+        session,
+        id: github_pr_id,
+        directory,
+        verdict: Some(request.verdict),
+        cancelled: Some(request.cancelled),
+        task_capable: request.task_capable,
+        resume_owed: false,
+        turn: Some(turn),
+        github_pr_server,
+        fs_read_server,
+        question_server,
+        phase: Opening(started.run()),
+    })
+}
+
+/// Resumes a stopped github-pr over the entry or continuation call, if
+/// there is one.
+///
+/// A stopped github-pr is one whose blocking entry call died — a
+/// client
+/// without the tasks capability gave up on it, most commonly a
+/// tool-call timeout — so the workflow stopped instead of ending: its
+/// session stays alive, awaiting intervention. The resume picks the
+/// oldest stopped github-pr — in the call's directory when the call
+/// names one, anywhere otherwise — re-attaches the call's verdict and
+/// watch, takes the call's arguments as the github-pr's entry, and — no
+/// turn in flight — continues the session with the call's prompt: the
+/// entry request's data when the call carries it, a bare continuation
+/// otherwise. A turn still in flight is the stop's interruption still
+/// settling; the turn's end prompts the continuation.
+///
+/// `Ok` carries the github-pr id the call now watches, for the
+/// announced
+/// call's binding. `Err` hands the request back, and a fresh
+/// github-pr
+/// opens for it.
+// The request travels back to the caller when no stopped github-pr
+// matches; boxing it would add indirection no reader benefits from.
+#[expect(
+    clippy::result_large_err,
+    reason = "the request travels back to the caller when no stopped github-pr matches; boxing it would add indirection no reader benefits from"
+)]
+async fn resume_github_pr(
+    state: &mut State,
+    cwd: &Directory,
+    directory: Option<&Directory>,
+    entry: Option<&workflow::GithubPrRequest>,
+    request: OpenGithubPrRequest,
+    presentation: &Presentation<'_>,
+) -> Result<u64, OpenGithubPrRequest> {
+    // The oldest stopped github-pr: the first one started is the first
+    // one owed its continuation.
+    let Some(id) = state
+        .running_github_prs
+        .iter()
+        .filter(|(_, github_pr)| {
+            !github_pr.task_capable
+                && github_pr.verdict.is_none()
+                && directory.is_none_or(|named| &github_pr.directory == named)
+        })
+        .map(|(id, _)| *id)
+        .min()
+    else {
+        return Err(request);
+    };
+    let Some(github_pr) = state.running_github_prs.get_mut(&id) else {
+        return Err(request);
+    };
+    github_pr.entry = request.input();
+    github_pr.task_capable = request.task_capable;
+    github_pr.verdict = Some(request.verdict);
+    github_pr.cancelled = Some(request.cancelled);
+    let session = github_pr.session.clone();
+    let workflow_name = github_pr.phase.0.definition().name().to_string();
+    let shown = RepoPath::relative_to(github_pr.directory.as_path(), cwd.as_path());
+    if github_pr.turn.is_some() {
+        // The stop's interruption is still settling: the turn's end
+        // prompts the continuation.
+        return Ok(id);
+    }
+    github_pr.resume_owed = false;
+    let text = match entry {
+        Some(entry) => Workflow::<GithubPr, Running>::resume_prompt(entry).into_inner(),
+        // The continuation carries no entry data: the session's
+        // history holds the task and the progress.
+        None => workflow::continuation_prompt().into_inner(),
+    };
+    let _ = presentation
+        .reports
+        .send(TurnReport::Started {
+            session: session.id().clone(),
+            workflow: workflow_name,
+            repo: Some(shown),
+            model: session.model(),
+            prompt: text.clone(),
+            system_prompt: None,
+        })
+        .await;
+    let turn = spawn_turn(
+        &session,
+        Prompt(text),
+        session.id().clone(),
+        presentation.turns,
+    );
+    if let Some(github_pr) = state.running_github_prs.get_mut(&id) {
+        github_pr.turn = Some(turn);
+    }
+    Ok(id)
+}
+
+/// Opens a gitlab-mr session for `request`, returning it on success.
+///
+/// The agent's directory decides where the gitlab-mr runs: a relative
+/// path resolves against `cwd`. The directory need not be a Git
+/// repository, and several gitlab-mrs can run at once, even for the
+/// same directory — each carries the unique `id` the runner assigned,
+/// by which its tools' facts are routed. On failure the verdict is
+/// `Ignored` (the drive is not running) or `Rejected` (the request is
+/// invalid, the directory is not usable, or the session failed), and
+/// `None` is returned so the main conversation can continue.
+///
+/// The presentation ends a gitlab-mr session reports to and streams
+/// through: the gitlab-mr's turn reports, and the fanout targets its
+/// events reuse.
+async fn open_gitlab_mr(
+    cwd: &Directory,
+    gitlab_mr: &AgentOptions,
+    drive: &Drive<Programming>,
+    next_gitlab_mr_id: &mut u64,
+    gitlab_mr_events: &mpsc::Sender<gitlab_mr_tools::ToolFinished>,
+    presentation: &Presentation<'_>,
+    request: OpenGitlabMrRequest,
+) -> Option<GitlabMrRun<OpeningMr>> {
+    let running = match drive {
+        Drive::Running(running) => running,
+        _ => {
+            let _ = request.verdict.send(GitlabMrVerdict::Ignored {
+                reason: "the programming workflow is not running".to_owned(),
+            });
+            return None;
+        }
+    };
+    let entry = match workflow::GitlabMrRequest::new(
+        &request.directory,
+        &request.tldr,
+        &request.why,
+        &request.what,
+        &request.tests,
+        &request.breaking_changes,
+        request.number,
+    ) {
+        Ok(entry) => entry,
+        Err(error) => {
+            let _ = request.verdict.send(GitlabMrVerdict::Rejected {
+                reason: format!("the gitlab-mr request was invalid: {error}"),
+            });
+            return None;
+        }
+    };
+    let directory = match Directory::new(cwd.as_path().join(&request.directory)) {
+        Ok(directory) => directory,
+        Err(error) => {
+            let _ = request.verdict.send(GitlabMrVerdict::Rejected {
+                reason: format!(
+                    "the gitlab-mr directory `{}` is not a usable directory: {error}",
+                    request.directory
+                ),
+            });
+            return None;
+        }
+    };
+    // The gitlab-mr's unique id: two gitlab-mrs in the same directory
+    // can be in flight, so the directory alone cannot route their
+    // tools' facts.
+    let gitlab_mr_id = *next_gitlab_mr_id;
+    // The id space is the session's lifetime: the ids wrap long after
+    // any session has ended.
+    *next_gitlab_mr_id = next_gitlab_mr_id.wrapping_add(1);
+    let call = GitlabMr::entry_call(&entry);
+    let started = match running.enter_gitlab_mr(&call) {
+        Ok(started) => started,
+        Err(error) => {
+            let _ = request.verdict.send(GitlabMrVerdict::Rejected {
+                reason: format!("the gitlab-mr request was rejected: {error:?}"),
+            });
+            return None;
+        }
+    };
+    // The gitlab-mr session's tools server starts now, bound to the
+    // chosen directory, and is dropped when the gitlab-mr ends.
+    let gitlab_mr_server =
+        match gitlab_mr_tools::serve(gitlab_mr_events.clone(), gitlab_mr_id, directory.clone())
+            .await
+        {
+            Ok(server) => server,
+            Err(error) => {
+                let _ = request.verdict.send(GitlabMrVerdict::Rejected {
+                    reason: format!("the gitlab-mr session's tools could not be started: {error}"),
+                });
+                return None;
+            }
+        };
+    // The gitlab-mr session's file-read tools start now, bound to the
+    // chosen directory: reading is nothing to approve.
+    let fs_workspace = match fs_tools::Workspace::new(
+        directory.clone(),
+        fs_tools::Workspace::ignore_for(&directory),
+    ) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            let _ = request.verdict.send(GitlabMrVerdict::Rejected {
+                reason: format!(
+                    "the gitlab-mr session's file tools could not be bound to the directory: {error}"
+                ),
+            });
+            return None;
+        }
+    };
+    let fs_read_server = match fs_tools::read::serve(fs_workspace).await {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = request.verdict.send(GitlabMrVerdict::Rejected {
+                reason: format!("the gitlab-mr session's file tools could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    // The merge request is composed from the request's data; the
+    // session builds and runs nothing in the directory, so no rust
+    // tools attach here — the gitlab-mr stays purely read-only there.
+    // The gitlab-mr session's question tool starts with it: the agent
+    // can ask the user questions whatever workflow runs.
+    let question = match QuestionTools::start().await {
+        Ok(question) => question,
+        Err(error) => {
+            let _ = request.verdict.send(GitlabMrVerdict::Rejected {
+                reason: format!(
+                    "the gitlab-mr session's question tool could not be started: {error}"
+                ),
+            });
+            return None;
+        }
+    };
+    // The gitlab-mr runs in its own agent process: OpenCode registers
+    // the MCP servers of a session for the whole instance, so a session
+    // on the main process would also see the entry tools — and the
+    // gitlab-mr agent might call one instead of opening a merge request.
+    // The process comes from the gitlab-mr workflow's own agent
+    // options, so the gitlab-mr can run on a different binary than the
+    // main conversation.
+    let (gitlab_mr_event_tx, gitlab_mr_event_rx) = mpsc::channel(32);
+    spawn_event_fanout(
+        gitlab_mr_event_rx,
+        presentation.view.clone(),
+        presentation.tool_facts.clone(),
+        None,
+    );
+    let gitlab_mr_client = Arc::new(
+        match Client::new(gitlab_mr.command.as_str())
+            .connect(gitlab_mr_event_tx)
+            .await
+        {
+            Ok(client) => client,
+            Err(error) => {
+                let _ = request.verdict.send(GitlabMrVerdict::Rejected {
+                    reason: format!("the gitlab-mr session's agent could not be started: {error}"),
+                });
+                return None;
+            }
+        },
+    );
+    // The gitlab-mr session opens with the workflow's contract as its
+    // system prompt: the read-only rules, the GitLab exception, which
+    // tool ends the session, and which aborts it. The entry request's
+    // data stays in the first prompt. An agent without the
+    // `systemPrompt` capability gets the contract prepended to its
+    // first prompt instead; the TUI shows it as the system prompt
+    // either way. The contract was validated in the workflow crate;
+    // the boundary to the agent protocol re-checks it, and a failure
+    // rejects the entry request instead of panicking.
+    let supports_system_prompt = gitlab_mr_client.supports_system_prompt();
+    let system_prompt = match acp::SystemPrompt::new(started.system_prompt().as_str()) {
+        Ok(system_prompt) => system_prompt,
+        Err(_) => {
+            let _ = request.verdict.send(GitlabMrVerdict::Rejected {
+                reason: "the gitlab-mr workflow's contract is empty".to_owned(),
+            });
+            return None;
+        }
+    };
+    let session = match gitlab_mr_client
+        .new_session(
+            directory.as_path().to_owned(),
+            McpServers {
+                confetti: false,
+                http: vec![
+                    HttpServer {
+                        name: gitlab_mr_tools::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(gitlab_mr_server.url.clone()).expect(
+                            "the bound gitlab-mr tools server advertises a loopback http URL",
+                        ),
+                    },
+                    HttpServer {
+                        name: fs_tools::read::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(fs_read_server.url.clone()).expect(
+                            "the bound fs read tools server advertises a loopback http URL",
+                        ),
+                    },
+                    question.http(),
+                ],
+            },
+            supports_system_prompt.then(|| system_prompt.clone()),
+        )
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            if let Ok(client) = Arc::try_unwrap(gitlab_mr_client) {
+                let _ = client.disconnect().await;
+            }
+            let _ = request.verdict.send(GitlabMrVerdict::Rejected {
+                reason: format!("the gitlab-mr session could not be started: {error}"),
+            });
+            return None;
+        }
+    };
+    // The gitlab-mr's model was validated at startup; a failure here is
+    // the agent drifting from its menu, so the entry request is
+    // rejected: an unconfigured session cannot be prompted.
+    let session = match session
+        .configured(gitlab_mr.model.as_deref(), &gitlab_mr.options)
+        .await
+    {
+        Ok(session) => Arc::new(session),
+        Err(error) => {
+            if let Ok(client) = Arc::try_unwrap(gitlab_mr_client) {
+                let _ = client.disconnect().await;
+            }
+            let _ = request.verdict.send(GitlabMrVerdict::Rejected {
+                reason: format!("the gitlab-mr session could not be configured: {error}"),
+            });
+            return None;
+        }
+    };
+    let text = started.initial_prompt().into_inner();
+    // The tab exists before the first event of the new session: the
+    // viewer switches to it and sees the turn from the start. The
+    // system prompt is reported with the start, so the tab shows it
+    // above the initial prompt — also when the agent lacked the
+    // `systemPrompt` capability and the contract traveled inside the
+    // prompt instead.
+    let _ = presentation
+        .reports
+        .send(TurnReport::Started {
+            session: session.id().clone(),
+            workflow: started.definition().name().to_string(),
+            repo: Some(RepoPath::relative_to(directory.as_path(), cwd.as_path())),
+            model: session.model(),
+            prompt: text.clone(),
+            system_prompt: Some(started.system_prompt().as_str().to_owned()),
+        })
+        .await;
+    // Without the capability the contract travels with the data: the
+    // system prompt opens the first prompt.
+    let text = if supports_system_prompt {
+        text
+    } else {
+        format!("{}\n\n{text}", system_prompt.as_str())
+    };
+    let turn = spawn_turn(
+        &session,
+        Prompt(text.clone()),
+        session.id().clone(),
+        presentation.turns,
+    );
+    // The entry tool stays pending until the workflow's finite state:
+    // the verdict is answered when the gitlab-mr completes, in the
+    // gitlab-mr-turn handler.
+    let question_server = question.forward(session.id().clone(), presentation.view.clone());
+    Some(GitlabMrRun {
+        entry: request.input(),
+        client: gitlab_mr_client,
+        session,
+        id: gitlab_mr_id,
+        directory,
+        verdict: Some(request.verdict),
+        cancelled: Some(request.cancelled),
+        task_capable: request.task_capable,
+        resume_owed: false,
+        turn: Some(turn),
+        gitlab_mr_server,
+        fs_read_server,
+        question_server,
+        phase: OpeningMr(started.run()),
+    })
+}
+
+/// Resumes a stopped gitlab-mr over the entry or continuation call, if
+/// there is one.
+///
+/// A stopped gitlab-mr is one whose blocking entry call died — a
+/// client
+/// without the tasks capability gave up on it, most commonly a
+/// tool-call timeout — so the workflow stopped instead of ending: its
+/// session stays alive, awaiting intervention. The resume picks the
+/// oldest stopped gitlab-mr — in the call's directory when the call
+/// names one, anywhere otherwise — re-attaches the call's verdict and
+/// watch, takes the call's arguments as the gitlab-mr's entry, and — no
+/// turn in flight — continues the session with the call's prompt: the
+/// entry request's data when the call carries it, a bare continuation
+/// otherwise. A turn still in flight is the stop's interruption still
+/// settling; the turn's end prompts the continuation.
+///
+/// `Ok` carries the gitlab-mr id the call now watches, for the
+/// announced
+/// call's binding. `Err` hands the request back, and a fresh
+/// gitlab-mr
+/// opens for it.
+// The request travels back to the caller when no stopped gitlab-mr
+// matches.
+async fn resume_gitlab_mr(
+    state: &mut State,
+    cwd: &Directory,
+    directory: Option<&Directory>,
+    entry: Option<&workflow::GitlabMrRequest>,
+    request: OpenGitlabMrRequest,
+    presentation: &Presentation<'_>,
+) -> Result<u64, Box<OpenGitlabMrRequest>> {
+    // The oldest stopped gitlab-mr: the first one started is the first
+    // one owed its continuation.
+    let Some(id) = state
+        .running_gitlab_mrs
+        .iter()
+        .filter(|(_, gitlab_mr)| {
+            !gitlab_mr.task_capable
+                && gitlab_mr.verdict.is_none()
+                && directory.is_none_or(|named| &gitlab_mr.directory == named)
+        })
+        .map(|(id, _)| *id)
+        .min()
+    else {
+        return Err(Box::new(request));
+    };
+    let Some(gitlab_mr) = state.running_gitlab_mrs.get_mut(&id) else {
+        return Err(Box::new(request));
+    };
+    gitlab_mr.entry = request.input();
+    gitlab_mr.task_capable = request.task_capable;
+    gitlab_mr.verdict = Some(request.verdict);
+    gitlab_mr.cancelled = Some(request.cancelled);
+    let session = gitlab_mr.session.clone();
+    let workflow_name = gitlab_mr.phase.0.definition().name().to_string();
+    let shown = RepoPath::relative_to(gitlab_mr.directory.as_path(), cwd.as_path());
+    if gitlab_mr.turn.is_some() {
+        // The stop's interruption is still settling: the turn's end
+        // prompts the continuation.
+        return Ok(id);
+    }
+    gitlab_mr.resume_owed = false;
+    let text = match entry {
+        Some(entry) => Workflow::<GitlabMr, Running>::resume_prompt(entry).into_inner(),
+        // The continuation carries no entry data: the session's
+        // history holds the task and the progress.
+        None => workflow::continuation_prompt().into_inner(),
+    };
+    let _ = presentation
+        .reports
+        .send(TurnReport::Started {
+            session: session.id().clone(),
+            workflow: workflow_name,
+            repo: Some(shown),
+            model: session.model(),
+            prompt: text.clone(),
+            system_prompt: None,
+        })
+        .await;
+    let turn = spawn_turn(
+        &session,
+        Prompt(text),
+        session.id().clone(),
+        presentation.turns,
+    );
+    if let Some(gitlab_mr) = state.running_gitlab_mrs.get_mut(&id) {
+        gitlab_mr.turn = Some(turn);
     }
     Ok(id)
 }
@@ -4310,17 +5596,39 @@ struct State {
     /// the runner routes by session id with, kept in step with the
     /// two maps of verifications.
     verify_sessions: HashMap<SessionId, u64>,
-    /// The reviews whose workflow is still running, keyed by the
+    /// The spec-reviews whose workflow is still running, keyed by the
     /// unique id the runner assigned to each: several can be in
     /// flight at once, even for the same directory.
-    running_reviews: HashMap<u64, SpecReview<Reviewing>>,
-    /// The reviews whose workflow reached its finite state, waiting
+    running_spec_reviews: HashMap<u64, SpecReviewRun<Reviewing>>,
+    /// The spec-reviews whose workflow reached its finite state, waiting
     /// for their turn to end.
-    finished_reviews: HashMap<u64, SpecReview<ReviewedTerminal>>,
-    /// The review sessions' ids and their review ids: the index the
+    finished_spec_reviews: HashMap<u64, SpecReviewRun<ReviewedTerminal>>,
+    /// The spec-review sessions' ids and their spec-review ids: the index the
     /// runner routes by session id with, kept in step with the two
-    /// maps of reviews.
-    review_sessions: HashMap<SessionId, u64>,
+    /// maps of spec-reviews.
+    spec_review_sessions: HashMap<SessionId, u64>,
+    /// The github-prs whose workflow is still running, keyed by the
+    /// unique id the runner assigned to each: several can be in
+    /// flight at once, even for the same directory.
+    running_github_prs: HashMap<u64, GithubPrRun<Opening>>,
+    /// The github-prs whose workflow reached its finite state, waiting
+    /// for their turn to end.
+    finished_github_prs: HashMap<u64, GithubPrRun<OpenedTerminal>>,
+    /// The github-pr sessions' ids and their github-pr ids: the index
+    /// the runner routes by session id with, kept in step with the
+    /// two maps of github-prs.
+    github_pr_sessions: HashMap<SessionId, u64>,
+    /// The gitlab-mrs whose workflow is still running, keyed by the
+    /// unique id the runner assigned to each: several can be in
+    /// flight at once, even for the same directory.
+    running_gitlab_mrs: HashMap<u64, GitlabMrRun<OpeningMr>>,
+    /// The gitlab-mrs whose workflow reached its finite state, waiting
+    /// for their turn to end.
+    finished_gitlab_mrs: HashMap<u64, GitlabMrRun<OpenedMrTerminal>>,
+    /// The gitlab-mr sessions' ids and their gitlab-mr ids: the index
+    /// the runner routes by session id with, kept in step with the
+    /// two maps of gitlab-mrs.
+    gitlab_mr_sessions: HashMap<SessionId, u64>,
     /// The specifications whose workflow is still running, keyed by
     /// the unique id the runner assigned to each: several can be in
     /// flight at once, even for the same directory.
@@ -4352,8 +5660,12 @@ struct State {
     next_implementation_id: u64,
     /// The id the next verification receives.
     next_verification_id: u64,
-    /// The id the next review receives.
-    next_review_id: u64,
+    /// The id the next spec-review receives.
+    next_spec_review_id: u64,
+    /// The id the next github-pr receives.
+    next_github_pr_id: u64,
+    /// The id the next gitlab-mr receives.
+    next_gitlab_mr_id: u64,
     /// The id the next specification receives.
     next_specification_id: u64,
 }
@@ -4486,32 +5798,88 @@ impl State {
         Some(verification)
     }
 
-    /// Whether no review session is in flight.
-    fn reviews_settled(&self) -> bool {
-        self.running_reviews.is_empty() && self.finished_reviews.is_empty()
+    /// Whether no spec-review session is in flight.
+    fn spec_reviews_settled(&self) -> bool {
+        self.running_spec_reviews.is_empty() && self.finished_spec_reviews.is_empty()
     }
 
-    /// Holds the review in the running map, indexing its session.
-    fn hold_review_running(&mut self, review: SpecReview<Reviewing>) {
-        self.review_sessions
+    /// Holds the spec-review in the running map, indexing its session.
+    fn hold_spec_review_running(&mut self, review: SpecReviewRun<Reviewing>) {
+        self.spec_review_sessions
             .insert(review.session.id().clone(), review.id);
-        self.running_reviews.insert(review.id, review);
+        self.running_spec_reviews.insert(review.id, review);
     }
 
-    /// Holds the review in the finished map, indexing its session.
-    fn hold_review_finished(&mut self, review: SpecReview<ReviewedTerminal>) {
-        self.review_sessions
+    /// Holds the spec-review in the finished map, indexing its session.
+    fn hold_spec_review_finished(&mut self, review: SpecReviewRun<ReviewedTerminal>) {
+        self.spec_review_sessions
             .insert(review.session.id().clone(), review.id);
-        self.finished_reviews.insert(review.id, review);
+        self.finished_spec_reviews.insert(review.id, review);
     }
 
-    /// Takes the finished review for `id`, dropping its session's
+    /// Takes the finished spec-review for `id`, dropping its session's
     /// index.
-    fn take_review_finished(&mut self, id: &u64) -> Option<SpecReview<ReviewedTerminal>> {
-        let review = self.finished_reviews.remove(id)?;
-        self.review_sessions.remove(review.session.id());
-        self.release_bound(&Cancel::Review(*id));
+    fn take_spec_review_finished(&mut self, id: &u64) -> Option<SpecReviewRun<ReviewedTerminal>> {
+        let review = self.finished_spec_reviews.remove(id)?;
+        self.spec_review_sessions.remove(review.session.id());
+        self.release_bound(&Cancel::SpecReview(*id));
         Some(review)
+    }
+
+    /// Whether no github-pr session is in flight.
+    fn github_prs_settled(&self) -> bool {
+        self.running_github_prs.is_empty() && self.finished_github_prs.is_empty()
+    }
+
+    /// Holds the github-pr in the running map, indexing its session.
+    fn hold_github_pr_running(&mut self, github_pr: GithubPrRun<Opening>) {
+        self.github_pr_sessions
+            .insert(github_pr.session.id().clone(), github_pr.id);
+        self.running_github_prs.insert(github_pr.id, github_pr);
+    }
+
+    /// Holds the github-pr in the finished map, indexing its session.
+    fn hold_github_pr_finished(&mut self, github_pr: GithubPrRun<OpenedTerminal>) {
+        self.github_pr_sessions
+            .insert(github_pr.session.id().clone(), github_pr.id);
+        self.finished_github_prs.insert(github_pr.id, github_pr);
+    }
+
+    /// Takes the finished github-pr for `id`, dropping its session's
+    /// index.
+    fn take_github_pr_finished(&mut self, id: &u64) -> Option<GithubPrRun<OpenedTerminal>> {
+        let github_pr = self.finished_github_prs.remove(id)?;
+        self.github_pr_sessions.remove(github_pr.session.id());
+        self.release_bound(&Cancel::GithubPr(*id));
+        Some(github_pr)
+    }
+
+    /// Whether no gitlab-mr session is in flight.
+    fn gitlab_mrs_settled(&self) -> bool {
+        self.running_gitlab_mrs.is_empty() && self.finished_gitlab_mrs.is_empty()
+    }
+
+    /// Holds the gitlab-mr in the running map, indexing its session.
+    fn hold_gitlab_mr_running(&mut self, gitlab_mr: GitlabMrRun<OpeningMr>) {
+        self.gitlab_mr_sessions
+            .insert(gitlab_mr.session.id().clone(), gitlab_mr.id);
+        self.running_gitlab_mrs.insert(gitlab_mr.id, gitlab_mr);
+    }
+
+    /// Holds the gitlab-mr in the finished map, indexing its session.
+    fn hold_gitlab_mr_finished(&mut self, gitlab_mr: GitlabMrRun<OpenedMrTerminal>) {
+        self.gitlab_mr_sessions
+            .insert(gitlab_mr.session.id().clone(), gitlab_mr.id);
+        self.finished_gitlab_mrs.insert(gitlab_mr.id, gitlab_mr);
+    }
+
+    /// Takes the finished gitlab-mr for `id`, dropping its session's
+    /// index.
+    fn take_gitlab_mr_finished(&mut self, id: &u64) -> Option<GitlabMrRun<OpenedMrTerminal>> {
+        let gitlab_mr = self.finished_gitlab_mrs.remove(id)?;
+        self.gitlab_mr_sessions.remove(gitlab_mr.session.id());
+        self.release_bound(&Cancel::GitlabMr(*id));
+        Some(gitlab_mr)
     }
 
     /// Whether no specify session is in flight.
@@ -4605,11 +5973,23 @@ impl State {
                 .filter(|(id, _)| self.is_unbound(&Cancel::Verify(**id)))
                 .map(|(id, verification)| (Cancel::Verify(*id), &verification.entry))
                 .collect(),
-            review_open::REVIEW_TOOL => self
-                .running_reviews
+            spec_review_open::SPEC_REVIEW_ENTRY_TOOL => self
+                .running_spec_reviews
                 .iter()
-                .filter(|(id, _)| self.is_unbound(&Cancel::Review(**id)))
-                .map(|(id, review)| (Cancel::Review(*id), &review.entry))
+                .filter(|(id, _)| self.is_unbound(&Cancel::SpecReview(**id)))
+                .map(|(id, review)| (Cancel::SpecReview(*id), &review.entry))
+                .collect(),
+            github_pr_open::GITHUB_PR_ENTRY_TOOL => self
+                .running_github_prs
+                .iter()
+                .filter(|(id, _)| self.is_unbound(&Cancel::GithubPr(**id)))
+                .map(|(id, github_pr)| (Cancel::GithubPr(*id), &github_pr.entry))
+                .collect(),
+            gitlab_mr_open::GITLAB_MR_ENTRY_TOOL => self
+                .running_gitlab_mrs
+                .iter()
+                .filter(|(id, _)| self.is_unbound(&Cancel::GitlabMr(**id)))
+                .map(|(id, gitlab_mr)| (Cancel::GitlabMr(*id), &gitlab_mr.entry))
                 .collect(),
             specify_open::SPECIFY_TOOL => self
                 .running_specifies
@@ -4713,7 +6093,9 @@ impl State {
             Cancel::Explore(id) => self.running_explores.contains_key(id),
             Cancel::Implement(id) => self.running_implements.contains_key(id),
             Cancel::Verify(id) => self.running_verifies.contains_key(id),
-            Cancel::Review(id) => self.running_reviews.contains_key(id),
+            Cancel::SpecReview(id) => self.running_spec_reviews.contains_key(id),
+            Cancel::GithubPr(id) => self.running_github_prs.contains_key(id),
+            Cancel::GitlabMr(id) => self.running_gitlab_mrs.contains_key(id),
             Cancel::Specify(id) => self.running_specifies.contains_key(id),
         }
     }
@@ -4735,10 +6117,18 @@ impl State {
                 .running_verifies
                 .get(id)
                 .map(|verification| verification.task_capable),
-            Cancel::Review(id) => self
-                .running_reviews
+            Cancel::SpecReview(id) => self
+                .running_spec_reviews
                 .get(id)
                 .map(|review| review.task_capable),
+            Cancel::GithubPr(id) => self
+                .running_github_prs
+                .get(id)
+                .map(|github_pr| github_pr.task_capable),
+            Cancel::GitlabMr(id) => self
+                .running_gitlab_mrs
+                .get(id)
+                .map(|gitlab_mr| gitlab_mr.task_capable),
             Cancel::Specify(id) => self
                 .running_specifies
                 .get(id)
@@ -4882,33 +6272,100 @@ fn apply_verify_fact(state: &mut State, finished: &verify_tools::ToolFinished) {
     }
 }
 
-/// Applies a finished review tool to the running review it belongs to,
-/// parking the review in the finished map when its workflow reaches a
-/// finite state. A fact whose review is not running — an unknown id,
-/// or a review that already finished — is stale and dropped.
-fn apply_review_fact(state: &mut State, finished: &review_tools::ToolFinished) {
-    let Some(review) = state.running_reviews.remove(&finished.id) else {
+/// Applies a finished spec-review tool to the running spec-review it
+/// belongs to, parking the spec-review in the finished map when its
+/// workflow reaches a finite state. A fact whose spec-review is not
+/// running — an unknown id, or a spec-review that already finished —
+/// is stale and dropped.
+fn apply_spec_review_fact(state: &mut State, finished: &spec_review_tools::ToolFinished) {
+    let Some(review) = state.running_spec_reviews.remove(&finished.id) else {
         // The fact is dropped: the agent saw its tool call succeed,
         // yet the workflow never learns the outcome — warn, so the
         // dropped completion is diagnosable from the log.
         tracing::warn!(
             id = finished.id,
             tool = %finished.tool,
-            "a finished review tool arrived for a review that is not \
+            "a finished spec-review tool arrived for a spec-review that is not \
              running; the fact is dropped and the workflow cannot \
              complete or abort through it"
         );
         return;
     };
     match review.observe(finished) {
-        // The workflow reached its finite state: the review waits in
+        // The workflow reached its finite state: the spec-review waits in
         // the finished map for its turn to end.
-        ReviewObserved::Terminal(review) => {
-            state.hold_review_finished(review);
+        SpecReviewObserved::Terminal(review) => {
+            state.hold_spec_review_finished(review);
         }
-        // The fact did not end the workflow: the review keeps running.
-        ReviewObserved::Ongoing(review) => {
-            state.hold_review_running(review);
+        // The fact did not end the workflow: the spec-review keeps running.
+        SpecReviewObserved::Ongoing(review) => {
+            state.hold_spec_review_running(review);
+        }
+    }
+}
+
+/// Applies a finished github-pr tool to the running github-pr it
+/// belongs to, parking the github-pr in the finished map when its
+/// workflow reaches a finite state. A fact whose github-pr is not
+/// running — an unknown id, or a github-pr that already finished —
+/// is stale and dropped.
+fn apply_github_pr_fact(state: &mut State, finished: &github_pr_tools::ToolFinished) {
+    let Some(github_pr) = state.running_github_prs.remove(&finished.id) else {
+        // The fact is dropped: the agent saw its tool call succeed,
+        // yet the workflow never learns the outcome — warn, so the
+        // dropped completion is diagnosable from the log.
+        tracing::warn!(
+            id = finished.id,
+            tool = %finished.tool,
+            "a finished github-pr tool arrived for a github-pr that is not \
+             running; the fact is dropped and the workflow cannot \
+             complete or abort through it"
+        );
+        return;
+    };
+    match github_pr.observe(finished) {
+        // The workflow reached its finite state: the github-pr waits in
+        // the finished map for its turn to end.
+        GithubPrObserved::Terminal(github_pr) => {
+            state.hold_github_pr_finished(github_pr);
+        }
+        // The fact did not end the workflow: the github-pr keeps
+        // running.
+        GithubPrObserved::Ongoing(github_pr) => {
+            state.hold_github_pr_running(github_pr);
+        }
+    }
+}
+
+/// Applies a finished gitlab-mr tool to the running gitlab-mr it
+/// belongs to, parking the gitlab-mr in the finished map when its
+/// workflow reaches a finite state. A fact whose gitlab-mr is not
+/// running — an unknown id, or a gitlab-mr that already finished —
+/// is stale and dropped.
+fn apply_gitlab_mr_fact(state: &mut State, finished: &gitlab_mr_tools::ToolFinished) {
+    let Some(gitlab_mr) = state.running_gitlab_mrs.remove(&finished.id) else {
+        // The fact is dropped: the agent saw its tool call succeed,
+        // yet the workflow never learns the outcome — warn, so the
+        // dropped completion is diagnosable from the log.
+        tracing::warn!(
+            id = finished.id,
+            tool = %finished.tool,
+            "a finished gitlab-mr tool arrived for a gitlab-mr that is not \
+             running; the fact is dropped and the workflow cannot \
+             complete or abort through it"
+        );
+        return;
+    };
+    match gitlab_mr.observe(finished) {
+        // The workflow reached its finite state: the gitlab-mr waits in
+        // the finished map for its turn to end.
+        GitlabMrObserved::Terminal(gitlab_mr) => {
+            state.hold_gitlab_mr_finished(gitlab_mr);
+        }
+        // The fact did not end the workflow: the gitlab-mr keeps
+        // running.
+        GitlabMrObserved::Ongoing(gitlab_mr) => {
+            state.hold_gitlab_mr_running(gitlab_mr);
         }
     }
 }
@@ -4997,16 +6454,40 @@ fn verify_session(state: &State, id: &SessionId) -> Option<Arc<Session<Configure
         .map(|verification| verification.session.clone())
 }
 
-/// The session of the review whose session is `id`, in either phase.
-fn review_session(state: &State, id: &SessionId) -> Option<Arc<Session<Configured>>> {
-    let review_id = state.review_sessions.get(id)?;
-    if let Some(review) = state.running_reviews.get(review_id) {
+/// The session of the spec-review whose session is `id`, in either phase.
+fn spec_review_session(state: &State, id: &SessionId) -> Option<Arc<Session<Configured>>> {
+    let review_id = state.spec_review_sessions.get(id)?;
+    if let Some(review) = state.running_spec_reviews.get(review_id) {
         return Some(review.session.clone());
     }
     state
-        .finished_reviews
+        .finished_spec_reviews
         .get(review_id)
         .map(|review| review.session.clone())
+}
+
+/// The session of the github-pr whose session is `id`, in either phase.
+fn github_pr_session(state: &State, id: &SessionId) -> Option<Arc<Session<Configured>>> {
+    let github_pr_id = state.github_pr_sessions.get(id)?;
+    if let Some(github_pr) = state.running_github_prs.get(github_pr_id) {
+        return Some(github_pr.session.clone());
+    }
+    state
+        .finished_github_prs
+        .get(github_pr_id)
+        .map(|github_pr| github_pr.session.clone())
+}
+
+/// The session of the gitlab-mr whose session is `id`, in either phase.
+fn gitlab_mr_session(state: &State, id: &SessionId) -> Option<Arc<Session<Configured>>> {
+    let gitlab_mr_id = state.gitlab_mr_sessions.get(id)?;
+    if let Some(gitlab_mr) = state.running_gitlab_mrs.get(gitlab_mr_id) {
+        return Some(gitlab_mr.session.clone());
+    }
+    state
+        .finished_gitlab_mrs
+        .get(gitlab_mr_id)
+        .map(|gitlab_mr| gitlab_mr.session.clone())
 }
 
 /// The session of the specification whose session is `id`, in either
@@ -5143,29 +6624,90 @@ fn park_verify_turn(
     }
 }
 
-/// Parks a follow-up turn on the review whose session is `id`, whether
-/// the review is still running or already finished: the session lives
-/// across turns in both phases. Returns whether the review was found.
-fn park_review_turn(
+/// Parks a follow-up turn on the spec-review whose session is `id`,
+/// whether the spec-review is still running or already finished: the
+/// session lives across turns in both phases. Returns whether the
+/// spec-review was found.
+fn park_spec_review_turn(
     state: &mut State,
     id: &SessionId,
     text: &str,
     turns: &mpsc::Sender<(SessionId, TurnJoin)>,
 ) -> bool {
-    let Some(review_id) = state.review_sessions.get(id).copied() else {
+    let Some(review_id) = state.spec_review_sessions.get(id).copied() else {
         return false;
     };
-    let Some(session) = review_session(state, id) else {
+    let Some(session) = spec_review_session(state, id) else {
         return false;
     };
     let turn = spawn_turn(&session, Prompt(text.to_owned()), id.clone(), turns);
     // The session's index and the maps are kept in step, so the
-    // review sits in exactly one of them.
-    if let Some(review) = state.running_reviews.get_mut(&review_id) {
+    // spec-review sits in exactly one of them.
+    if let Some(review) = state.running_spec_reviews.get_mut(&review_id) {
         review.turn = Some(turn);
         true
-    } else if let Some(review) = state.finished_reviews.get_mut(&review_id) {
+    } else if let Some(review) = state.finished_spec_reviews.get_mut(&review_id) {
         review.turn = Some(turn);
+        true
+    } else {
+        false
+    }
+}
+
+/// Parks a follow-up turn on the github-pr whose session is `id`,
+/// whether the github-pr is still running or already finished: the
+/// session lives across turns in both phases. Returns whether the
+/// github-pr was found.
+fn park_github_pr_turn(
+    state: &mut State,
+    id: &SessionId,
+    text: &str,
+    turns: &mpsc::Sender<(SessionId, TurnJoin)>,
+) -> bool {
+    let Some(github_pr_id) = state.github_pr_sessions.get(id).copied() else {
+        return false;
+    };
+    let Some(session) = github_pr_session(state, id) else {
+        return false;
+    };
+    let turn = spawn_turn(&session, Prompt(text.to_owned()), id.clone(), turns);
+    // The session's index and the maps are kept in step, so the
+    // github-pr sits in exactly one of them.
+    if let Some(github_pr) = state.running_github_prs.get_mut(&github_pr_id) {
+        github_pr.turn = Some(turn);
+        true
+    } else if let Some(github_pr) = state.finished_github_prs.get_mut(&github_pr_id) {
+        github_pr.turn = Some(turn);
+        true
+    } else {
+        false
+    }
+}
+
+/// Parks a follow-up turn on the gitlab-mr whose session is `id`,
+/// whether the gitlab-mr is still running or already finished: the
+/// session lives across turns in both phases. Returns whether the
+/// gitlab-mr was found.
+fn park_gitlab_mr_turn(
+    state: &mut State,
+    id: &SessionId,
+    text: &str,
+    turns: &mpsc::Sender<(SessionId, TurnJoin)>,
+) -> bool {
+    let Some(gitlab_mr_id) = state.gitlab_mr_sessions.get(id).copied() else {
+        return false;
+    };
+    let Some(session) = gitlab_mr_session(state, id) else {
+        return false;
+    };
+    let turn = spawn_turn(&session, Prompt(text.to_owned()), id.clone(), turns);
+    // The session's index and the maps are kept in step, so the
+    // gitlab-mr sits in exactly one of them.
+    if let Some(gitlab_mr) = state.running_gitlab_mrs.get_mut(&gitlab_mr_id) {
+        gitlab_mr.turn = Some(turn);
+        true
+    } else if let Some(gitlab_mr) = state.finished_gitlab_mrs.get_mut(&gitlab_mr_id) {
+        gitlab_mr.turn = Some(turn);
         true
     } else {
         false
@@ -6111,7 +7653,7 @@ struct Verification<Phase> {
     /// among the verifications in flight, and the routing key of its
     /// tools' facts.
     id: u64,
-    /// The directory the review runs in, for logs and presentation.
+    /// The directory the verification runs in, for logs and presentation.
     directory: Directory,
     /// The entry request's verdict channel, answered once the workflow
     /// reaches its finite state. `None` once answered, and once the
@@ -6401,32 +7943,34 @@ async fn shutdown_verification<Phase>(verification: &Verification<Phase>) {
     }
 }
 
-/// A review session in flight, in one of two phases.
+/// A spec-review session in flight, in one of two phases.
 ///
-/// The phases are type states: a [`Reviewing`] review observes the
-/// review tools' facts and transitions to a [`ReviewedTerminal`] review
-/// when its workflow reaches its finite state — a successful
-/// `review_summary` completes it with the report, the review agent's
-/// `review_abort` abandons it with the deviations it found. A terminal
-/// review has no transitions left, so a fact arriving after the end is
+/// The phases are type states: a [`Reviewing`] spec-review observes the
+/// spec-review tools' facts and transitions to a [`ReviewedTerminal`]
+/// spec-review when its workflow reaches its finite state — a
+/// successful `spec_review_summary` completes it with the report, the
+/// spec-review agent's `spec_review_abort` abandons it with the
+/// deviations it found. A terminal spec-review has no transitions
+/// left, so a fact arriving after the end is
 /// unrepresentable and dropped by the routing in
-/// [`apply_review_fact`].
-struct SpecReview<Phase> {
-    /// The review's own agent process; shut down when the review ends.
+/// [`apply_spec_review_fact`].
+struct SpecReviewRun<Phase> {
+    /// The spec-review's own agent process; shut down when the
+    /// spec-review ends.
     client: Arc<Client<Connected>>,
     session: Arc<Session<Configured>>,
-    /// The id the runner assigned to the review: its identity among
-    /// the reviews in flight, and the routing key of its tools'
-    /// facts.
+    /// The id the runner assigned to the spec-review: its identity
+    /// among the spec-reviews in flight, and the routing key of its
+    /// tools' facts.
     id: u64,
-    /// The directory the review runs in, for logs and presentation.
+    /// The directory the spec-review runs in, for logs and presentation.
     directory: Directory,
     /// The entry request's verdict channel, answered once the workflow
     /// reaches its finite state. `None` once answered, and once the
     /// workflow stopped for its dead blocking entry call — nobody is
     /// listening anymore; the entry call that resumes it brings a new
     /// one.
-    verdict: Option<oneshot::Sender<ReviewVerdict>>,
+    verdict: Option<oneshot::Sender<SpecReviewVerdict>>,
     /// The entry call's watch: fires once the call's client cancelled
     /// the workflow — the workflow is abandoned and its session
     /// stopped — and closes without a signal when the call ends any
@@ -6438,7 +7982,7 @@ struct SpecReview<Phase> {
     /// Whether the entry call's client declared the tasks extension
     /// capability. A client without it runs the entry call as a
     /// blocking fallback, so the call's end — a client timeout, a
-    /// give-up — is not a cancel of the work: the review stops
+    /// give-up — is not a cancel of the work: the spec-review stops
     /// and waits for the entry call that resumes it with a new prompt.
     task_capable: bool,
     /// Set when the workflow stopped because its blocking entry call
@@ -6451,57 +7995,58 @@ struct SpecReview<Phase> {
     /// task-capable client's dead call abandons it, a blocking
     /// client's dead call stops it for its resume.
     entry: serde_json::Value,
-    /// The review session's turn, while one is in flight. The session
+    /// The spec-review session's turn, while one is in flight. The session
     /// lives across turns until the completion tool ends it, so the
     /// slot parks between turns.
     turn: Option<Turn>,
-    /// Keeps the review session's MCP tools server alive; dropped
-    /// with the review.
+    /// Keeps the spec-review session's MCP tools server alive; dropped
+    /// with the spec-review.
     #[allow(
         dead_code,
-        reason = "the running server must outlive the turn to keep serving the review session"
+        reason = "the running server must outlive the turn to keep serving the spec-review session"
     )]
-    review_server: review_tools::RunningServer,
-    /// Keeps the review session's file-read tools alive; dropped with
-    /// the review.
+    review_server: spec_review_tools::RunningServer,
+    /// Keeps the spec-review session's file-read tools alive; dropped
+    /// with the spec-review.
     #[allow(
         dead_code,
-        reason = "the fs read tools server lives as long as the review session"
+        reason = "the fs read tools server lives as long as the spec-review session"
     )]
     fs_read_server: fs_tools::RunningServer,
-    /// Keeps the review session's question tool alive; dropped with
-    /// the review.
+    /// Keeps the spec-review session's question tool alive; dropped
+    /// with the spec-review.
     #[allow(
         dead_code,
-        reason = "the running server must outlive the turn to keep serving the review session"
+        reason = "the running server must outlive the turn to keep serving the spec-review session"
     )]
     question_server: question_tools::RunningServer,
-    /// The review's phase; carries the workflow while it runs.
+    /// The spec-review's phase; carries the workflow while it runs.
     phase: Phase,
 }
 
-/// Phase of a review whose workflow is still running.
-struct Reviewing(Workflow<Review, Running>);
+/// Phase of a spec-review whose workflow is still running.
+struct Reviewing(Workflow<SpecReview, Running>);
 
-/// Phase of a review whose workflow reached a finite state. Terminal:
+/// Phase of a spec-review whose workflow reached a finite state.
+/// Terminal:
 /// no transition leaves this phase.
 enum ReviewedTerminal {
     /// The completion tool succeeded; the change fulfills the
     /// requirements, and the report is the verdict.
     Reviewed {
-        completed: Workflow<Review, Completed>,
+        completed: Workflow<SpecReview, Completed>,
         report: String,
     },
-    /// The review agent gave up on the review: the deviations it
-    /// found, or why the change could not be reviewed at all.
+    /// The spec-review agent gave up on the spec-review: the deviations
+    /// it found, or why the change could not be reviewed at all.
     Abandoned { reason: String },
 }
 
-impl<From> SpecReview<From> {
-    /// Moves the review into the next phase, keeping the session and
-    /// everything the review carries across its phases.
-    fn into_phase<To>(self, phase: To) -> SpecReview<To> {
-        SpecReview {
+impl<From> SpecReviewRun<From> {
+    /// Moves the spec-review into the next phase, keeping the session
+    /// and everything the spec-review carries across its phases.
+    fn into_phase<To>(self, phase: To) -> SpecReviewRun<To> {
+        SpecReviewRun {
             client: self.client,
             session: self.session,
             id: self.id,
@@ -6520,48 +8065,52 @@ impl<From> SpecReview<From> {
     }
 }
 
-impl SpecReview<Reviewing> {
-    /// Observes a finished review tool, transitioning the review when
-    /// its workflow reaches its finite state.
-    fn observe(self, finished: &review_tools::ToolFinished) -> ReviewObserved {
-        if finished.tool == review_tools::ABORT_TOOL {
+impl SpecReviewRun<Reviewing> {
+    /// Observes a finished spec-review tool, transitioning the
+    /// spec-review when its workflow reaches its finite state.
+    fn observe(self, finished: &spec_review_tools::ToolFinished) -> SpecReviewObserved {
+        if finished.tool == spec_review_tools::ABORT_TOOL {
             return self.observe_abort(finished);
         }
         self.observe_completion(finished)
     }
 
-    /// Observes the abort tool: the review agent's `review_abort` is
-    /// the abort fact, and the workflow abandons the review. An abort
-    /// tool call without a reason is not the fact; the review keeps
-    /// running.
-    fn observe_abort(self, finished: &review_tools::ToolFinished) -> ReviewObserved {
+    /// Observes the abort tool: the spec-review agent's
+    /// `spec_review_abort` is the abort fact, and the workflow
+    /// abandons the spec-review. An abort tool call without a reason
+    /// is not the fact; the spec-review keeps running.
+    fn observe_abort(self, finished: &spec_review_tools::ToolFinished) -> SpecReviewObserved {
         let Some(reason) = &finished.abort_reason else {
-            return ReviewObserved::Ongoing(self);
+            return SpecReviewObserved::Ongoing(self);
         };
-        tracing::info!(reason, "the review agent aborted the review workflow");
-        ReviewObserved::Terminal(self.into_phase(ReviewedTerminal::Abandoned {
+        tracing::info!(
+            reason,
+            "the spec-review agent aborted the spec-review workflow"
+        );
+        SpecReviewObserved::Terminal(self.into_phase(ReviewedTerminal::Abandoned {
             reason: reason.clone(),
         }))
     }
 
-    /// Observes a review tool other than the abort tool: a successful
+    /// Observes a spec-review tool other than the abort tool: a
+    /// successful
     /// call to the completion tool ends the workflow with the report
     /// it carried, every other result leaves it running.
-    fn observe_completion(self, finished: &review_tools::ToolFinished) -> ReviewObserved {
+    fn observe_completion(self, finished: &spec_review_tools::ToolFinished) -> SpecReviewObserved {
         tracing::debug!(
             tool = %finished.tool,
             success = finished.success,
-            "review tool finished"
+            "spec-review tool finished"
         );
-        if !(finished.success && finished.tool == review_tools::SUMMARY_TOOL) {
-            return ReviewObserved::Ongoing(self);
+        if !(finished.success && finished.tool == spec_review_tools::SUMMARY_TOOL) {
+            return SpecReviewObserved::Ongoing(self);
         }
         let Some(report) = finished.summary.clone() else {
             // A report success without report text is not the fact;
-            // the review keeps running.
-            return ReviewObserved::Ongoing(self);
+            // the spec-review keeps running.
+            return SpecReviewObserved::Ongoing(self);
         };
-        let SpecReview {
+        let SpecReviewRun {
             client,
             session,
             id,
@@ -6580,8 +8129,8 @@ impl SpecReview<Reviewing> {
         let result = ToolResult::success(Tool::new(finished.tool.as_str()));
         match running.try_complete(&result) {
             Ok(completed) => {
-                tracing::info!("review workflow completed");
-                ReviewObserved::Terminal(SpecReview {
+                tracing::info!("spec-review workflow completed");
+                SpecReviewObserved::Terminal(SpecReviewRun {
                     client,
                     session,
                     id,
@@ -6598,7 +8147,7 @@ impl SpecReview<Reviewing> {
                     phase: ReviewedTerminal::Reviewed { completed, report },
                 })
             }
-            Err(running) => ReviewObserved::Ongoing(SpecReview {
+            Err(running) => SpecReviewObserved::Ongoing(SpecReviewRun {
                 client,
                 session,
                 id,
@@ -6618,19 +8167,20 @@ impl SpecReview<Reviewing> {
     }
 }
 
-/// The outcome of observing a review fact: the review either keeps
-/// running or has reached its finite state.
-enum ReviewObserved {
+/// The outcome of observing a spec-review fact: the spec-review
+/// either keeps running or has reached its finite state.
+enum SpecReviewObserved {
     /// The fact did not end the workflow.
-    Ongoing(SpecReview<Reviewing>),
+    Ongoing(SpecReviewRun<Reviewing>),
     /// The workflow reached its finite state.
-    Terminal(SpecReview<ReviewedTerminal>),
+    Terminal(SpecReviewRun<ReviewedTerminal>),
 }
 
-impl SpecReview<ReviewedTerminal> {
-    /// Answers the entry request's verdict with the review's outcome:
-    /// the report on completion, the review agent's reason — the
-    /// deviations it found, or why the review was impossible — on
+impl SpecReviewRun<ReviewedTerminal> {
+    /// Answers the entry request's verdict with the spec-review's
+    /// outcome: the report on completion, the spec-review agent's
+    /// reason — the deviations it found, or why the spec-review was
+    /// impossible — on
     /// abandonment. The verdict has been pending since the entry
     /// request.
     fn answer(&mut self) {
@@ -6640,14 +8190,14 @@ impl SpecReview<ReviewedTerminal> {
         let response = match &self.phase {
             ReviewedTerminal::Reviewed { completed, report } => {
                 let reason = completed.completion_reason();
-                tracing::info!(reason = ?reason, "review workflow completed");
-                ReviewVerdict::Reviewed {
+                tracing::info!(reason = ?reason, "spec-review workflow completed");
+                SpecReviewVerdict::Reviewed {
                     report: report.clone(),
                 }
             }
             ReviewedTerminal::Abandoned { reason } => {
-                tracing::info!(%reason, "review workflow aborted");
-                ReviewVerdict::Aborted {
+                tracing::info!(%reason, "spec-review workflow aborted");
+                SpecReviewVerdict::Aborted {
                     reason: reason.clone(),
                 }
             }
@@ -6656,37 +8206,632 @@ impl SpecReview<ReviewedTerminal> {
     }
 }
 
-/// Closes a finished review's session and shuts its agent process
+/// Closes a finished spec-review's session and shuts its agent
+/// process down.
+///
+/// The turn has ended, so the runner's handles are the last ones. The
+/// session closes and is deleted best-effort; the process disconnects
+/// in the background, so a slow shutdown never holds up the resumed
+/// main conversation.
+async fn shutdown_spec_review<Phase>(review: &SpecReviewRun<Phase>) {
+    match Arc::try_unwrap(Arc::clone(&review.session)) {
+        Ok(session) => match session.close().await {
+            Ok(closed) => {
+                if let Err(error) = closed.delete().await {
+                    tracing::warn!(%error, "could not delete the spec-review session");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not close the spec-review session");
+            }
+        },
+        Err(_session) => {
+            tracing::warn!("could not take the last handle to the spec-review session");
+        }
+    }
+    if let Ok(client) = Arc::try_unwrap(Arc::clone(&review.client)) {
+        task::spawn(async move {
+            if let Err(error) = client.disconnect().await {
+                tracing::warn!(%error, "could not disconnect the spec-review client");
+            }
+        });
+    } else {
+        tracing::warn!("could not take the last handle to the spec-review client");
+    }
+}
+
+/// A github-pr session in flight, in one of two phases.
+///
+/// The phases are type states: an [`Opening`] github-pr observes the
+/// github-pr tools' facts and transitions to an [`OpenedTerminal`]
+/// github-pr when its workflow reaches its finite state — a
+/// successful `github_pr_summary` completes it with the report, the
+/// github-pr agent's `github_pr_abort` abandons it with the reason it
+/// gave. A terminal github-pr has no transitions left, so a fact
+/// arriving after the end is unrepresentable and dropped by the
+/// routing in [`apply_github_pr_fact`].
+struct GithubPrRun<Phase> {
+    /// The github-pr's own agent process; shut down when the
+    /// github-pr ends.
+    client: Arc<Client<Connected>>,
+    session: Arc<Session<Configured>>,
+    /// The id the runner assigned to the github-pr: its identity
+    /// among the github-prs in flight, and the routing key of its
+    /// tools' facts.
+    id: u64,
+    /// The directory the github-pr runs in, for logs and presentation.
+    directory: Directory,
+    /// The entry request's verdict channel, answered once the workflow
+    /// reaches its finite state. `None` once answered, and once the
+    /// workflow stopped for its dead blocking entry call — nobody is
+    /// listening anymore; the entry call that resumes it brings a new
+    /// one.
+    verdict: Option<oneshot::Sender<GithubPrVerdict>>,
+    /// The entry call's watch: fires once the call's client cancelled
+    /// the workflow — the workflow is abandoned and its session
+    /// stopped — and closes without a signal when the call ends any
+    /// other way. `None` while no call watches: after the workflow's
+    /// verdict was answered, and after a client without the task
+    /// capability gave up on its blocking call and the workflow
+    /// stopped, waiting for the entry call that resumes it.
+    cancelled: Option<oneshot::Receiver<()>>,
+    /// Whether the entry call's client declared the tasks extension
+    /// capability. A client without it runs the entry call as a
+    /// blocking fallback, so the call's end — a client timeout, a
+    /// give-up — is not a cancel of the work: the github-pr stops
+    /// and waits for the entry call that resumes it with a new prompt.
+    task_capable: bool,
+    /// Set when the workflow stopped because its blocking entry call
+    /// died: the stop's turn interruption is still in flight, and the
+    /// turn's end prompts the session's continuation.
+    resume_owed: bool,
+    /// The entry tool's arguments the request carried: the
+    /// fingerprint the announced tool call is bound to the workflow
+    /// with, so the call's death settles the workflow it started: a
+    /// task-capable client's dead call abandons it, a blocking
+    /// client's dead call stops it for its resume.
+    entry: serde_json::Value,
+    /// The github-pr session's turn, while one is in flight. The
+    /// session lives across turns until the completion tool ends it,
+    /// so the slot parks between turns.
+    turn: Option<Turn>,
+    /// Keeps the github-pr session's MCP tools server alive; dropped
+    /// with the github-pr.
+    #[allow(
+        dead_code,
+        reason = "the running server must outlive the turn to keep serving the github-pr session"
+    )]
+    github_pr_server: github_pr_tools::RunningServer,
+    /// Keeps the github-pr session's file-read tools alive; dropped
+    /// with the github-pr.
+    #[allow(
+        dead_code,
+        reason = "the fs read tools server lives as long as the github-pr session"
+    )]
+    fs_read_server: fs_tools::RunningServer,
+    /// Keeps the github-pr session's question tool alive; dropped
+    /// with the github-pr.
+    #[allow(
+        dead_code,
+        reason = "the running server must outlive the turn to keep serving the github-pr session"
+    )]
+    question_server: question_tools::RunningServer,
+    /// The github-pr's phase; carries the workflow while it runs.
+    phase: Phase,
+}
+
+/// Phase of a github-pr whose workflow is still running.
+struct Opening(Workflow<GithubPr, Running>);
+
+/// Phase of a github-pr whose workflow reached a finite state.
+/// Terminal: no transition leaves this phase.
+// The completed workflow rides in the variant only until the verdict
+// is answered; boxing it would add indirection no reader benefits
+// from.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the completed workflow rides in the variant only until the verdict is answered; boxing it would add indirection no reader benefits from"
+)]
+enum OpenedTerminal {
+    /// The completion tool succeeded; the pull request was opened or
+    /// updated, and the report is the outcome.
+    Opened {
+        completed: Workflow<GithubPr, Completed>,
+        report: String,
+    },
+    /// The github-pr agent gave up on the github-pr: why the pull
+    /// request could not be opened or updated.
+    Abandoned { reason: String },
+}
+
+impl<From> GithubPrRun<From> {
+    /// Moves the github-pr into the next phase, keeping the session
+    /// and everything the github-pr carries across its phases.
+    fn into_phase<To>(self, phase: To) -> GithubPrRun<To> {
+        GithubPrRun {
+            client: self.client,
+            session: self.session,
+            id: self.id,
+            directory: self.directory,
+            verdict: self.verdict,
+            cancelled: self.cancelled,
+            task_capable: self.task_capable,
+            resume_owed: self.resume_owed,
+            entry: self.entry,
+            turn: self.turn,
+            github_pr_server: self.github_pr_server,
+            fs_read_server: self.fs_read_server,
+            question_server: self.question_server,
+            phase,
+        }
+    }
+}
+
+impl GithubPrRun<Opening> {
+    /// Observes a finished github-pr tool, transitioning the
+    /// github-pr when its workflow reaches its finite state.
+    fn observe(self, finished: &github_pr_tools::ToolFinished) -> GithubPrObserved {
+        if finished.tool == github_pr_tools::ABORT_TOOL {
+            return self.observe_abort(finished);
+        }
+        self.observe_completion(finished)
+    }
+
+    /// Observes the abort tool: the github-pr agent's
+    /// `github_pr_abort` is the abort fact, and the workflow abandons
+    /// the github-pr. An abort tool call without a reason is not the
+    /// fact; the github-pr keeps running.
+    fn observe_abort(self, finished: &github_pr_tools::ToolFinished) -> GithubPrObserved {
+        let Some(reason) = &finished.abort_reason else {
+            return GithubPrObserved::Ongoing(self);
+        };
+        tracing::info!(reason, "the github-pr agent aborted the github-pr workflow");
+        GithubPrObserved::Terminal(self.into_phase(OpenedTerminal::Abandoned {
+            reason: reason.clone(),
+        }))
+    }
+
+    /// Observes a github-pr tool other than the abort tool: a
+    /// successful
+    /// call to the completion tool ends the workflow with the report
+    /// it carried, every other result leaves it running.
+    fn observe_completion(self, finished: &github_pr_tools::ToolFinished) -> GithubPrObserved {
+        tracing::debug!(
+            tool = %finished.tool,
+            success = finished.success,
+            "github-pr tool finished"
+        );
+        if !(finished.success && finished.tool == github_pr_tools::SUMMARY_TOOL) {
+            return GithubPrObserved::Ongoing(self);
+        }
+        let Some(report) = finished.summary.clone() else {
+            // A report success without report text is not the fact;
+            // the github-pr keeps running.
+            return GithubPrObserved::Ongoing(self);
+        };
+        let GithubPrRun {
+            client,
+            session,
+            id,
+            directory,
+            verdict,
+            cancelled,
+            task_capable,
+            resume_owed,
+            entry,
+            turn,
+            github_pr_server,
+            fs_read_server,
+            question_server,
+            phase: Opening(running),
+        } = self;
+        let result = ToolResult::success(Tool::new(finished.tool.as_str()));
+        match running.try_complete(&result) {
+            Ok(completed) => {
+                tracing::info!("github-pr workflow completed");
+                GithubPrObserved::Terminal(GithubPrRun {
+                    client,
+                    session,
+                    id,
+                    directory,
+                    verdict,
+                    cancelled,
+                    task_capable,
+                    resume_owed,
+                    entry,
+                    turn,
+                    github_pr_server,
+                    fs_read_server,
+                    question_server,
+                    phase: OpenedTerminal::Opened { completed, report },
+                })
+            }
+            Err(running) => GithubPrObserved::Ongoing(GithubPrRun {
+                client,
+                session,
+                id,
+                directory,
+                verdict,
+                cancelled,
+                task_capable,
+                resume_owed,
+                entry,
+                turn,
+                github_pr_server,
+                fs_read_server,
+                question_server,
+                phase: Opening(running),
+            }),
+        }
+    }
+}
+
+/// The outcome of observing a github-pr fact: the github-pr either
+/// keeps running or has reached its finite state.
+enum GithubPrObserved {
+    /// The fact did not end the workflow.
+    Ongoing(GithubPrRun<Opening>),
+    /// The workflow reached its finite state.
+    Terminal(GithubPrRun<OpenedTerminal>),
+}
+
+impl GithubPrRun<OpenedTerminal> {
+    /// Answers the entry request's verdict with the github-pr's
+    /// outcome: the report on completion, the github-pr agent's
+    /// reason — why the pull request could not be opened or updated —
+    /// on abandonment. The verdict has been pending since the entry
+    /// request.
+    fn answer(&mut self) {
+        let Some(verdict) = self.verdict.take() else {
+            return;
+        };
+        let response = match &self.phase {
+            OpenedTerminal::Opened { completed, report } => {
+                let reason = completed.completion_reason();
+                tracing::info!(reason = ?reason, "github-pr workflow completed");
+                GithubPrVerdict::Opened {
+                    report: report.clone(),
+                }
+            }
+            OpenedTerminal::Abandoned { reason } => {
+                tracing::info!(%reason, "github-pr workflow aborted");
+                GithubPrVerdict::Aborted {
+                    reason: reason.clone(),
+                }
+            }
+        };
+        let _ = verdict.send(response);
+    }
+}
+
+/// Closes a finished github-pr's session and shuts its agent process
 /// down.
 ///
 /// The turn has ended, so the runner's handles are the last ones. The
 /// session closes and is deleted best-effort; the process disconnects
 /// in the background, so a slow shutdown never holds up the resumed
 /// main conversation.
-async fn shutdown_review<Phase>(review: &SpecReview<Phase>) {
-    match Arc::try_unwrap(Arc::clone(&review.session)) {
+async fn shutdown_github_pr<Phase>(github_pr: &GithubPrRun<Phase>) {
+    match Arc::try_unwrap(Arc::clone(&github_pr.session)) {
         Ok(session) => match session.close().await {
             Ok(closed) => {
                 if let Err(error) = closed.delete().await {
-                    tracing::warn!(%error, "could not delete the review session");
+                    tracing::warn!(%error, "could not delete the github-pr session");
                 }
             }
             Err(error) => {
-                tracing::warn!(%error, "could not close the review session");
+                tracing::warn!(%error, "could not close the github-pr session");
             }
         },
         Err(_session) => {
-            tracing::warn!("could not take the last handle to the review session");
+            tracing::warn!("could not take the last handle to the github-pr session");
         }
     }
-    if let Ok(client) = Arc::try_unwrap(Arc::clone(&review.client)) {
+    if let Ok(client) = Arc::try_unwrap(Arc::clone(&github_pr.client)) {
         task::spawn(async move {
             if let Err(error) = client.disconnect().await {
-                tracing::warn!(%error, "could not disconnect the review client");
+                tracing::warn!(%error, "could not disconnect the github-pr client");
             }
         });
     } else {
-        tracing::warn!("could not take the last handle to the review client");
+        tracing::warn!("could not take the last handle to the github-pr client");
+    }
+}
+
+/// A gitlab-mr session in flight, in one of two phases.
+///
+/// The phases are type states: an [`OpeningMr`] gitlab-mr observes the
+/// gitlab-mr tools' facts and transitions to an [`OpenedMrTerminal`]
+/// gitlab-mr when its workflow reaches its finite state — a
+/// successful `gitlab_mr_summary` completes it with the report, the
+/// gitlab-mr agent's `gitlab_mr_abort` abandons it with the reason it
+/// gave. A terminal gitlab-mr has no transitions left, so a fact
+/// arriving after the end is unrepresentable and dropped by the
+/// routing in [`apply_gitlab_mr_fact`].
+struct GitlabMrRun<Phase> {
+    /// The gitlab-mr's own agent process; shut down when the
+    /// gitlab-mr ends.
+    client: Arc<Client<Connected>>,
+    session: Arc<Session<Configured>>,
+    /// The id the runner assigned to the gitlab-mr: its identity
+    /// among the gitlab-mrs in flight, and the routing key of its
+    /// tools' facts.
+    id: u64,
+    /// The directory the gitlab-mr runs in, for logs and presentation.
+    directory: Directory,
+    /// The entry request's verdict channel, answered once the workflow
+    /// reaches its finite state. `None` once answered, and once the
+    /// workflow stopped for its dead blocking entry call — nobody is
+    /// listening anymore; the entry call that resumes it brings a new
+    /// one.
+    verdict: Option<oneshot::Sender<GitlabMrVerdict>>,
+    /// The entry call's watch: fires once the call's client cancelled
+    /// the workflow — the workflow is abandoned and its session
+    /// stopped — and closes without a signal when the call ends any
+    /// other way. `None` while no call watches: after the workflow's
+    /// verdict was answered, and after a client without the task
+    /// capability gave up on its blocking call and the workflow
+    /// stopped, waiting for the entry call that resumes it.
+    cancelled: Option<oneshot::Receiver<()>>,
+    /// Whether the entry call's client declared the tasks extension
+    /// capability. A client without it runs the entry call as a
+    /// blocking fallback, so the call's end — a client timeout, a
+    /// give-up — is not a cancel of the work: the gitlab-mr stops
+    /// and waits for the entry call that resumes it with a new prompt.
+    task_capable: bool,
+    /// Set when the workflow stopped because its blocking entry call
+    /// died: the stop's turn interruption is still in flight, and the
+    /// turn's end prompts the session's continuation.
+    resume_owed: bool,
+    /// The entry tool's arguments the request carried: the
+    /// fingerprint the announced tool call is bound to the workflow
+    /// with, so the call's death settles the workflow it started: a
+    /// task-capable client's dead call abandons it, a blocking
+    /// client's dead call stops it for its resume.
+    entry: serde_json::Value,
+    /// The gitlab-mr session's turn, while one is in flight. The
+    /// session lives across turns until the completion tool ends it,
+    /// so the slot parks between turns.
+    turn: Option<Turn>,
+    /// Keeps the gitlab-mr session's MCP tools server alive; dropped
+    /// with the gitlab-mr.
+    #[allow(
+        dead_code,
+        reason = "the running server must outlive the turn to keep serving the gitlab-mr session"
+    )]
+    gitlab_mr_server: gitlab_mr_tools::RunningServer,
+    /// Keeps the gitlab-mr session's file-read tools alive; dropped
+    /// with the gitlab-mr.
+    #[allow(
+        dead_code,
+        reason = "the fs read tools server lives as long as the gitlab-mr session"
+    )]
+    fs_read_server: fs_tools::RunningServer,
+    /// Keeps the gitlab-mr session's question tool alive; dropped
+    /// with the gitlab-mr.
+    #[allow(
+        dead_code,
+        reason = "the running server must outlive the turn to keep serving the gitlab-mr session"
+    )]
+    question_server: question_tools::RunningServer,
+    /// The gitlab-mr's phase; carries the workflow while it runs.
+    phase: Phase,
+}
+
+/// Phase of a gitlab-mr whose workflow is still running.
+struct OpeningMr(Workflow<GitlabMr, Running>);
+
+/// Phase of a gitlab-mr whose workflow reached a finite state.
+/// Terminal: no transition leaves this phase.
+// The completed workflow rides in the variant only until the verdict
+// is answered; boxing it would add indirection no reader benefits
+// from.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the completed workflow rides in the variant only until the verdict is answered; boxing it would add indirection no reader benefits from"
+)]
+enum OpenedMrTerminal {
+    /// The completion tool succeeded; the merge request was opened or
+    /// updated, and the report is the outcome.
+    Opened {
+        completed: Workflow<GitlabMr, Completed>,
+        report: String,
+    },
+    /// The gitlab-mr agent gave up on the gitlab-mr: why the merge
+    /// request could not be opened or updated.
+    Abandoned { reason: String },
+}
+
+impl<From> GitlabMrRun<From> {
+    /// Moves the gitlab-mr into the next phase, keeping the session
+    /// and everything the gitlab-mr carries across its phases.
+    fn into_phase<To>(self, phase: To) -> GitlabMrRun<To> {
+        GitlabMrRun {
+            client: self.client,
+            session: self.session,
+            id: self.id,
+            directory: self.directory,
+            verdict: self.verdict,
+            cancelled: self.cancelled,
+            task_capable: self.task_capable,
+            resume_owed: self.resume_owed,
+            entry: self.entry,
+            turn: self.turn,
+            gitlab_mr_server: self.gitlab_mr_server,
+            fs_read_server: self.fs_read_server,
+            question_server: self.question_server,
+            phase,
+        }
+    }
+}
+
+impl GitlabMrRun<OpeningMr> {
+    /// Observes a finished gitlab-mr tool, transitioning the
+    /// gitlab-mr when its workflow reaches its finite state.
+    fn observe(self, finished: &gitlab_mr_tools::ToolFinished) -> GitlabMrObserved {
+        if finished.tool == gitlab_mr_tools::ABORT_TOOL {
+            return self.observe_abort(finished);
+        }
+        self.observe_completion(finished)
+    }
+
+    /// Observes the abort tool: the gitlab-mr agent's
+    /// `gitlab_mr_abort` is the abort fact, and the workflow abandons
+    /// the gitlab-mr. An abort tool call without a reason is not the
+    /// fact; the gitlab-mr keeps running.
+    fn observe_abort(self, finished: &gitlab_mr_tools::ToolFinished) -> GitlabMrObserved {
+        let Some(reason) = &finished.abort_reason else {
+            return GitlabMrObserved::Ongoing(self);
+        };
+        tracing::info!(reason, "the gitlab-mr agent aborted the gitlab-mr workflow");
+        GitlabMrObserved::Terminal(self.into_phase(OpenedMrTerminal::Abandoned {
+            reason: reason.clone(),
+        }))
+    }
+
+    /// Observes a gitlab-mr tool other than the abort tool: a
+    /// successful
+    /// call to the completion tool ends the workflow with the report
+    /// it carried, every other result leaves it running.
+    fn observe_completion(self, finished: &gitlab_mr_tools::ToolFinished) -> GitlabMrObserved {
+        tracing::debug!(
+            tool = %finished.tool,
+            success = finished.success,
+            "gitlab-mr tool finished"
+        );
+        if !(finished.success && finished.tool == gitlab_mr_tools::SUMMARY_TOOL) {
+            return GitlabMrObserved::Ongoing(self);
+        }
+        let Some(report) = finished.summary.clone() else {
+            // A report success without report text is not the fact;
+            // the gitlab-mr keeps running.
+            return GitlabMrObserved::Ongoing(self);
+        };
+        let GitlabMrRun {
+            client,
+            session,
+            id,
+            directory,
+            verdict,
+            cancelled,
+            task_capable,
+            resume_owed,
+            entry,
+            turn,
+            gitlab_mr_server,
+            fs_read_server,
+            question_server,
+            phase: OpeningMr(running),
+        } = self;
+        let result = ToolResult::success(Tool::new(finished.tool.as_str()));
+        match running.try_complete(&result) {
+            Ok(completed) => {
+                tracing::info!("gitlab-mr workflow completed");
+                GitlabMrObserved::Terminal(GitlabMrRun {
+                    client,
+                    session,
+                    id,
+                    directory,
+                    verdict,
+                    cancelled,
+                    task_capable,
+                    resume_owed,
+                    entry,
+                    turn,
+                    gitlab_mr_server,
+                    fs_read_server,
+                    question_server,
+                    phase: OpenedMrTerminal::Opened { completed, report },
+                })
+            }
+            Err(running) => GitlabMrObserved::Ongoing(GitlabMrRun {
+                client,
+                session,
+                id,
+                directory,
+                verdict,
+                cancelled,
+                task_capable,
+                resume_owed,
+                entry,
+                turn,
+                gitlab_mr_server,
+                fs_read_server,
+                question_server,
+                phase: OpeningMr(running),
+            }),
+        }
+    }
+}
+
+/// The outcome of observing a gitlab-mr fact: the gitlab-mr either
+/// keeps running or has reached its finite state.
+enum GitlabMrObserved {
+    /// The fact did not end the workflow.
+    Ongoing(GitlabMrRun<OpeningMr>),
+    Terminal(GitlabMrRun<OpenedMrTerminal>),
+}
+
+impl GitlabMrRun<OpenedMrTerminal> {
+    /// Answers the entry request's verdict with the gitlab-mr's
+    /// outcome: the report on completion, the gitlab-mr agent's
+    /// reason — why the merge request could not be opened or
+    /// updated — on abandonment. The verdict has been pending since
+    /// the entry request.
+    fn answer(&mut self) {
+        let Some(verdict) = self.verdict.take() else {
+            return;
+        };
+        let response = match &self.phase {
+            OpenedMrTerminal::Opened { completed, report } => {
+                let reason = completed.completion_reason();
+                tracing::info!(reason = ?reason, "gitlab-mr workflow completed");
+                GitlabMrVerdict::Opened {
+                    report: report.clone(),
+                }
+            }
+            OpenedMrTerminal::Abandoned { reason } => {
+                tracing::info!(%reason, "gitlab-mr workflow aborted");
+                GitlabMrVerdict::Aborted {
+                    reason: reason.clone(),
+                }
+            }
+        };
+        let _ = verdict.send(response);
+    }
+}
+
+/// Closes a finished gitlab-mr's session and shuts its agent process
+/// down.
+///
+/// The turn has ended, so the runner's handles are the last ones. The
+/// session closes and is deleted best-effort; the process disconnects
+/// in the background, so a slow shutdown never holds up the resumed
+/// main conversation.
+async fn shutdown_gitlab_mr<Phase>(gitlab_mr: &GitlabMrRun<Phase>) {
+    match Arc::try_unwrap(Arc::clone(&gitlab_mr.session)) {
+        Ok(session) => match session.close().await {
+            Ok(closed) => {
+                if let Err(error) = closed.delete().await {
+                    tracing::warn!(%error, "could not delete the gitlab-mr session");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not close the gitlab-mr session");
+            }
+        },
+        Err(_session) => {
+            tracing::warn!("could not take the last handle to the gitlab-mr session");
+        }
+    }
+    if let Ok(client) = Arc::try_unwrap(Arc::clone(&gitlab_mr.client)) {
+        task::spawn(async move {
+            if let Err(error) = client.disconnect().await {
+                tracing::warn!(%error, "could not disconnect the gitlab-mr client");
+            }
+        });
+    } else {
+        tracing::warn!("could not take the last handle to the gitlab-mr client");
     }
 }
 
@@ -6987,10 +9132,21 @@ enum Control {
     VerifyEntry(Option<OpenVerifyRequest>),
     /// A finished verify tool, or the verify tools channel closed.
     VerifyTool(Option<verify_tools::ToolFinished>),
-    /// A review entry request, or the entry channel closed.
-    ReviewEntry(Option<OpenReviewRequest>),
-    /// A finished review tool, or the review tools channel closed.
-    ReviewTool(Option<review_tools::ToolFinished>),
+    /// A spec-review entry request, or the entry channel closed.
+    SpecReviewEntry(Option<OpenSpecReviewRequest>),
+    /// A finished spec-review tool, or the spec-review tools channel
+    /// closed.
+    SpecReviewTool(Option<spec_review_tools::ToolFinished>),
+    /// A github-pr entry request, or the entry channel closed.
+    GithubPrEntry(Option<OpenGithubPrRequest>),
+    /// A finished github-pr tool, or the github-pr tools channel
+    /// closed.
+    GithubPrTool(Option<github_pr_tools::ToolFinished>),
+    /// A gitlab-mr entry request, or the entry channel closed.
+    GitlabMrEntry(Option<OpenGitlabMrRequest>),
+    /// A finished gitlab-mr tool, or the gitlab-mr tools channel
+    /// closed.
+    GitlabMrTool(Option<gitlab_mr_tools::ToolFinished>),
     /// A specify entry request, or the entry channel closed.
     SpecifyEntry(Option<OpenSpecifyRequest>),
     /// A finished specify tool, or the specify tools channel closed.
@@ -7022,7 +9178,9 @@ enum Cancel {
     Explore(u64),
     Implement(u64),
     Verify(u64),
-    Review(u64),
+    SpecReview(u64),
+    GithubPr(u64),
+    GitlabMr(u64),
     Specify(u64),
 }
 
@@ -7048,7 +9206,7 @@ pub enum EntryCall {
 }
 
 /// The workflow-entry or continuation tool a main session's tool call
-/// announced, if the call is one of the twelve.
+/// announced, if the call is one of the sixteen.
 fn entry_tool(name: &str) -> Option<Tool> {
     const ENTRY_TOOLS: &[&str] = &[
         commit_fix_open::COMMIT_FIX_TOOL,
@@ -7059,8 +9217,12 @@ fn entry_tool(name: &str) -> Option<Tool> {
         implement_open::IMPLEMENT_CONTINUE_TOOL,
         verify_open::VERIFY_TOOL,
         verify_open::VERIFY_CONTINUE_TOOL,
-        review_open::REVIEW_TOOL,
-        review_open::REVIEW_CONTINUE_TOOL,
+        spec_review_open::SPEC_REVIEW_ENTRY_TOOL,
+        spec_review_open::SPEC_REVIEW_CONTINUE_TOOL,
+        github_pr_open::GITHUB_PR_ENTRY_TOOL,
+        github_pr_open::GITHUB_PR_CONTINUE_TOOL,
+        gitlab_mr_open::GITLAB_MR_ENTRY_TOOL,
+        gitlab_mr_open::GITLAB_MR_CONTINUE_TOOL,
         specify_open::SPECIFY_TOOL,
         specify_open::SPECIFY_CONTINUE_TOOL,
     ];
@@ -7284,8 +9446,8 @@ async fn cancel_running(state: &mut State, cancelled: Cancel, reports: &mpsc::Se
                 }
             }
         }
-        Cancel::Review(id) => {
-            let Some(mut review) = state.running_reviews.remove(&id) else {
+        Cancel::SpecReview(id) => {
+            let Some(mut review) = state.running_spec_reviews.remove(&id) else {
                 return;
             };
             let _ = review.session.cancel().await;
@@ -7294,13 +9456,57 @@ async fn cancel_running(state: &mut State, cancelled: Cancel, reports: &mpsc::Se
                 reason: REASON.to_owned(),
             });
             match turn {
-                Some(_) => state.hold_review_finished(review),
+                Some(_) => state.hold_spec_review_finished(review),
                 None => {
-                    state.review_sessions.remove(review.session.id());
-                    shutdown_review(&review).await;
+                    state.spec_review_sessions.remove(review.session.id());
+                    shutdown_spec_review(&review).await;
                     let _ = reports
                         .send(TurnReport::Closed {
                             session: review.session.id().clone(),
+                        })
+                        .await;
+                }
+            }
+        }
+        Cancel::GithubPr(id) => {
+            let Some(mut github_pr) = state.running_github_prs.remove(&id) else {
+                return;
+            };
+            let _ = github_pr.session.cancel().await;
+            let turn = github_pr.turn.take();
+            let github_pr = github_pr.into_phase(OpenedTerminal::Abandoned {
+                reason: REASON.to_owned(),
+            });
+            match turn {
+                Some(_) => state.hold_github_pr_finished(github_pr),
+                None => {
+                    state.github_pr_sessions.remove(github_pr.session.id());
+                    shutdown_github_pr(&github_pr).await;
+                    let _ = reports
+                        .send(TurnReport::Closed {
+                            session: github_pr.session.id().clone(),
+                        })
+                        .await;
+                }
+            }
+        }
+        Cancel::GitlabMr(id) => {
+            let Some(mut gitlab_mr) = state.running_gitlab_mrs.remove(&id) else {
+                return;
+            };
+            let _ = gitlab_mr.session.cancel().await;
+            let turn = gitlab_mr.turn.take();
+            let gitlab_mr = gitlab_mr.into_phase(OpenedMrTerminal::Abandoned {
+                reason: REASON.to_owned(),
+            });
+            match turn {
+                Some(_) => state.hold_gitlab_mr_finished(gitlab_mr),
+                None => {
+                    state.gitlab_mr_sessions.remove(gitlab_mr.session.id());
+                    shutdown_gitlab_mr(&gitlab_mr).await;
+                    let _ = reports
+                        .send(TurnReport::Closed {
+                            session: gitlab_mr.session.id().clone(),
                         })
                         .await;
                 }
@@ -7376,10 +9582,18 @@ async fn stop_running(state: &mut State, target: Cancel, reports: &mpsc::Sender<
             .running_verifies
             .get(id)
             .map(|verification| verification.session.clone()),
-        Cancel::Review(id) => state
-            .running_reviews
+        Cancel::SpecReview(id) => state
+            .running_spec_reviews
             .get(id)
             .map(|review| review.session.clone()),
+        Cancel::GithubPr(id) => state
+            .running_github_prs
+            .get(id)
+            .map(|github_pr| github_pr.session.clone()),
+        Cancel::GitlabMr(id) => state
+            .running_gitlab_mrs
+            .get(id)
+            .map(|gitlab_mr| gitlab_mr.session.clone()),
         Cancel::Specify(id) => state
             .running_specifies
             .get(id)
@@ -7429,11 +9643,25 @@ async fn stop_running(state: &mut State, target: Cancel, reports: &mpsc::Sender<
                 verification.resume_owed = true;
             }
         }
-        Cancel::Review(id) => {
-            if let Some(review) = state.running_reviews.get_mut(&id) {
+        Cancel::SpecReview(id) => {
+            if let Some(review) = state.running_spec_reviews.get_mut(&id) {
                 review.verdict = None;
                 review.cancelled = None;
                 review.resume_owed = true;
+            }
+        }
+        Cancel::GithubPr(id) => {
+            if let Some(github_pr) = state.running_github_prs.get_mut(&id) {
+                github_pr.verdict = None;
+                github_pr.cancelled = None;
+                github_pr.resume_owed = true;
+            }
+        }
+        Cancel::GitlabMr(id) => {
+            if let Some(gitlab_mr) = state.running_gitlab_mrs.get_mut(&id) {
+                gitlab_mr.verdict = None;
+                gitlab_mr.cancelled = None;
+                gitlab_mr.resume_owed = true;
             }
         }
         Cancel::Specify(id) => {
@@ -7625,10 +9853,18 @@ pub struct RunChannels {
     pub verify_entry: mpsc::Receiver<OpenVerifyRequest>,
     /// The finished tools of the verify sessions.
     pub verify_tools: mpsc::Receiver<verify_tools::ToolFinished>,
-    /// The review entry requests.
-    pub review_entry: mpsc::Receiver<OpenReviewRequest>,
-    /// The finished tools of the review sessions.
-    pub review_tools: mpsc::Receiver<review_tools::ToolFinished>,
+    /// The spec-review entry requests.
+    pub spec_review_entry: mpsc::Receiver<OpenSpecReviewRequest>,
+    /// The finished tools of the spec-review sessions.
+    pub spec_review_tools: mpsc::Receiver<spec_review_tools::ToolFinished>,
+    /// The github-pr entry requests.
+    pub github_pr_entry: mpsc::Receiver<OpenGithubPrRequest>,
+    /// The finished tools of the github-pr sessions.
+    pub github_pr_tools: mpsc::Receiver<github_pr_tools::ToolFinished>,
+    /// The gitlab-mr entry requests.
+    pub gitlab_mr_entry: mpsc::Receiver<OpenGitlabMrRequest>,
+    /// The finished tools of the gitlab-mr sessions.
+    pub gitlab_mr_tools: mpsc::Receiver<gitlab_mr_tools::ToolFinished>,
     /// The specify entry requests.
     pub specify_entry: mpsc::Receiver<OpenSpecifyRequest>,
     /// The finished tools of the specify sessions.
@@ -7875,7 +10111,7 @@ mod tests {
         assert!(entry_tool("git_commit_with_fix").is_some());
         assert!(entry_tool("implement_task").is_some());
         assert!(entry_tool("verify_change").is_some());
-        assert!(entry_tool("review_spec").is_some());
+        assert!(entry_tool("spec_review").is_some());
         assert!(entry_tool("fs_read").is_none());
         assert!(entry_tool("explore_summary").is_none());
     }
@@ -7897,9 +10133,15 @@ mod tests {
             running_verifies: HashMap::new(),
             finished_verifies: HashMap::new(),
             verify_sessions: HashMap::new(),
-            running_reviews: HashMap::new(),
-            finished_reviews: HashMap::new(),
-            review_sessions: HashMap::new(),
+            running_spec_reviews: HashMap::new(),
+            finished_spec_reviews: HashMap::new(),
+            spec_review_sessions: HashMap::new(),
+            running_github_prs: HashMap::new(),
+            finished_github_prs: HashMap::new(),
+            github_pr_sessions: HashMap::new(),
+            running_gitlab_mrs: HashMap::new(),
+            finished_gitlab_mrs: HashMap::new(),
+            gitlab_mr_sessions: HashMap::new(),
             running_specifies: HashMap::new(),
             finished_specifies: HashMap::new(),
             specify_sessions: HashMap::new(),
@@ -7909,7 +10151,9 @@ mod tests {
             next_exploration_id: 0,
             next_implementation_id: 0,
             next_verification_id: 0,
-            next_review_id: 0,
+            next_spec_review_id: 0,
+            next_github_pr_id: 0,
+            next_gitlab_mr_id: 0,
             next_specification_id: 0,
         };
 

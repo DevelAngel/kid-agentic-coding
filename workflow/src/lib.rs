@@ -10,16 +10,19 @@
 //! [`ToolResult`]), the [`Workflow`] state machine and its states
 //! ([`Defined`], [`Started`], [`Running`], [`Completed`]), and the
 //! workflow kinds ([`Programming`], [`Planning`], [`CommitFix`],
-//! [`Explore`], [`Implement`], [`Verify`], [`Review`], [`Specify`]).
+//! [`Explore`], [`Implement`], [`Verify`], [`SpecReview`], [`GithubPr`],
+//! [`GitlabMr`], [`Specify`]).
 
 mod tool;
 mod workflow;
 
 pub use tool::{CompletionTool, Tool, ToolCall, ToolEvent, ToolResult, ToolSet};
 pub use workflow::{
-    CommitFix, CommitFixRequest, Completed, Defined, EntryError, Explore, ExploreRequest,
+    CommitFix, CommitFixRequest, Completed, Defined, EntryError, Explore, ExploreRequest, GithubPr,
+    GithubPrRequest, GithubPrRequestError, GitlabMr, GitlabMrRequest, GitlabMrRequestError,
     Implement, ImplementRequest, InitialWorkflow, ParameterError, Planning, Programming, Question,
-    RepoLocation, Review, ReviewRequest, Running, SessionContract, Spec, Specify, SpecifyRequest,
-    Started, Task, Tldr, Verify, VerifyRequest, What, Why, Workflow, WorkflowCompletionReason,
-    WorkflowDefinition, WorkflowName, WorkflowPrompt, WorkflowPromptProvider, continuation_prompt,
+    RepoLocation, Running, SessionContract, Spec, SpecReview, SpecReviewRequest, Specify,
+    SpecifyRequest, Started, Task, Tldr, Verify, VerifyRequest, What, Why, Workflow,
+    WorkflowCompletionReason, WorkflowDefinition, WorkflowName, WorkflowPrompt,
+    WorkflowPromptProvider, continuation_prompt,
 };

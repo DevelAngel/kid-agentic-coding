@@ -86,10 +86,20 @@ struct Cli {
     #[arg(long, value_name = "COMMAND")]
     command_verify: Option<String>,
 
-    /// The agent command for the review workflow, overriding
+    /// The agent command for the spec-review workflow, overriding
     /// `--command`.
     #[arg(long, value_name = "COMMAND")]
-    command_review: Option<String>,
+    command_spec_review: Option<String>,
+
+    /// The agent command for the github-pr workflow, overriding
+    /// `--command`.
+    #[arg(long, value_name = "COMMAND")]
+    command_github_pr: Option<String>,
+
+    /// The agent command for the gitlab-mr workflow, overriding
+    /// `--command`.
+    #[arg(long, value_name = "COMMAND")]
+    command_gitlab_mr: Option<String>,
 
     /// The agent command for the specify workflow, overriding
     /// `--command`.
@@ -121,9 +131,17 @@ struct Cli {
     #[arg(long)]
     model_verify: Option<String>,
 
-    /// The model for the review workflow, overriding `--model`.
+    /// The model for the spec-review workflow, overriding `--model`.
     #[arg(long)]
-    model_review: Option<String>,
+    model_spec_review: Option<String>,
+
+    /// The model for the github-pr workflow, overriding `--model`.
+    #[arg(long)]
+    model_github_pr: Option<String>,
+
+    /// The model for the gitlab-mr workflow, overriding `--model`.
+    #[arg(long)]
+    model_gitlab_mr: Option<String>,
 
     /// The model for the specify workflow, overriding `--model`.
     #[arg(long)]
@@ -167,11 +185,23 @@ struct Cli {
     #[arg(long = "option-verify", value_name = "KEY=VALUE")]
     option_verify: Vec<String>,
 
-    /// A session configuration option for the review workflow,
+    /// A session configuration option for the spec-review workflow,
     /// overriding the global `--option` with the same key. May be
     /// repeated.
-    #[arg(long = "option-review", value_name = "KEY=VALUE")]
-    option_review: Vec<String>,
+    #[arg(long = "option-spec-review", value_name = "KEY=VALUE")]
+    option_spec_review: Vec<String>,
+
+    /// A session configuration option for the github-pr workflow,
+    /// overriding the global `--option` with the same key. May be
+    /// repeated.
+    #[arg(long = "option-github-pr", value_name = "KEY=VALUE")]
+    option_github_pr: Vec<String>,
+
+    /// A session configuration option for the gitlab-mr workflow,
+    /// overriding the global `--option` with the same key. May be
+    /// repeated.
+    #[arg(long = "option-gitlab-mr", value_name = "KEY=VALUE")]
+    option_gitlab_mr: Vec<String>,
 
     /// A session configuration option for the specify workflow,
     /// overriding the global `--option` with the same key. May be
@@ -220,7 +250,12 @@ impl Cli {
         let implement_options =
             merge_options(&parse_options(&self.option_implement)?, &global_options);
         let verify_options = merge_options(&parse_options(&self.option_verify)?, &global_options);
-        let review_options = merge_options(&parse_options(&self.option_review)?, &global_options);
+        let spec_review_options =
+            merge_options(&parse_options(&self.option_spec_review)?, &global_options);
+        let github_pr_options =
+            merge_options(&parse_options(&self.option_github_pr)?, &global_options);
+        let gitlab_mr_options =
+            merge_options(&parse_options(&self.option_gitlab_mr)?, &global_options);
         let specify_options = merge_options(&parse_options(&self.option_specify)?, &global_options);
         Ok(WorkflowAgents {
             programming: AgentOptions {
@@ -251,10 +286,23 @@ impl Cli {
                 model: self.model_verify.clone().or_else(|| self.model.clone()),
                 options: verify_options,
             },
-            review: AgentOptions {
-                command: agent_command(&self.command_review)?,
-                model: self.model_review.clone().or_else(|| self.model.clone()),
-                options: review_options,
+            spec_review: AgentOptions {
+                command: agent_command(&self.command_spec_review)?,
+                model: self
+                    .model_spec_review
+                    .clone()
+                    .or_else(|| self.model.clone()),
+                options: spec_review_options,
+            },
+            github_pr: AgentOptions {
+                command: agent_command(&self.command_github_pr)?,
+                model: self.model_github_pr.clone().or_else(|| self.model.clone()),
+                options: github_pr_options,
+            },
+            gitlab_mr: AgentOptions {
+                command: agent_command(&self.command_gitlab_mr)?,
+                model: self.model_gitlab_mr.clone().or_else(|| self.model.clone()),
+                options: gitlab_mr_options,
             },
             specify: AgentOptions {
                 command: agent_command(&self.command_specify)?,
@@ -317,8 +365,12 @@ struct WorkflowAgents {
     implement: AgentOptions,
     /// The delegated verify sessions' agent.
     verify: AgentOptions,
-    /// The delegated review sessions' agent.
-    review: AgentOptions,
+    /// The delegated spec-review sessions' agent.
+    spec_review: AgentOptions,
+    /// The delegated github-pr sessions' agent.
+    github_pr: AgentOptions,
+    /// The delegated gitlab-mr sessions' agent.
+    gitlab_mr: AgentOptions,
     /// The delegated specify sessions' agent.
     specify: AgentOptions,
 }
@@ -346,7 +398,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     validate_delegated_agent(&agents.explore, &cwd, "explore").await?;
     validate_delegated_agent(&agents.implement, &cwd, "implement").await?;
     validate_delegated_agent(&agents.verify, &cwd, "verify").await?;
-    validate_delegated_agent(&agents.review, &cwd, "review").await?;
+    validate_delegated_agent(&agents.spec_review, &cwd, "spec-review").await?;
+    validate_delegated_agent(&agents.github_pr, &cwd, "github-pr").await?;
+    validate_delegated_agent(&agents.gitlab_mr, &cwd, "gitlab-mr").await?;
     validate_delegated_agent(&agents.specify, &cwd, "specify").await?;
 
     // The workflow entry tools attach to the main session: the agent
@@ -361,8 +415,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let implement_entry_server = implement_open::serve(implement_entry_tx).await?;
     let (verify_entry_tx, verify_entry_rx) = mpsc::channel(8);
     let verify_entry_server = verify_open::serve(verify_entry_tx).await?;
-    let (review_entry_tx, review_entry_rx) = mpsc::channel(8);
-    let review_entry_server = review_open::serve(review_entry_tx).await?;
+    let (spec_review_entry_tx, spec_review_entry_rx) = mpsc::channel(8);
+    let spec_review_entry_server = spec_review_open::serve(spec_review_entry_tx).await?;
+    let (github_pr_entry_tx, github_pr_entry_rx) = mpsc::channel(8);
+    let github_pr_entry_server = github_pr_open::serve(github_pr_entry_tx).await?;
+    let (gitlab_mr_entry_tx, gitlab_mr_entry_rx) = mpsc::channel(8);
+    let gitlab_mr_entry_server = gitlab_mr_open::serve(gitlab_mr_entry_tx).await?;
     let (specify_entry_tx, specify_entry_rx) = mpsc::channel(8);
     let specify_entry_server = specify_open::serve(specify_entry_tx).await?;
     // The main session's question tool starts with it: the agent can
@@ -375,7 +433,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let (explore_tools_tx, explore_tools_rx) = mpsc::channel(8);
     let (implement_tools_tx, implement_tools_rx) = mpsc::channel(8);
     let (verify_tools_tx, verify_tools_rx) = mpsc::channel(8);
-    let (review_tools_tx, review_tools_rx) = mpsc::channel(8);
+    let (spec_review_tools_tx, spec_review_tools_rx) = mpsc::channel(8);
+    let (github_pr_tools_tx, github_pr_tools_rx) = mpsc::channel(8);
+    let (gitlab_mr_tools_tx, gitlab_mr_tools_rx) = mpsc::channel(8);
     let (specify_tools_tx, specify_tools_rx) = mpsc::channel(8);
 
     let (events_tx, events_rx) = mpsc::channel(32);
@@ -425,8 +485,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             .expect("the bound entry server advertises a loopback http URL"),
                     },
                     HttpServer {
-                        name: review_open::SERVER_NAME.to_owned(),
-                        url: ServerUrl::new(review_entry_server.url.clone())
+                        name: spec_review_open::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(spec_review_entry_server.url.clone())
+                            .expect("the bound entry server advertises a loopback http URL"),
+                    },
+                    HttpServer {
+                        name: github_pr_open::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(github_pr_entry_server.url.clone())
+                            .expect("the bound entry server advertises a loopback http URL"),
+                    },
+                    HttpServer {
+                        name: gitlab_mr_open::SERVER_NAME.to_owned(),
+                        url: ServerUrl::new(gitlab_mr_entry_server.url.clone())
                             .expect("the bound entry server advertises a loopback http URL"),
                     },
                     HttpServer {
@@ -477,13 +547,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         explore_tools_tx,
         implement_tools_tx,
         verify_tools_tx,
-        review_tools_tx,
+        spec_review_tools_tx,
+        github_pr_tools_tx,
+        gitlab_mr_tools_tx,
         specify_tools_tx,
         agents.commit_fix,
         agents.explore,
         agents.implement,
         agents.verify,
-        agents.review,
+        agents.spec_review,
+        agents.github_pr,
+        agents.gitlab_mr,
         agents.specify,
     );
     let workflow = runner.name().to_string();
@@ -502,8 +576,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         implement_tools: implement_tools_rx,
         verify_entry: verify_entry_rx,
         verify_tools: verify_tools_rx,
-        review_entry: review_entry_rx,
-        review_tools: review_tools_rx,
+        spec_review_entry: spec_review_entry_rx,
+        spec_review_tools: spec_review_tools_rx,
+        github_pr_entry: github_pr_entry_rx,
+        github_pr_tools: github_pr_tools_rx,
+        gitlab_mr_entry: gitlab_mr_entry_rx,
+        gitlab_mr_tools: gitlab_mr_tools_rx,
         specify_entry: specify_entry_rx,
         specify_tools: specify_tools_rx,
         interrupts: interrupts_rx,
@@ -904,12 +982,16 @@ mod tests {
         assert_eq!(agents.programming.command.as_str(), "opencode acp");
         assert_eq!(agents.commit_fix.command.as_str(), "opencode acp");
         assert_eq!(agents.verify.command.as_str(), "opencode acp");
-        assert_eq!(agents.review.command.as_str(), "opencode acp");
+        assert_eq!(agents.spec_review.command.as_str(), "opencode acp");
+        assert_eq!(agents.github_pr.command.as_str(), "opencode acp");
+        assert_eq!(agents.gitlab_mr.command.as_str(), "opencode acp");
         assert_eq!(agents.specify.command.as_str(), "opencode acp");
         assert_eq!(agents.programming.model.as_deref(), Some("m"));
         assert_eq!(agents.commit_fix.model.as_deref(), Some("m"));
         assert_eq!(agents.verify.model.as_deref(), Some("m"));
-        assert_eq!(agents.review.model.as_deref(), Some("m"));
+        assert_eq!(agents.spec_review.model.as_deref(), Some("m"));
+        assert_eq!(agents.github_pr.model.as_deref(), Some("m"));
+        assert_eq!(agents.gitlab_mr.model.as_deref(), Some("m"));
         assert_eq!(agents.specify.model.as_deref(), Some("m"));
     }
 
