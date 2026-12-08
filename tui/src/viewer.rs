@@ -73,7 +73,7 @@ use super::render;
 use super::transcript::{Entry, StartedTab, Status, Transcript};
 use super::widgets::agent_entry::AgentEntry;
 use super::widgets::confetti::Confetti;
-use super::widgets::context_bar::ContextBar;
+use super::widgets::context_bar::{ContextLine, UsageSegment};
 use super::widgets::plain_entry::PlainEntry;
 use super::widgets::popup::PopupPanel;
 use super::widgets::prompt::{self, Prompt};
@@ -246,17 +246,29 @@ struct State {
     /// The agent's questions waiting for the user's answer, by the
     /// session that asked.
     questions: HashMap<SessionId, PendingQuestion>,
-    /// The context-window usage each session last reported, by the
-    /// session: the used and the total token counts, latest wins. The
-    /// status line below the prompt shows the shown session's usage;
-    /// a session that has not reported yet shows the fresh-session
-    /// zero of [`State::shown_usage`].
+    /// The context-window usage each session's last finished turn
+    /// reported, by the session, latest wins: the full bar of the
+    /// status line below the prompt. A session that has finished no
+    /// turn with a report yet shows the fresh-session zero.
     ///
-    /// The shown value can go stale: a cancelled turn ends with no
-    /// report of its own — the protocol leaves a final usage report
-    /// to the agent — so the bar keeps the last turn's numbers until
-    /// the next turn reports.
+    /// The value is not touched while a turn is in flight — the
+    /// turn's reports sit in [`State::turn_usage`] until the turn
+    /// ends — so the bar never shows the numbers of a turn that has
+    /// not finished. The shown value can go stale: a cancelled turn
+    /// ends with no report of its own — the protocol leaves a final
+    /// usage report to the agent — so the bar keeps the last turn's
+    /// numbers until the next turn reports.
     context_usage: HashMap<SessionId, (u64, u64)>,
+    /// The latest usage report of each session's in-flight turn, by
+    /// the session, latest wins: the number the compact segment of
+    /// the status line shows while the turn runs.
+    ///
+    /// The slot is cleared when the turn starts — defensively, so a
+    /// stray leftover cannot render — and when it ends: the slot's
+    /// latest report, if any, is then promoted into
+    /// [`State::context_usage`]. A turn that ends without a report
+    /// leaves the previous usage standing.
+    turn_usage: HashMap<SessionId, (u64, u64)>,
 }
 
 /// The scroll state of a tab's view onto its transcript.
@@ -329,6 +341,7 @@ impl State {
             expanded: vec![Expanded::default()],
             questions: HashMap::new(),
             context_usage: HashMap::new(),
+            turn_usage: HashMap::new(),
         }
     }
 
@@ -361,11 +374,20 @@ impl State {
         self.shown_is_acting() || self.transcript.closed(active)
     }
 
-    /// The usage the status line shows for the session: the last
-    /// reported usage, or the fresh-session zero — no tokens used and
-    /// a window of unknown size — before the session's first report.
-    fn shown_usage(&self, session: &SessionId) -> (u64, u64) {
-        self.context_usage.get(session).copied().unwrap_or((0, 0))
+    /// Sets the tab's turn state, keeping the session's in-flight
+    /// usage slot in sync with the turn's life: a turn starting
+    /// clears any stale slot it finds, and a turn ending promotes the
+    /// slot's latest report — if it has one — into the session's
+    /// finished-turn usage.
+    fn set_acting(&mut self, session: &SessionId, index: usize, acting: bool) {
+        self.acting[index] = acting;
+        if acting {
+            // Defensive: a slot should never survive a turn end, but
+            // a fresh turn must not render a stale one's numbers.
+            self.turn_usage.remove(session);
+        } else if let Some(usage) = self.turn_usage.remove(session) {
+            self.context_usage.insert(session.clone(), usage);
+        }
     }
 
     /// Makes sure the transcript's tabs and the viewer's per-tab state
@@ -620,7 +642,7 @@ impl State {
         self.transcript.user(text.clone());
         // The prompt stays on, and drives, the shown tab's session.
         let session = self.transcript.active_session().clone();
-        self.acting[active] = true;
+        self.set_acting(&session, active, true);
         self.stopped[active] = false;
         self.scrolls[active] = Scroll::default();
         self.prompts[active].clear();
@@ -803,10 +825,22 @@ impl State {
             } => {
                 self.ensure_tab(&session);
                 // The context usage is a status-line concern, not a
-                // transcript entry: it lives per session, latest wins.
+                // transcript entry: it is kept per session, latest
+                // wins. A report on an in-flight turn goes to that
+                // turn's slot — the previous usage stays untouched
+                // until the turn ends; a report on a quiet session
+                // updates the previous usage.
                 match observation {
                     Observation::ContextUsage { used, size } => {
-                        self.context_usage.insert(session, (used, size));
+                        let in_flight = self
+                            .transcript
+                            .tab_of(&session)
+                            .is_some_and(|index| self.acting[index]);
+                        if in_flight {
+                            self.turn_usage.insert(session, (used, size));
+                        } else {
+                            self.context_usage.insert(session, (used, size));
+                        }
                     }
                     observation => self.transcript.apply(&session, observation),
                 }
@@ -891,14 +925,14 @@ impl State {
                     self.transcript.system_on(&session, system_prompt);
                 }
                 self.transcript.auto_on(&session, prompt);
-                self.acting[index] = true;
+                self.set_acting(&session, index, true);
                 self.stopped[index] = false;
                 self.scrolls[index] = Scroll::default();
                 self.transcript.activate(&session);
             }
             TurnReport::Finished { session, result } => {
                 let index = self.ensure_tab(&session);
-                self.acting[index] = false;
+                self.set_acting(&session, index, false);
                 self.stopped[index] =
                     !matches!(&result, Ok(outcome) if outcome.stop_reason == StopKind::EndTurn);
                 self.scrolls[index] = Scroll::default();
@@ -912,6 +946,11 @@ impl State {
             }
             TurnReport::Closed { session } => {
                 let index = self.ensure_tab(&session);
+                // The runner ends the turn before it closes the
+                // session, so a slot left here is a protocol
+                // anomaly: drop it without promoting, so a dead
+                // session's numbers are not shown as current.
+                self.turn_usage.remove(&session);
                 // A question left pending on the closed session is
                 // cancelled with the turn it blocked.
                 self.questions.remove(&session);
@@ -928,6 +967,12 @@ impl State {
                 self.transcript.notice_on(&session, text);
             }
             TurnReport::Ended(text) => {
+                // Every in-flight turn is over with the run: promote
+                // each slot into its session's finished-turn usage,
+                // so no report is left stranded in a slot.
+                for (session, usage) in std::mem::take(&mut self.turn_usage) {
+                    self.context_usage.insert(session, usage);
+                }
                 self.acting.fill(false);
                 self.ended = true;
                 self.scrolls.fill(Scroll::default());
@@ -956,7 +1001,8 @@ async fn run_app(
 
     if !initial_prompt.trim().is_empty() {
         state.transcript.user(initial_prompt.clone());
-        state.acting[0] = true;
+        let session = state.transcript.active_session().clone();
+        state.set_acting(&session, 0, true);
         let _ = prompts.try_send((None, initial_prompt));
     }
 
@@ -1067,7 +1113,7 @@ fn draw(frame: &mut Frame, state: &mut State) {
         Constraint::Length(1),
         Constraint::Length(height),
         // The context-usage status line below the prompt; from the
-        // start it shows the fresh-session zero of `shown_usage`.
+        // start it shows the session's fresh-session zero.
         Constraint::Length(1),
     ])
     .areas(frame.area());
@@ -1225,10 +1271,22 @@ fn draw(frame: &mut Frame, state: &mut State) {
     }
 
     // The context-usage status line of the shown session, below the
-    // prompt: the session's last reported usage, or the fresh-session
-    // zero before the session's first report.
-    let (used, size) = state.shown_usage(state.transcript.active_session());
-    frame.render_widget(ContextBar::new(used, size), status_area);
+    // prompt: the full bar of the session's last finished turn beside
+    // the compact segment of its in-flight turn, while the shown tab's
+    // turn is acting — otherwise just the full bar of the previous
+    // usage, or the fresh-session zero before the first report.
+    let session = state.transcript.active_session();
+    let previous = state.context_usage.get(session).copied();
+    let segment = state.shown_is_acting().then(|| {
+        state
+            .turn_usage
+            .get(session)
+            .copied()
+            .map_or(UsageSegment::pending(), |(used, size)| {
+                UsageSegment::report(used, size)
+            })
+    });
+    frame.render_widget(ContextLine::new(previous, segment), status_area);
 
     frame.render_widget(TabBar::new(state.tab_titles(), active), tab_area);
 
@@ -2254,15 +2312,257 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_session_shows_the_zero_usage_until_its_first_report() {
+    fn a_fresh_session_keeps_no_usage_until_its_first_report() {
         let mut state = State::new("programming", None, None, LogBuffer::default());
         state
             .transcript
             .open(&SessionId::from("main"), "programming");
 
         // Before the session's first report, the status line shows the
-        // fresh-session zero: no tokens used, window unknown.
-        assert_eq!(state.shown_usage(&SessionId::from("main")), (0, 0));
+        // fresh-session zero: no finished-turn usage, no in-flight
+        // slot.
+        let session = SessionId::from("main");
+        assert!(!state.context_usage.contains_key(&session));
+        assert!(!state.turn_usage.contains_key(&session));
+    }
+
+    /// Sends the session a context-usage report, the way a live agent
+    /// would.
+    fn usage_report(state: &mut State, session: &SessionId, used: u64, size: u64) {
+        state.apply_event(AgentEvent::Observation {
+            session: session.clone(),
+            observation: Observation::ContextUsage { used, size },
+        });
+    }
+
+    #[test]
+    fn an_in_flight_report_keeps_the_previous_usage_until_the_turn_ends() {
+        let mut state = state_with_fix_tab();
+        let session = SessionId::from("main");
+        state
+            .context_usage
+            .insert(session.clone(), (46_000, 200_000));
+        state.acting[0] = true;
+
+        usage_report(&mut state, &session, 84_000, 200_000);
+
+        // The turn's report lands in its own slot, and the
+        // finished-turn usage stays untouched.
+        assert_eq!(state.turn_usage.get(&session), Some(&(84_000, 200_000)));
+        assert_eq!(state.context_usage.get(&session), Some(&(46_000, 200_000)));
+    }
+
+    #[test]
+    fn in_flight_reports_take_the_latest() {
+        let mut state = state_with_fix_tab();
+        let session = SessionId::from("main");
+        state.acting[0] = true;
+
+        usage_report(&mut state, &session, 80_000, 200_000);
+        usage_report(&mut state, &session, 84_000, 200_000);
+
+        assert_eq!(state.turn_usage.get(&session), Some(&(84_000, 200_000)));
+        assert!(!state.context_usage.contains_key(&session));
+    }
+
+    #[test]
+    fn a_finished_turn_promotes_its_latest_report_into_the_usage() {
+        let mut state = state_with_fix_tab();
+        let session = SessionId::from("main");
+        state
+            .context_usage
+            .insert(session.clone(), (46_000, 200_000));
+        state.acting[0] = true;
+
+        usage_report(&mut state, &session, 80_000, 200_000);
+        usage_report(&mut state, &session, 84_000, 200_000);
+
+        state.apply_report(TurnReport::Finished {
+            session: session.clone(),
+            result: Ok(TurnOutcome {
+                stop_reason: acp::StopKind::EndTurn,
+            }),
+        });
+
+        // The turn ends: its latest report — not its first — becomes
+        // the finished-turn usage, and the slot is cleared.
+        assert!(!state.turn_usage.contains_key(&session));
+        assert_eq!(state.context_usage.get(&session), Some(&(84_000, 200_000)));
+        assert!(!state.acting[0]);
+    }
+
+    #[test]
+    fn a_finished_turn_without_a_report_keeps_the_previous_usage() {
+        let mut state = state_with_fix_tab();
+        let session = SessionId::from("main");
+        state
+            .context_usage
+            .insert(session.clone(), (46_000, 200_000));
+        state.acting[0] = true;
+
+        state.apply_report(TurnReport::Finished {
+            session: session.clone(),
+            result: Err("the agent timed out".to_owned()),
+        });
+
+        // The turn reported nothing: the previous usage stands.
+        assert!(!state.turn_usage.contains_key(&session));
+        assert_eq!(state.context_usage.get(&session), Some(&(46_000, 200_000)));
+    }
+
+    #[test]
+    fn a_cancelled_turn_with_a_report_promotes_it_and_marks_the_tab_stopped() {
+        let mut state = state_with_fix_tab();
+        let session = SessionId::from("main");
+        state
+            .context_usage
+            .insert(session.clone(), (46_000, 200_000));
+        state.acting[0] = true;
+
+        usage_report(&mut state, &session, 84_000, 200_000);
+
+        state.apply_report(TurnReport::Finished {
+            session: session.clone(),
+            result: Ok(TurnOutcome {
+                stop_reason: acp::StopKind::Cancelled,
+            }),
+        });
+
+        assert!(state.stopped[0], "the cancelled turn marks the tab stopped");
+        assert!(!state.turn_usage.contains_key(&session));
+        assert_eq!(state.context_usage.get(&session), Some(&(84_000, 200_000)));
+    }
+
+    #[test]
+    fn a_first_turns_report_becomes_the_sessions_usage() {
+        let mut state = state_with_fix_tab();
+        let session = SessionId::from("main");
+        state.acting[0] = true;
+
+        usage_report(&mut state, &session, 46_000, 200_000);
+
+        state.apply_report(TurnReport::Finished {
+            session: session.clone(),
+            result: Ok(TurnOutcome {
+                stop_reason: acp::StopKind::EndTurn,
+            }),
+        });
+
+        // No previous value: the turn's report is the session's first
+        // usage.
+        assert_eq!(state.context_usage.get(&session), Some(&(46_000, 200_000)));
+        assert!(!state.turn_usage.contains_key(&session));
+    }
+
+    #[test]
+    fn a_turn_start_clears_a_stale_slot_and_keeps_the_previous_usage() {
+        let mut state = state_with_fix_tab();
+        let session = SessionId::from("main");
+        state
+            .context_usage
+            .insert(session.clone(), (46_000, 200_000));
+        // A protocol anomaly: a slot surviving the previous turn.
+        state.turn_usage.insert(session.clone(), (10_000, 200_000));
+
+        state.apply_report(TurnReport::Started {
+            session: session.clone(),
+            workflow: "programming".to_owned(),
+            repo: None,
+            model: None,
+            system_prompt: None,
+            prompt: "another task".to_owned(),
+        });
+
+        // The fresh turn starts with a clean slot; the previous
+        // usage is untouched.
+        assert!(state.acting[0]);
+        assert!(!state.turn_usage.contains_key(&session));
+        assert_eq!(state.context_usage.get(&session), Some(&(46_000, 200_000)));
+    }
+
+    #[test]
+    fn a_report_follows_its_session_across_a_tab_switch() {
+        let mut state = state_with_fix_tab();
+        let main = SessionId::from("main");
+        state.acting[0] = true;
+
+        state.apply_report(TurnReport::Started {
+            session: SessionId::from("fix"),
+            workflow: "commit-fix".to_owned(),
+            repo: None,
+            model: None,
+            system_prompt: None,
+            prompt: "fix the build".to_owned(),
+        });
+        // The Started report switched to the fix tab; the user
+        // switches back to the main tab while both turns run.
+        state.transcript.activate_index(0);
+
+        usage_report(&mut state, &SessionId::from("fix"), 84_000, 200_000);
+        usage_report(&mut state, &main, 10_000, 200_000);
+
+        // Each report follows its own session's slot, whichever tab
+        // is shown.
+        assert_eq!(
+            state.turn_usage.get(&SessionId::from("fix")),
+            Some(&(84_000, 200_000))
+        );
+        assert_eq!(state.turn_usage.get(&main), Some(&(10_000, 200_000)));
+    }
+
+    #[test]
+    fn an_ended_run_promotes_every_in_flight_slot() {
+        let mut state = state_with_fix_tab();
+        let main = SessionId::from("main");
+        state.acting[0] = true;
+        usage_report(&mut state, &main, 10_000, 200_000);
+
+        state.apply_report(TurnReport::Started {
+            session: SessionId::from("fix"),
+            workflow: "commit-fix".to_owned(),
+            repo: None,
+            model: None,
+            system_prompt: None,
+            prompt: "fix the build".to_owned(),
+        });
+        usage_report(&mut state, &SessionId::from("fix"), 84_000, 200_000);
+
+        state.apply_report(TurnReport::Ended("run complete".to_owned()));
+
+        // Every in-flight slot is promoted; none is left behind.
+        assert!(state.turn_usage.is_empty());
+        assert_eq!(state.context_usage.get(&main), Some(&(10_000, 200_000)));
+        assert_eq!(
+            state.context_usage.get(&SessionId::from("fix")),
+            Some(&(84_000, 200_000))
+        );
+        assert!(state.ended);
+    }
+
+    #[test]
+    fn a_closed_session_drops_a_leftover_slot_without_promoting() {
+        let mut state = state_with_fix_tab();
+        let fix = SessionId::from("fix");
+        state.apply_report(TurnReport::Started {
+            session: fix.clone(),
+            workflow: "commit-fix".to_owned(),
+            repo: None,
+            model: None,
+            system_prompt: None,
+            prompt: "fix the build".to_owned(),
+        });
+        usage_report(&mut state, &fix, 84_000, 200_000);
+
+        // The turn's Finished never came: the session is closed with
+        // its slot still set.
+        state.apply_report(TurnReport::Closed {
+            session: fix.clone(),
+        });
+
+        // The slot is dropped, not promoted: a dead session's numbers
+        // are not shown as its usage.
+        assert!(!state.turn_usage.contains_key(&fix));
+        assert!(!state.context_usage.contains_key(&fix));
     }
 
     #[test]
